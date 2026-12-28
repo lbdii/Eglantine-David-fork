@@ -109,6 +109,9 @@ signals:
 
     void LoadProgress(VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total);
 
+    /// The pre-compilation the boot was for ended or was stopped; the thread waits for its stop.
+    void PrecompileFinished();
+
     void ShaderCacheReloadStarted();
     void ShaderCacheReloadFinished();
 };

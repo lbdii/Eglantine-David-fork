@@ -62,14 +62,12 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& inde
     return ImageAtomicU32(ctx, inst, index, coords, value, &Sirit::Module::OpAtomicUMax);
 }
 
-Id EmitImageAtomicInc32(EmitContext&, IR::Inst*, const IR::Value&, Id, Id) {
-    // TODO: This is not yet implemented
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst*, const IR::Value&, Id, Id) {
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
-Id EmitImageAtomicDec32(EmitContext&, IR::Inst*, const IR::Value&, Id, Id) {
-    // TODO: This is not yet implemented
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst*, const IR::Value&, Id, Id) {
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitImageAtomicAnd32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
@@ -93,91 +91,91 @@ Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& 
 }
 
 Id EmitBindlessImageAtomicIAdd32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicSMin32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicUMin32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicSMax32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicUMax32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicInc32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicDec32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicAnd32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicOr32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicXor32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBindlessImageAtomicExchange32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicIAdd32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicSMin32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicUMin32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicSMax32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicUMax32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicInc32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicDec32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicAnd32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicOr32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicXor32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 Id EmitBoundImageAtomicExchange32(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[1]);
 }
 
 } // namespace Shader::Backend::SPIRV

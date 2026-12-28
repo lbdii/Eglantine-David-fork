@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 
 #include "common/common_types.h"
@@ -22,6 +23,11 @@ inline constexpr u64 LoadDeltaOffset = 0x3C461E4;
 inline constexpr u64 ReturnOffset = 0x3C461E8;
 inline constexpr u64 HookOffset = 0x6E6CC4;
 inline constexpr u32 HookInstruction = 0x14D57D48; // b 0x3c461e4
+
+// Other versions of the game: the loop's division is an SVC (Nx2OotNative::PatchFrameStep) that
+// answers with this step, a float's bits.
+inline std::atomic<bool> g_step_hooked{false};
+inline std::atomic<u32> g_step{0x3f800000};
 
 /// The game's delta (1.0 = one 60th of a second) for the frame that follows a present.
 class FrameDelta {

@@ -4,12 +4,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <bit>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <thread>
+#include <vector>
+#include <cstring>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -24,14 +29,25 @@
 #include "common/httplib.h"
 #include "common/logging.h"
 #include "common/scm_rev.h"
+#include "common/frame_rate_modes.h"
+#include "common/settings.h"
 #include "core/core.h"
+#include "core/memory.h"
 #include "mcp/host.h"
 #include "mcp/context.h"
 #include "mcp/control.h"
 #include "mcp/dashboard.h"
 #include "mcp/protocol.h"
 #include "mcp/server.h"
+#ifdef _WIN32
+#include "common/windows/cpu_layout.h"
+#endif
 #include "mcp/timeline.h"
+#include "video_core/nx2_debug_control.h"
+#include "video_core/shader_warm/shader_warm_builder.h"
+#include "video_core/nx2_perf.h"
+#include "video_core/nx2_occlusion.h"
+#include "video_core/gpu_split.h"
 #include "mcp/tools/tool_helpers.h"
 
 namespace Mcp {
@@ -649,6 +665,7 @@ std::string Server::Start() {
                         Common::FS::PathToUTF8String(DiscoveryPath()));
         }
     }
+    bridge_thread = std::thread([this] { BridgeLoop(); });
     timeline.Push(EventKind::State, 0, "mcp", "MCP server listening on " + Url());
     LOG_INFO(Debug_MCP, "MCP server listening on {}", Url());
     return {};
@@ -677,8 +694,301 @@ void Server::Stop() {
     if (http_thread.joinable()) {
         http_thread.join();
     }
+    if (bridge_thread.joinable()) {
+        bridge_thread.join();
+    }
     http.reset();
     LOG_INFO(Debug_MCP, "MCP server stopped");
+}
+
+/// v125 file bridge: an agent that cannot reach 127.0.0.1 (a shell in another machine with only
+/// this folder shared) drops <id>.req files, JSON {"tool": name, "args": {...}}, into
+/// <eden dir>/bridge; each runs as CallTool would and its result goes to <id>.res. The built-in
+/// "nx2_stacks" logs the GPU, GPU back, emulated cores and Vulkan threads' stacks now.
+void Server::BridgeLoop() {
+    namespace fs = std::filesystem;
+    const fs::path dir = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "bridge";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    LOG_INFO(Debug_MCP, "MCP file bridge on {}", Common::FS::PathToUTF8String(dir));
+    while (running.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::vector<fs::path> requests;
+        for (fs::directory_iterator it{dir, ec}, end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".req") {
+                requests.push_back(it->path());
+            }
+        }
+        std::sort(requests.begin(), requests.end());
+        for (const fs::path& request : requests) {
+            const std::string text =
+                Common::FS::ReadStringFromFile(request, Common::FS::FileType::TextFile);
+            // Removed before it runs: quit_emulator ends the process, and a request left behind
+            // would run again in the next instance.
+            fs::remove(request, ec);
+            fs::path result_path = request;
+            result_path.replace_extension(".res");
+            nlohmann::json out;
+            try {
+                const nlohmann::json in = nlohmann::json::parse(text);
+                const std::string tool = in.value("tool", std::string{});
+                const nlohmann::json args = in.value("args", nlohmann::json::object());
+                if (tool == "nx2_perf") {
+                    // Live NX2 optimization switches: {"off": [names], "on": [names]}.
+                    namespace Perf = VideoCommon::Nx2Perf;
+                    u64 mask = Perf::detail::live_off_mask.load(std::memory_order_relaxed);
+                    const auto apply = [&](const char* key, bool off) {
+                        for (const auto& item : args.value(key, nlohmann::json::array())) {
+                            const std::string want = item.get<std::string>();
+                            for (size_t i = 0; i < Perf::opt_names.size(); ++i) {
+                                if (Perf::opt_names[i] == want) {
+                                    mask = off ? (mask | (u64{1} << i)) : (mask & ~(u64{1} << i));
+                                }
+                            }
+                        }
+                    };
+                    if (mask != ~u64{0}) {
+                        apply("off", true);
+                        apply("on", false);
+                        Perf::detail::live_off_mask.store(mask, std::memory_order_relaxed);
+                    }
+                    nlohmann::json off_list = nlohmann::json::array();
+                    for (size_t i = 0; i < Perf::opt_names.size(); ++i) {
+                        if ((mask >> i) & 1) {
+                            off_list.push_back(std::string(Perf::opt_names[i]));
+                        }
+                    }
+                    out = {{"off", off_list}};
+                } else if (tool == "nx2_sample") {
+#ifdef _WIN32
+                    Common::Windows::SampleThreadFor(args.value("thread", std::string{"GPUBack"}),
+                                                     args.value("seconds", 5));
+                    out = {{"ok", true}, {"note", "report in the log when done"}};
+#else
+                    out = {{"error", "Windows only"}};
+#endif
+                } else if (tool == "nx2_reject") {
+                    // {"hashes": ["16 hex digits", ...], "reject": bool}: drops the draws and
+                    // dispatches of these programs while the game runs, or brings them back.
+                    std::vector<u64> hashes;
+                    for (const auto& hash : args.value("hashes", nlohmann::json::array())) {
+                        hashes.push_back(std::stoull(hash.get<std::string>(), nullptr, 16));
+                    }
+                    const u64 generation =
+                        VideoCore::Nx2Debug::SetRejected(hashes, args.value("reject", true));
+                    const bool applied =
+                        hashes.empty() || VideoCore::Nx2Debug::WaitRejectApplied(
+                                              generation, std::chrono::milliseconds{5000});
+                    out = {{"applied", applied},
+                           {"rejected", VideoCore::Nx2Debug::RejectedHashes().size()}};
+                } else if (tool == "nx2_game_files") {
+                    // {"game": path, "to": file}: the list of the game's files, or with "read":
+                    // [{"tree", "path", "offset", "size", "to"}] parts of them.
+                    namespace Warm = VideoCommon::ShaderWarm;
+                    const auto utf8 = [](const std::string& text) {
+                        return std::filesystem::path{std::u8string{text.begin(), text.end()}};
+                    };
+                    const auto game = utf8(args.at("game").get<std::string>());
+                    size_t done = 0;
+                    if (args.contains("read")) {
+                        for (const auto& part : args["read"]) {
+                            const auto bytes = Warm::ReadGameFile(
+                                system, game, part.value("tree", 0U), part.at("path").get<std::string>(),
+                                part.value("offset", u64{0}), part.value("size", u64{4096}));
+                            std::ofstream file{utf8(part.at("to").get<std::string>()),
+                                               std::ios::binary | std::ios::trunc};
+                            file.write(reinterpret_cast<const char*>(bytes.data()),
+                                       static_cast<std::streamsize>(bytes.size()));
+                            done += bytes.size();
+                        }
+                    } else {
+                        std::ofstream file{utf8(args.at("to").get<std::string>()), std::ios::trunc};
+                        for (const auto& entry : Warm::ListGameFiles(system, game)) {
+                            file << entry.tree << '\t' << entry.size << '\t' << entry.path << '\n';
+                            ++done;
+                        }
+                    }
+                    out = {{"done", done}};
+                } else if (tool == "nx2_capture") {
+                    // {"dir": path}: one whole frame, its passes and dispatches (manifest.jsonl).
+                    static u64 id = 1000;
+                    const std::filesystem::path directory{args.at("dir").get<std::string>()};
+                    std::filesystem::create_directories(directory);
+                    VideoCore::Nx2Debug::g_capture_frames = args.value("frames", 1U);
+                    VideoCore::Nx2Debug::g_capture_only =
+                        args.value("only", std::vector<std::string>{});
+                    VideoCore::Nx2Debug::RequestCapture({
+                        .id = ++id,
+                        .directory = directory,
+                        .sampled = args.value("sampled", false),
+                        .buffers = args.value("buffers", false),
+                        .sampled_max_bytes = args.value("max_kib", u64{64} << 10) << 10,
+                        .sampled_tics = {},
+                        .at_text = args.value("at_text", false),
+                    });
+                    const auto finished = VideoCore::Nx2Debug::WaitCapture(
+                        id, std::chrono::milliseconds{60000});
+                    out = {{"done", finished.has_value()},
+                           {"error", finished ? finished->error : std::string{}}};
+                } else if (tool == "nx2_measure") {
+                    // {"keep": bool}: Ocarina of Time's measurement tables (Nx2Debug::Measurements).
+                    auto& m = VideoCore::Nx2Debug::g_measurements;
+                    if (args.contains("keep")) {
+                        m.keep = args["keep"].get<bool>();
+                    }
+                    out = {{"keep", m.keep.load()},
+                           {"reads", m.reads.load()},
+                           {"values",
+                            {std::bit_cast<float>(m.value[0].load()),
+                             std::bit_cast<float>(m.value[1].load()),
+                             std::bit_cast<float>(m.value[2].load())}},
+                           {"tables",
+                            {fmt::format("{:#x}", m.table[0].load()),
+                             fmt::format("{:#x}", m.table[1].load()),
+                             fmt::format("{:#x}", m.table[2].load())}},
+                           {"changes",
+                            {m.changes[0].load(), m.changes[1].load(), m.changes[2].load()}},
+                           {"missing",
+                            {m.missing[0].load(), m.missing[1].load(), m.missing[2].load()}}};
+                } else if (tool == "nx2_peek") {
+                    // {"address": "hex", "rows": n, "ms": t}: samples a table of vec4 (weight, log2
+                    // luminance) in guest memory without flushing the GPU, and returns each state.
+                    const u64 address = std::stoull(args.at("address").get<std::string>(), nullptr, 16);
+                    const size_t rows = args.value("rows", 256);
+                    const u8* const data = system.ApplicationMemory().GetPointerSilent(address);
+                    nlohmann::json states = nlohmann::json::array();
+                    if (data != nullptr && rows <= 256) {
+                        std::vector<float> now(rows * 4), last;
+                        const auto begin = std::chrono::steady_clock::now();
+                        const auto length = std::chrono::milliseconds{args.value("ms", 2000)};
+                        while (std::chrono::steady_clock::now() - begin < length &&
+                               states.size() < 4000) {
+                            std::memcpy(now.data(), data, rows * 16);
+                            if (last.empty() ||
+                                std::memcmp(now.data(), last.data(), rows * 16) != 0) {
+                                last = now;
+                                double weight = 0, sum = 0, plain = 0;
+                                int zeros = 0;
+                                for (size_t i = 0; i < rows; ++i) {
+                                    weight += now[i * 4];
+                                    sum += now[i * 4] * now[i * 4 + 1];
+                                    plain += now[i * 4 + 1];
+                                    zeros += now[i * 4 + 1] == 0.0f;
+                                }
+                                states.push_back({std::chrono::duration_cast<std::chrono::microseconds>(
+                                                      std::chrono::steady_clock::now() - begin)
+                                                      .count(),
+                                                  zeros, weight, sum, plain});
+                            }
+                            std::this_thread::yield();
+                        }
+                    }
+                    out = {{"states", states}};
+                } else if (tool == "nx2_entries") {
+                    // {"on": bool} starts/stops counting (needs gpu_profile enabled), else reports.
+                    auto& h = VideoCommon::g_nx2_entry_hist;
+                    if (args.contains("on")) {
+                        if (args["on"].get<bool>()) {
+                            for (auto& v : h.kind_entries) v = 0;
+                            for (auto& v : h.kind_words) v = 0;
+                            for (auto& v : h.method_count) v = 0;
+                            for (auto& v : h.call_count) v = 0;
+                        }
+                        h.on = args["on"].get<bool>();
+                        out = {{"on", h.on.load()}};
+                    } else {
+                        nlohmann::json kinds = nlohmann::json::array();
+                        for (size_t i = 0; i < 8; ++i) {
+                            kinds.push_back({h.kind_entries[i].load(), h.kind_words[i].load()});
+                        }
+                        std::vector<std::pair<u64, u32>> methods;
+                        for (u32 i = 0; i < 0x1000; ++i) {
+                            if (const u64 c = h.method_count[i].load()) methods.emplace_back(c, i);
+                        }
+                        std::sort(methods.rbegin(), methods.rend());
+                        nlohmann::json top = nlohmann::json::array();
+                        for (size_t i = 0; i < methods.size() && i < 60; ++i) {
+                            top.push_back({fmt::format("{:#x}", methods[i].second), methods[i].first});
+                        }
+                        std::vector<std::pair<u64, u64>> calls;
+                        for (size_t i = 0; i < h.call_count.size(); ++i) {
+                            if (const u64 c = h.call_count[i].load()) calls.emplace_back(c, h.call_fn[i].load());
+                        }
+                        std::sort(calls.rbegin(), calls.rend());
+                        nlohmann::json ctop = nlohmann::json::array();
+                        for (size_t i = 0; i < calls.size() && i < 25; ++i) {
+                            ctop.push_back({fmt::format("{:#x}", calls[i].second), calls[i].first});
+                        }
+                        out = {{"kinds", kinds}, {"methods", top}, {"calls", ctop},
+                               {"image_base", fmt::format("{:#x}", reinterpret_cast<u64>(&VideoCommon::GpuSplit::Get))}};
+                    }
+                } else if (tool == "nx2_speed") {
+                    // {"limit": true|false, "percent": N}: the speed limit, live (false = unlocked).
+                    if (args.contains("limit")) {
+                        Settings::values.use_speed_limit.SetValue(args["limit"].get<bool>());
+                    }
+                    if (args.contains("percent")) {
+                        Settings::values.speed_limit.SetValue(args["percent"].get<u16>());
+                    }
+                    if (args.contains("fps")) { // 0, 30 or 90, for any title: to measure it
+                        Common::FrameRateModes::unlisted_allowed = true;
+                        Settings::values.nx2_frame_rate.SetValue(args["fps"].get<u32>());
+                    }
+                    out = {{"limit", Settings::values.use_speed_limit.GetValue()},
+                           {"fps", Settings::values.nx2_frame_rate.GetValue()},
+                           {"percent", Settings::values.speed_limit.GetValue()}};
+                } else if (tool == "nx2_pgo") {
+                    out = {{"result", VideoCommon::Nx2PgoControl(args.value("reset", false))}};
+                } else if (tool == "nx2_occlusion") {
+                    // {"mode": 0-3} sets OoT's occlusion mode live (-1: back to the variable's).
+                    namespace Occ = VideoCommon::Nx2Occlusion;
+                    if (args.contains("skip_tests")) {
+                        Occ::g_skip_tests.store(args["skip_tests"].get<bool>(),
+                                                std::memory_order_relaxed);
+                    }
+                    if (args.contains("mode")) {
+                        Occ::g_mode_override.store(args["mode"].get<int>(),
+                                                   std::memory_order_relaxed);
+                    }
+                    out = {{"mode", Occ::Mode()},
+                           {"lagged_visible", Occ::g_lagged_visible.load()},
+                           {"lagged_hidden", Occ::g_lagged_hidden.load()},
+                           {"lagged_unknown", Occ::g_lagged_unknown.load()},
+                           {"skip_tests", Occ::g_skip_tests.load()},
+                           {"test_draws", Occ::g_test_draws.load()},
+                           {"test_draws_skipped", Occ::g_test_draws_skipped.load()},
+                           {"test_draws_kept", Occ::g_test_draws_kept.load()},
+                           {"draws_total", VideoCommon::g_nx2_frame.draws.load()},
+                           {"census", [&] {
+                                nlohmann::json c = nlohmann::json::array();
+                                for (const auto& v : Occ::g_draw_census) {
+                                    c.push_back(v.load());
+                                }
+                                return c;
+                            }()},
+                           {"back_entries_total", VideoCommon::g_nx2_frame.back_entries.load()}};
+                } else if (tool == "nx2_stacks") {
+#ifdef _WIN32
+                    Common::Windows::LogOtherThreadStacks("(bridge)");
+                    out = {{"ok", true}, {"note", "stacks in the log"}};
+#else
+                    out = {{"error", "Windows only"}};
+#endif
+                } else {
+                    out = CallTool(tool, args).ToJson();
+                }
+            } catch (const std::exception& e) {
+                out = {{"error", e.what()}};
+            }
+            fs::path temp = request;
+            temp.replace_extension(".tmp");
+            const std::string dump = out.dump(1);
+            static_cast<void>(
+                Common::FS::WriteStringToFile(temp, Common::FS::FileType::TextFile, dump));
+            fs::rename(temp, result_path, ec);
+            fs::remove(request, ec);
+        }
+    }
 }
 
 } // namespace Mcp

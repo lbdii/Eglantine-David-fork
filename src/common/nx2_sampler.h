@@ -26,3 +26,8 @@ std::string Sample(const char* names, double seconds, const std::string& out);
 void NotePresent();
 
 } // namespace Nx2Sampler
+
+namespace Common::Nx2GpuSensors {
+/// EDEN_NX2_GPU_SENSORS=1: logs the AMD driver's load, clock and power of the GPU every 5 s.
+void Start();
+} // namespace Common::Nx2GpuSensors

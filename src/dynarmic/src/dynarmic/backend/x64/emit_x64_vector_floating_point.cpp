@@ -337,11 +337,24 @@ enum class CheckInputNaN {
 };
 
 template<size_t fsize, template<typename> class Indexer, typename Function>
-void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, CheckInputNaN check_input_nan = CheckInputNaN::No, typename NaNHandler<fsize, Indexer, 3>::function_type nan_handler = NaNHandler<fsize, Indexer, 3>::GetDefault()) {
+void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, CheckInputNaN check_input_nan = CheckInputNaN::No, typename NaNHandler<fsize, Indexer, 3>::function_type nan_handler = NaNHandler<fsize, Indexer, 3>::GetDefault(), void (Xbyak::CodeGenerator::*nondestructive)(const Xbyak::Xmm&, const Xbyak::Operand&, const Xbyak::Operand&) = nullptr) {
     static_assert(fsize == 32 || fsize == 64, "fsize must be either 32 or 64");
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+
+    if (nondestructive != nullptr && ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) && code.HasHostFeature(HostFeature::AVX) &&
+        !ctx.reg_alloc.Nx2XmmDiesHere(args[0])) {
+        // Eglantine v348: no copy of an operand that is used again.
+        const Xbyak::Xmm first = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm second = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            (code.*nondestructive)(result, first, second);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
     if (ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
         const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -576,19 +589,19 @@ void EmitX64::EmitFPVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorAdd32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addps, CheckInputNaN::No, NaNHandler<32, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vaddps);
 }
 
 void EmitX64::EmitFPVectorAdd64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addpd, CheckInputNaN::No, NaNHandler<64, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vaddpd);
 }
 
 void EmitX64::EmitFPVectorDiv32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divps, CheckInputNaN::No, NaNHandler<32, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vdivps);
 }
 
 void EmitX64::EmitFPVectorDiv64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divpd, CheckInputNaN::No, NaNHandler<64, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vdivpd);
 }
 
 void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
@@ -1242,11 +1255,11 @@ void EmitX64::EmitFPVectorMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorMul32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulps, CheckInputNaN::No, NaNHandler<32, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vmulps);
 }
 
 void EmitX64::EmitFPVectorMul64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulpd, CheckInputNaN::No, NaNHandler<64, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vmulpd);
 }
 
 template<typename FPT, bool needs_rounding_correction, bool needs_nan_correction>
@@ -1286,7 +1299,7 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
     if constexpr (fsize != 16) {
         const bool fpcr_controlled = inst->GetArg(3).GetU1();
-        const bool needs_rounding_correction = ctx.FPCR(fpcr_controlled).FZ();
+        const bool needs_rounding_correction = ctx.FPCR(fpcr_controlled).FZ() && !ctx.HasOptimization(OptimizationFlag::Unsafe_ReducedErrorFP);
         const bool needs_nan_correction = !(ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN));
 
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
@@ -1922,11 +1935,11 @@ void EmitX64::EmitFPVectorSqrt64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorSub32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subps, CheckInputNaN::No, NaNHandler<32, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vsubps);
 }
 
 void EmitX64::EmitFPVectorSub64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subpd, CheckInputNaN::No, NaNHandler<64, DefaultIndexer, 3>::GetDefault(), &Xbyak::CodeGenerator::vsubpd);
 }
 
 template<FP::RoundingMode rounding_mode>

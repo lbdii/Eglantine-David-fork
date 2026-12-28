@@ -17,7 +17,7 @@
 
 #include "common/diag_request.h"
 #include "common/game_presets.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"

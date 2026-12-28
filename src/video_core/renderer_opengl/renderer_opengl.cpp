@@ -11,7 +11,7 @@
 
 #include <glad/glad.h>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core_timing.h"

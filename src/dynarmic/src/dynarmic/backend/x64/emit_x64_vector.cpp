@@ -19,6 +19,7 @@
 #include "dynarmic/mcl/bit.hpp"
 #include "common/common_types.h"
 #include "dynarmic/mcl/function_info.hpp"
+#include "dynarmic/backend/x64/nx2_zero_extend.h"
 #include "dynarmic/backend/x64/xbyak.h"
 
 #include "dynarmic/backend/x64/abi.h"
@@ -38,8 +39,18 @@ using namespace Xbyak::util;
 #define ICODE(NAME) [&](auto... args) { if (esize == 32) code.NAME##d(args...); else code.NAME##q(args...); }
 
 template<typename Function>
-static void EmitVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+static void EmitVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, void (Xbyak::CodeGenerator::*nondestructive)(const Xbyak::Xmm&, const Xbyak::Xmm&, const Xbyak::Operand&)) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.Nx2XmmDiesHere(args[0])) {
+        // Eglantine v348: no copy of an operand that is used again.
+        auto const first = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const second = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        (code.*nondestructive)(result, first, second);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
     auto const xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -220,6 +231,21 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
+    // Eglantine v304: a float that is used as one stays in a vector register. Lane 0 is the
+    // register itself (whoever takes it ignores the other lanes).
+    if (inst->nx2_xmm && !args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) && code.HasHostFeature(HostFeature::AVX)) {
+        if (index == 0) {
+            ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        } else {
+            auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const result = ctx.reg_alloc.ScratchXmm(code);
+            code.vinsertps(result, source, source, u8((index << 6) | 0b1110));
+            ctx.reg_alloc.DefineValue(code, inst, result);
+        }
+        return;
+    }
+    inst->nx2_xmm = false;
+
     // TODO: DefineValue directly on Argument for index == 0
 
     const Xbyak::Reg32 dest = ctx.reg_alloc.ScratchGpr(code).cvt32();
@@ -240,6 +266,18 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+    if (inst->nx2_xmm && !args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) && code.HasHostFeature(HostFeature::AVX)) {
+        if (index == 0) {
+            ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        } else {
+            auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const result = ctx.reg_alloc.ScratchXmm(code);
+            code.vpsrldq(result, source, 8);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+        }
+        return;
+    }
+    inst->nx2_xmm = false;
 
     if (index == 0) {
         // TODO: DefineValue directly on Argument for index == 0
@@ -315,6 +353,12 @@ void EmitX64::EmitVectorSetElement32(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
+    if (Nx2Has(Nx2XmmScalars) && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc) && code.HasHostFeature(HostFeature::AVX)) {
+        auto const element = ctx.reg_alloc.UseXmm(code, args[2]);
+        code.insertps(source_vector, element, u8(index << 4));
+        ctx.reg_alloc.DefineValue(code, inst, source_vector);
+        return;
+    }
     if (code.HasHostFeature(HostFeature::SSE41)) {
         const Xbyak::Reg32 source_elem = ctx.reg_alloc.UseGpr(code, args[2]).cvt32();
 
@@ -338,6 +382,16 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
+    if (Nx2Has(Nx2XmmScalars) && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc) && code.HasHostFeature(HostFeature::AVX)) {
+        auto const element = ctx.reg_alloc.UseXmm(code, args[2]);
+        if (index == 0) {
+            code.movsd(source_vector, element);
+        } else {
+            code.movlhps(source_vector, element);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, source_vector);
+        return;
+    }
     if (code.HasHostFeature(HostFeature::SSE41)) {
         const Xbyak::Reg64 source_elem = ctx.reg_alloc.UseGpr(code, args[2]);
 
@@ -427,23 +481,23 @@ void EmitX64::EmitVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorAdd8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddb, &Xbyak::CodeGenerator::vpaddb);
 }
 
 void EmitX64::EmitVectorAdd16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddw, &Xbyak::CodeGenerator::vpaddw);
 }
 
 void EmitX64::EmitVectorAdd32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddd, &Xbyak::CodeGenerator::vpaddd);
 }
 
 void EmitX64::EmitVectorAdd64(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddq);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddq, &Xbyak::CodeGenerator::vpaddq);
 }
 
 void EmitX64::EmitVectorAnd(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pand);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pand, &Xbyak::CodeGenerator::vpand);
 }
 
 void EmitX64::EmitVectorAndNot(EmitContext& ctx, IR::Inst* inst) {
@@ -662,6 +716,9 @@ void EmitX64::EmitVectorBroadcastLower32(EmitContext& ctx, IR::Inst* inst) {
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     code.pshuflw(a, a, 0b01000100);
+    if (Nx2Has(Nx2XmmScalars) && !Nx2XmmZeroAbove(inst->GetArg(0), 64)) {
+        code.movq(a, a); // (A float's register may hold anything above it.)
+    }
 
     ctx.reg_alloc.DefineValue(code, inst, a);
 }
@@ -1249,24 +1306,24 @@ void EmitX64::EmitVectorDeinterleaveOddLower32(EmitContext& ctx, IR::Inst* inst)
 }
 
 void EmitX64::EmitVectorEor(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pxor);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pxor, &Xbyak::CodeGenerator::vpxor);
 }
 
 void EmitX64::EmitVectorEqual8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqb, &Xbyak::CodeGenerator::vpcmpeqb);
 }
 
 void EmitX64::EmitVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqw, &Xbyak::CodeGenerator::vpcmpeqw);
 }
 
 void EmitX64::EmitVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqd, &Xbyak::CodeGenerator::vpcmpeqd);
 }
 
 void EmitX64::EmitVectorEqual64(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqq);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqq, &Xbyak::CodeGenerator::vpcmpeqq);
         return;
     }
 
@@ -1361,20 +1418,20 @@ void EmitX64::EmitVectorExtractLower(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorGreaterS8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtb, &Xbyak::CodeGenerator::vpcmpgtb);
 }
 
 void EmitX64::EmitVectorGreaterS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtw, &Xbyak::CodeGenerator::vpcmpgtw);
 }
 
 void EmitX64::EmitVectorGreaterS32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtd, &Xbyak::CodeGenerator::vpcmpgtd);
 }
 
 void EmitX64::EmitVectorGreaterS64(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE42)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtq);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtq, &Xbyak::CodeGenerator::vpcmpgtq);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -1991,7 +2048,7 @@ void FallbackMinMaxU32(BlockOfCode& code, EmitContext& ctx, auto const& a, auto 
 
 void EmitX64::EmitVectorMaxS8(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsb);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsb, &Xbyak::CodeGenerator::vpmaxsb);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2007,12 +2064,12 @@ void EmitX64::EmitVectorMaxS8(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMaxS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsw, &Xbyak::CodeGenerator::vpmaxsw);
 }
 
 void EmitX64::EmitVectorMaxS32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsd);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsd, &Xbyak::CodeGenerator::vpmaxsd);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2067,12 +2124,12 @@ void EmitX64::EmitVectorMaxS64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMaxU8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxub);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxub, &Xbyak::CodeGenerator::vpmaxub);
 }
 
 void EmitX64::EmitVectorMaxU16(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxuw);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxuw, &Xbyak::CodeGenerator::vpmaxuw);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2084,7 +2141,7 @@ void EmitX64::EmitVectorMaxU16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorMaxU32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxud);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxud, &Xbyak::CodeGenerator::vpmaxud);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2160,7 +2217,7 @@ void EmitX64::EmitVectorMaxU64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorMinS8(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsb);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsb, &Xbyak::CodeGenerator::vpminsb);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2176,12 +2233,12 @@ void EmitX64::EmitVectorMinS8(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMinS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsw, &Xbyak::CodeGenerator::vpminsw);
 }
 
 void EmitX64::EmitVectorMinS32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsd);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsd, &Xbyak::CodeGenerator::vpminsd);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2232,12 +2289,12 @@ void EmitX64::EmitVectorMinS64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMinU8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminub);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminub, &Xbyak::CodeGenerator::vpminub);
 }
 
 void EmitX64::EmitVectorMinU16(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminuw);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminuw, &Xbyak::CodeGenerator::vpminuw);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2249,7 +2306,7 @@ void EmitX64::EmitVectorMinU16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorMinU32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminud);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminud, &Xbyak::CodeGenerator::vpminud);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2361,12 +2418,12 @@ void EmitX64::EmitVectorMultiply8(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMultiply16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmullw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmullw, &Xbyak::CodeGenerator::vpmullw);
 }
 
 void EmitX64::EmitVectorMultiply32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmulld);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmulld, &Xbyak::CodeGenerator::vpmulld);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2539,7 +2596,7 @@ void EmitX64::EmitVectorNot(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorOr(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::por);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::por, &Xbyak::CodeGenerator::vpor);
 }
 
 void EmitX64::EmitVectorPairedAddLower8(EmitContext& ctx, IR::Inst* inst) {
@@ -3890,10 +3947,10 @@ void EmitX64::EmitVectorRoundingHalvingAddS32(EmitContext& ctx, IR::Inst* inst) 
 static void EmitVectorRoundingHalvingAddUnsigned(size_t esize, EmitContext& ctx, IR::Inst* inst, BlockOfCode& code) {
     switch (esize) {
     case 8:
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgb);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgb, &Xbyak::CodeGenerator::vpavgb);
         return;
     case 16:
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgw);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgw, &Xbyak::CodeGenerator::vpavgw);
         return;
     case 32: {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -5303,19 +5360,19 @@ void EmitX64::EmitVectorSignedSaturatedShiftLeftUnsigned64(EmitContext& ctx, IR:
 }
 
 void EmitX64::EmitVectorSub8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubb, &Xbyak::CodeGenerator::vpsubb);
 }
 
 void EmitX64::EmitVectorSub16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubw, &Xbyak::CodeGenerator::vpsubw);
 }
 
 void EmitX64::EmitVectorSub32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubd, &Xbyak::CodeGenerator::vpsubd);
 }
 
 void EmitX64::EmitVectorSub64(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubq);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubq, &Xbyak::CodeGenerator::vpsubq);
 }
 
 void EmitX64::EmitVectorTable(EmitContext&, IR::Inst* inst) {
@@ -6312,6 +6369,10 @@ void EmitX64::EmitVectorZeroExtend64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorZeroUpper(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (!args[0].IsImmediate() && Nx2XmmZeroAbove(inst->GetArg(0), 64) && args[0].IsInXmm(ctx.reg_alloc)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     code.movq(a, a);  // TODO: !IsLastUse

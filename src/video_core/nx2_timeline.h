@@ -13,6 +13,7 @@
 #include <cstdlib>
 
 #include "common/common_types.h"
+#include "common/nx2_sched_trace.h"
 
 namespace VideoCommon::Nx2Timeline {
 
@@ -49,10 +50,11 @@ inline Stamps g_stamps;
 
 /// Guest thread: a command list was submitted. Returns its number (0 when off).
 [[nodiscard]] inline u64 OnSubmit(u32 words) {
-    if (!Enabled()) {
+    if (!Enabled() && !Common::Nx2SchedTrace::On()) {
         return 0;
     }
     const u64 seq = g_stamps.submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::Submit, seq, words);
     const size_t index = seq % Entries;
     g_stamps.front[index].store(0, std::memory_order_relaxed);
     g_stamps.back[index].store(0, std::memory_order_relaxed);
@@ -66,6 +68,7 @@ inline Stamps g_stamps;
 
 inline void OnFront(u64 seq) {
     if (seq != 0) {
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontDone, seq);
         g_stamps.front_cpu[seq % Entries].store(ThreadCpuNow(), std::memory_order_relaxed);
         g_stamps.front[seq % Entries].store(Now(), std::memory_order_release);
     }
@@ -73,6 +76,7 @@ inline void OnFront(u64 seq) {
 
 inline void OnBack(u64 seq) {
     if (seq != 0) {
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::BackDone, seq);
         g_stamps.back_cpu[seq % Entries].store(ThreadCpuNow(), std::memory_order_relaxed);
         g_stamps.back[seq % Entries].store(Now(), std::memory_order_release);
     }

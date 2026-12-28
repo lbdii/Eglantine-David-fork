@@ -83,8 +83,9 @@ void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR:
 
 /// A 8/16-bit load of VTX-HLE raw global memory: the aligned word that holds it, then the field.
 Id LoadRawSubword(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
-    if (!ctx.raw_global_memory) {
-        throw NotImplementedException("SPIR-V Instruction");
+    if (!Sirit::ValidId(ctx.load_global_func_u32)) {
+        LOG_WARNING(Shader_SPIRV, "Z-A build: {}-bit global load without a helper reads zero", bits);
+        return ctx.u32_zero_value;
     }
     const Id word_address{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}))};
     const Id word{ctx.CallGlobalLoad(ctx.load_global_func_u32, ctx.U32[1], word_address)};
@@ -99,7 +100,19 @@ Id LoadRawSubword(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
 /// A 8/16-bit store to VTX-HLE raw global memory: the field of the aligned word that holds it.
 void WriteRawSubword(EmitContext& ctx, Id address, Id value, u32 bits) {
     if (!ctx.raw_global_memory || !Sirit::ValidId(ctx.raw_global_subword_write_func)) {
-        throw NotImplementedException("SPIR-V Instruction");
+        if (!Sirit::ValidId(ctx.load_global_func_u32) || !Sirit::ValidId(ctx.write_global_func_u32)) {
+            LOG_WARNING(Shader_SPIRV, "Z-A build: {}-bit global store without a helper dropped", bits);
+            return;
+        }
+        // Not atomic: read the aligned word, insert the field, write it back.
+        const Id word_address{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}))};
+        const Id word{ctx.CallGlobalLoad(ctx.load_global_func_u32, ctx.U32[1], word_address)};
+        const Id byte_offset{ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpUConvert(ctx.U32[1], address),
+                                              ctx.Const(3u))};
+        const Id bit_offset{ctx.OpShiftLeftLogical(ctx.U32[1], byte_offset, ctx.Const(3u))};
+        const Id merged{ctx.OpBitFieldInsert(ctx.U32[1], word, value, bit_offset, ctx.Const(bits))};
+        ctx.OpFunctionCall(ctx.void_id, ctx.write_global_func_u32, word_address, merged);
+        return;
     }
     const Id word_address{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}))};
     const Id byte_offset{ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpUConvert(ctx.U32[1], address),

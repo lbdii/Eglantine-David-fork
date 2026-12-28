@@ -27,6 +27,7 @@ namespace VideoCommon::ShaderWarm {
 struct Result;
 } // namespace VideoCommon::ShaderWarm
 
+class QDialogButtonBox;
 class QLabel;
 class QProgressBar;
 class QPushButton;
@@ -37,6 +38,9 @@ bool ShaderWarmFilesExist(u64 title_id);
 
 /// Removes the title's pre-compiled shaders. Returns false and fills `error` on failure.
 bool DeleteShaderWarmFiles(u64 title_id, std::string& error);
+
+/// A pre-compilation's expected time, rounded up.
+QString PrecompileDurationText(double seconds);
 
 /// Pre-compiles a game's shaders from its files on a worker thread (the shader precache builder)
 /// and shows the game's icon, a progress bar animated between the builder's reports and the time
@@ -60,6 +64,8 @@ public:
 
 signals:
     void BuildFinished(bool ok);
+    /// The user chose to compile the shaders now; all: every one, else the heavy ones.
+    void PrecompileRequested(bool all);
 
 protected:
     void reject() override;
@@ -76,6 +82,7 @@ private:
     void Tick();
     void UpdateTimeLeft(double fraction, std::chrono::steady_clock::time_point now);
     void OnFinished(const VideoCommon::ShaderWarm::Result& result);
+    void ShowChoices();
 
     Core::System& system;
     std::filesystem::path game_path;
@@ -86,6 +93,8 @@ private:
     QLabel* time_label{};
     QLabel* result_label{};
     QPushButton* button{};
+    QDialogButtonBox* buttons{};
+    QWidget* choices{};
     QTimer* timer{};
 
     std::mutex reported_mutex;
@@ -98,6 +107,16 @@ private:
     /// (seconds since start, fraction) of the last reports, for the rate behind the time left.
     std::deque<std::pair<double, double>> samples;
     std::optional<double> seconds_left;
+
+    /// What each choice holds, counted on the worker once the files are read.
+    struct Choice {
+        size_t sets{};
+        size_t done{};
+        double seconds{};
+        u64 weight{};
+    };
+    Choice heavy;
+    Choice all;
 
     bool running{};
     bool stopping{};

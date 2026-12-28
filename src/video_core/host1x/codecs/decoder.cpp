@@ -4,7 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/settings.h"
 #include "video_core/host1x/codecs/decoder.h"
 #include "video_core/host1x/host1x.h"

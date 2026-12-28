@@ -17,6 +17,8 @@
 #include "common/settings.h"
 #include "video_core/host_shaders/blit_color_float_frag_spv.h"
 #include "video_core/host_shaders/blit_color_square_frag_spv.h"
+#include "video_core/host_shaders/blit_color_scale_frag_spv.h"
+#include <cstdlib>
 #include "video_core/host_shaders/blit_color_srgb_to_linear_frag_spv.h"
 #include "video_core/host_shaders/blit_color_msaa_frag_spv.h"
 #include "video_core/host_shaders/blit_depth_frag_spv.h"
@@ -120,6 +122,8 @@ struct TemporalUpscalePushConstants {
     float clip_motion;
     float kernel_motion;
     float padding;
+    std::array<float, 2> input_extent;  // 0: the whole input
+    std::array<float, 2> output_extent; // the history's size
 };
 
 // The vertex stage's PushConstants first, then temporal_sharpen.frag's FsrRcasCon.
@@ -730,6 +734,7 @@ BlitImageHelper::BlitImageHelper(const Device& device_, Scheduler& scheduler_,
       temporal_sharpen_frag(BuildShader(device, TEMPORAL_SHARPEN_FRAG_SPV)),
       blit_color_srgb_to_linear_frag(BuildShader(device, BLIT_COLOR_SRGB_TO_LINEAR_FRAG_SPV)),
       blit_color_square_frag(BuildShader(device, BLIT_COLOR_SQUARE_FRAG_SPV)),
+      blit_color_scale_frag(BuildShader(device, BLIT_COLOR_SCALE_FRAG_SPV)),
       blit_color_msaa_frag(BuildShader(device, BLIT_COLOR_MSAA_FRAG_SPV)),
       blit_depth_stencil_frag(device.IsExtShaderStencilExportSupported()
                              ? BuildShader(device, VULKAN_BLIT_DEPTH_STENCIL_FRAG_SPV)
@@ -870,7 +875,8 @@ void BlitImageHelper::TemporalUpscale(const Framebuffer* dst_framebuffer,
                                       const Region2D& dst_region,
                                       std::array<f32, 2> jitter, std::array<f32, 2> motion_scale,
                                       f32 current_weight, f32 kernel_scale, f32 clip_width,
-                                      f32 clip_motion, f32 kernel_motion) {
+                                      f32 clip_motion, f32 kernel_motion,
+                                      std::array<f32, 2> input_extent) {
     const VkPipelineLayout layout = *temporal_upscale_pipeline_layout;
     const VkPipeline pipeline = FindOrEmplaceTemporalUpscalePipeline(dst_framebuffer->RenderPass());
     const VkSampler sampler = *linear_sampler;
@@ -887,6 +893,9 @@ void BlitImageHelper::TemporalUpscale(const Framebuffer* dst_framebuffer,
         .clip_motion = clip_motion,
         .kernel_motion = kernel_motion,
         .padding = 0.0f,
+        .input_extent = input_extent,
+        .output_extent = {static_cast<float>(dst_region.end.x - dst_region.start.x),
+                          static_cast<float>(dst_region.end.y - dst_region.start.y)},
     };
     RecordShaderReadBarrier(scheduler, input_color);
     RecordShaderReadBarrier(scheduler, motion_vectors);
@@ -1491,8 +1500,24 @@ VkPipeline BlitImageHelper::FindOrEmplaceColorPipeline(const BlitImagePipelineKe
                                         ? *blit_color_srgb_to_linear_frag
                                     : key.operation == Operation::SrcCopySquare
                                         ? *blit_color_square_frag
+                                    : key.operation == Operation::SrcCopyScaled
+                                        ? *blit_color_scale_frag
                                         : *blit_color_to_color_frag;
     auto stages = MakeStages(*full_screen_vert, fragment);
+    static const float scale_value = [] {
+        const char* value = std::getenv("EDEN_NX2_ZA_SCALE");
+        return value ? static_cast<float>(std::atof(value)) : 2.0f;
+    }();
+    static constexpr VkSpecializationMapEntry scale_entry{2, 0, sizeof(float)};
+    const VkSpecializationInfo scale_info{
+        .mapEntryCount = 1,
+        .pMapEntries = &scale_entry,
+        .dataSize = sizeof(float),
+        .pData = &scale_value,
+    };
+    if (key.operation == Operation::SrcCopyScaled) {
+        stages[1].pSpecializationInfo = &scale_info;
+    }
     const std::array alpha_values{static_cast<u32>(key.alpha_compare), key.alpha_reference};
     constexpr std::array alpha_entries{
         VkSpecializationMapEntry{0, 0, sizeof(u32)},

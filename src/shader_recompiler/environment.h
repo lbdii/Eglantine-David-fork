@@ -156,6 +156,11 @@ public:
 
     [[nodiscard]] virtual TextureType ReadTextureType(u32 raw_handle) = 0;
 
+    /// Whether ReadTextureType only guesses: the program was built from the game's files.
+    [[nodiscard]] virtual bool GuessesTextureTypes() const {
+        return false;
+    }
+
     [[nodiscard]] virtual TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) = 0;
 
     [[nodiscard]] virtual bool IsTexturePixelFormatInteger(u32 raw_handle) = 0;

@@ -18,6 +18,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "common/nx2_regions.h"
+#include "common/windows/cpu_layout.h"
 #endif
 #include <cstring>
 #ifdef __GLIBC__
@@ -34,11 +36,18 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu_split.h"
+#include "common/nx2_front_wait.h"
+#include "common/nx2_sched_trace.h"
+#include "common/nx2_alloc_stats.h"
+#include "video_core/nx2_render_queue.h"
+#include "video_core/nx2_render_thread.h"
+#include "video_core/nx2_render_thread.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_sampler.h"
+#include "video_core/ring_scout.h"
 
 namespace VideoCommon {
 
@@ -57,16 +66,69 @@ void Pause() {
 }
 
 [[maybe_unused]] std::atomic<u32> g_back_thread_id{};
+[[maybe_unused]] std::atomic<s64> g_back_entry_start{};
+// EDEN_NX2_STALL_DUMP=1: the back's ring position, stored after each entry (a plain store), and
+// whether it is working; a watchdog logs its stack when it works without progress for 25 ms.
+std::atomic<u64> g_back_progress{};
+// The ring entry the back runs: a plain store.
+std::atomic<const u64*> g_back_entry{};
+std::atomic<bool> g_back_busy{};
+[[maybe_unused]] std::atomic<s64> g_back_wait_start{};
+[[maybe_unused]] std::atomic<s64> g_front_wait_start{};
 
 } // Anonymous namespace
 
 void GpuSplit::CheckOwner(const char* where) {
 #ifdef _WIN32
+    const DWORD thread = GetCurrentThreadId();
+    if (Nx2Render::Mode() == 3) {
+        // v200: with the render thread, it alone records while it has work; the back records
+        // only with the render thread idle (then it drains first); no other thread records.
+        auto& queue = Nx2Render::RenderQueue::Get();
+        if (Nx2Render::RenderQueue::OnRenderThread()) {
+            return;
+        }
+        if (thread == g_back_thread_id.load(std::memory_order_relaxed)) {
+            if (queue.Idle()) {
+                return;
+            }
+            static std::atomic<u32> back_reports{};
+            if (back_reports.fetch_add(1) < 12) {
+                void* frames[24];
+                const USHORT count = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+                std::string stack;
+                for (USHORT i = 0; i < count; ++i) {
+                    stack += fmt::format(" {:#x}", reinterpret_cast<u64>(frames[i]) -
+                                                       reinterpret_cast<u64>(&GpuSplit::Get));
+                }
+                LOG_ERROR(HW_GPU, "Render thread owner check: {} on the back with the render "
+                                  "thread busy (drained); stack (offsets from GpuSplit::Get):{}",
+                          where, stack);
+            }
+            queue.Drain(0);
+            return;
+        }
+        if (queue.render_busy.load(std::memory_order_acquire)) {
+            static std::atomic<u32> other_reports{};
+            if (other_reports.fetch_add(1) < 12) {
+                void* frames[24];
+                const USHORT count = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+                std::string stack;
+                for (USHORT i = 0; i < count; ++i) {
+                    stack += fmt::format(" {:#x}", reinterpret_cast<u64>(frames[i]) -
+                                                       reinterpret_cast<u64>(&GpuSplit::Get));
+                }
+                LOG_ERROR(HW_GPU, "Render thread owner check: {} on thread {} with the render "
+                                  "thread busy; stack (offsets from GpuSplit::Get):{}",
+                          where, thread, stack);
+            }
+        }
+        return;
+    }
     // Also while the back is idle: its idle hook submits (Scheduler::FlushDeferred).
     if (!instance.back_running.load(std::memory_order_acquire)) {
         return;
     }
-    const DWORD thread = GetCurrentThreadId();
     if (thread == g_back_thread_id.load(std::memory_order_relaxed)) {
         return;
     }
@@ -165,8 +227,15 @@ void GpuSplit::MaybeStart(Core::System& system_) {
         return;
     }
     system = &system_;
-    check_owner = std::getenv("EDEN_NX2_SPLIT_CHECK") != nullptr;
+    check_owner = std::getenv("EDEN_NX2_SPLIT_CHECK") != nullptr || Nx2Render::Mode() == 3;
+    {
+        const char* const value = std::getenv("EDEN_NX2_RING_LOG2");
+        const size_t log2 = value != nullptr ? std::strtoul(value, nullptr, 10) : 20;
+        RingWords = size_t{1} << std::clamp<size_t>(log2, 15, 20);
+        RingMask = RingWords - 1;
+    }
     ring = std::make_unique<u64[]>(RingWords);
+    Common::Nx2Regions::Name(ring.get(), RingWords * sizeof(u64), "front to back ring");
     verify_repeats = Nx2Perf::Verify() && Nx2Perf::On(Nx2Perf::Opt::DrawBeginCoalesce);
     back_thread = std::jthread([this](std::stop_token stop_token) { BackLoop(stop_token); });
     active = true;
@@ -186,7 +255,7 @@ void GpuSplit::Stop() {
     }
     back_thread.request_stop();
     wake.fetch_add(1, std::memory_order_seq_cst);
-    wake.notify_one();
+    Common::Nx2WaitAddress::NotifyAll(wake);
     back_thread.join();
     active = false;
     // The split is static and outlives the emulation session. The next session's back thread
@@ -201,6 +270,7 @@ void GpuSplit::Stop() {
     writes.Reset();
     std::ranges::fill(async_writes, u64{0});
     any_async_write = false;
+    async_count = 0;
     cb_words.clear();
     cb_words_lost = 0;
     note_memory = nullptr;
@@ -272,9 +342,20 @@ void GpuSplit::RequestIdleHook() {
 void GpuSplit::NotifyBack() {
     if (back_waiting.load(std::memory_order_seq_cst)) {
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        Common::Nx2WaitAddress::NotifyAll(wake);
     }
 }
+
+namespace {
+// v250: EDEN_NX2_FRONT_HITCH_MS=<n> logs front waits for the back from n ms (default 30).
+std::chrono::milliseconds FrontHitchThreshold() {
+    static const auto threshold = std::chrono::milliseconds{[] {
+        const char* value = std::getenv("EDEN_NX2_FRONT_HITCH_MS");
+        return value != nullptr ? std::strtoll(value, nullptr, 10) : 30LL;
+    }()};
+    return threshold;
+}
+} // namespace
 
 void GpuSplit::Drain(DrainSite site) {
     if (!active) {
@@ -284,6 +365,20 @@ void GpuSplit::Drain(DrainSite site) {
     if (consumed_cache == write_position && BackQuiet()) {
         return;
     }
+    struct HitchTimer {
+        DrainSite site;
+        std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+        ~HitchTimer() {
+            const auto took = std::chrono::steady_clock::now() - begin;
+            g_nx2_frame.front_wait_ns.fetch_add(static_cast<u64>(took.count()),
+                                                std::memory_order_relaxed);
+            if (took > FrontHitchThreshold()) {
+                LOG_WARNING(HW_GPU, "Hitch (front): drained {:.1f} ms ({})",
+                            std::chrono::duration<double, std::milli>(took).count(),
+                            drain_site_names[static_cast<size_t>(site)]);
+            }
+        }
+    } hitch_timer{site};
     Publish();
     hook_requested.store(true, std::memory_order_release);
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
@@ -342,12 +437,38 @@ bool GpuSplit::WaitFor(u64 target, DrainSite site) {
     if (consumed_cache >= target) {
         return false;
     }
+    struct HitchTimer {
+        DrainSite site;
+        std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+        ~HitchTimer() {
+            Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontWaited);
+            const auto took = std::chrono::steady_clock::now() - begin;
+            g_nx2_frame.front_wait_ns.fetch_add(static_cast<u64>(took.count()),
+                                                std::memory_order_relaxed);
+            if (took > FrontHitchThreshold()) {
+                LOG_WARNING(HW_GPU, "Hitch (front): waited {:.1f} ms for the back ({})",
+                            std::chrono::duration<double, std::milli>(took).count(),
+                            drain_site_names[static_cast<size_t>(site)]);
+            }
+        }
+    } hitch_timer{site};
+    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontWait, static_cast<u64>(site));
     wait_target.store(target, std::memory_order_seq_cst);
     Publish();
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Now() : 0;
+    Common::g_nx2_front_wait_start_ns.store(
+        std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+#ifdef _WIN32
+    g_front_wait_start.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                             std::memory_order_relaxed);
+#endif
     for (u32 spins = 0;; ++spins) {
         consumed_cache = consumed.load(std::memory_order_acquire);
         if (consumed_cache >= target) {
+            Common::g_nx2_front_wait_start_ns.store(0, std::memory_order_relaxed);
+#ifdef _WIN32
+            g_front_wait_start.store(0, std::memory_order_relaxed);
+#endif
             wait_target.store(~u64{0}, std::memory_order_relaxed);
             Nx2Profile::AddDrain(site, start);
             return true;
@@ -376,7 +497,7 @@ void GpuSplit::SleepForBack(u64 target, bool wait_for_idle) {
     if (back_running.load(std::memory_order_seq_cst) &&
         (consumed.load(std::memory_order_seq_cst) < target ||
          (wait_for_idle && !back_quiet.load(std::memory_order_seq_cst)))) {
-        front_wake.wait(seen, std::memory_order_seq_cst);
+        Common::Nx2WaitAddress::Wait(front_wake, seen);
     }
     front_waiting.store(false, std::memory_order_relaxed);
 }
@@ -435,6 +556,7 @@ bool GpuSplit::NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u
                         Tegra::g_nx2_sparse_low.load(std::memory_order_relaxed) < address + size;
     if (last_function_position > consumed_cache || sparse) {
         writes.Entry(Effect::Unknown, write_position);
+        writes.unknown_tag = {nullptr, sparse ? 0xfffffdU : 0xfffffeU, 0};
         return false;
     }
     constexpr GPUVAddr page_mask = ~GPUVAddr{0xfff};
@@ -443,13 +565,30 @@ bool GpuSplit::NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u
             const std::optional<DAddr> device = memory.GpuToCpuAddress(page);
             if (!device) {
                 note_memory = nullptr;
+                // v130 (Nx2Perf unmapped_writes): a write to a page with no mapping lands
+                // nowhere, so it is no unknown write for the acquires after it to wait for
+                // (Ocarina of Time: ~1000 a second, a fifth of the GPU thread's time waiting).
+                // Mappings a queued function may change are handled above.
+                if (Nx2Perf::On(Nx2Perf::Opt::UnmappedWrites)) {
+                    continue;
+                }
                 writes.Entry(Effect::Unknown, write_position);
+                writes.unknown_tag = {nullptr, 0xfffffcU, 0};
                 return false;
             }
             note_memory = &memory;
             note_page = page;
             note_device = *device & page_mask;
             note_function = last_function_position;
+        }
+        if (kind == WriteKind::Other && size <= 16) {
+            // v315: a semaphore release or a report: its own bytes. The driver keeps several
+            // semaphores side by side: with the whole page, the release of one held back the
+            // acquires of all the others until the back ran it.
+            const u64 begin = address > page ? address - page : 0;
+            const u64 end = (std::min)(address + size - page, GPUVAddr{0x1000});
+            writes.Write(note_device + begin, note_device + end, write_position, kind, true);
+            continue;
         }
         writes.Write(note_device, note_device + 0x1000, write_position, kind);
     }
@@ -460,6 +599,8 @@ void GpuSplit::NoteRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
                             u32 value, bool synchronous) {
     const bool noted = NoteWrite(memory, address, size, WriteKind::Other);
     if (const auto device = memory.GpuToCpuAddress(address)) {
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::Release, *device,
+                                       u64{value} | (size << 32) | (u64{synchronous} << 63));
         if (AcquireKnownReleaseEnabled() && synchronous && noted && (address & 3) == 0) {
             writes.Release(*device, write_position, value);
             if (size >= sizeof(u64)) {
@@ -468,6 +609,17 @@ void GpuSplit::NoteRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
         } else {
             NoteAsyncWrite(*device, size);
         }
+    }
+}
+
+void GpuSplit::NoteMaxRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
+                              u32 value) {
+    const bool noted = NoteWrite(memory, address, sizeof(u32), WriteKind::Other);
+    if (const auto device = memory.GpuToCpuAddress(address)) {
+        if (AcquireKnownReleaseEnabled() && noted && (address & 3) == 0) {
+            writes.Release(*device, write_position, value, true);
+        }
+        NoteAsyncWrite(*device, sizeof(u32));
     }
 }
 
@@ -614,6 +766,7 @@ void GpuSplit::StateMethodRun(Tegra::Engines::EngineInterface* engine, u32 metho
         }
         return;
     }
+    VideoCore::TargetAhead::NoteRegisters(method, arguments, count);
     SelectEngine(engine);
     const size_t words = 1 + (count + 1) / 2;
     u64* const entry = Reserve(words);
@@ -623,11 +776,38 @@ void GpuSplit::StateMethodRun(Tegra::Engines::EngineInterface* engine, u32 metho
     Commit(words, effect);
 }
 
+Nx2EntryHistogram g_nx2_entry_hist;
+
 size_t GpuSplit::Execute(const u64* entry, size_t words) {
     if (verify_repeats) [[unlikely]] {
         VerifyRepeat(entry[0]);
     }
-    return ExecuteImpl(entry, words);
+    const size_t size = ExecuteImpl(entry, words);
+    if (g_nx2_entry_hist.on.load(std::memory_order_relaxed)) [[unlikely]] {
+        const u64 head = entry[0];
+        const u32 kind = static_cast<u32>(head & 0xf);
+        auto& h = g_nx2_entry_hist;
+        h.kind_entries[kind & 7].fetch_add(1, std::memory_order_relaxed);
+        h.kind_words[kind & 7].fetch_add(size, std::memory_order_relaxed);
+        if (kind == static_cast<u32>(Kind::Call)) {
+            const u64 fn = entry[1];
+            const size_t slot = (fn >> 4) % Nx2EntryHistogram::CallSlots;
+            h.call_fn[slot].store(fn, std::memory_order_relaxed);
+            h.call_count[slot].fetch_add(1, std::memory_order_relaxed);
+        } else if (kind >= 2) {
+            const u32 method = static_cast<u32>((head >> 8) & 0xffff) & 0xfff;
+            h.method_count[method].fetch_add(1, std::memory_order_relaxed);
+            // Runs: count the methods consumed in this entry too.
+            if (kind == static_cast<u32>(Kind::StateMethod) || kind == static_cast<u32>(Kind::Method) ||
+                kind == static_cast<u32>(Kind::MaxwellMethod)) {
+                for (size_t i = 1; i < size && i < words; ++i) {
+                    const u32 m = static_cast<u32>((entry[i] >> 8) & 0xffff) & 0xfff;
+                    h.method_count[m].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return size;
 }
 
 YUZU_NO_INLINE size_t GpuSplit::ExecuteImpl(const u64* entry, size_t words) {
@@ -781,14 +961,54 @@ YUZU_NO_INLINE size_t GpuSplit::ExecuteImpl(const u64* entry, size_t words) {
     }
     case Kind::Call: {
         const size_t payload = static_cast<size_t>((head >> 8) & 0xffffff);
-        reinterpret_cast<void (*)(const u64*)>(entry[1])(entry + 2);
+        const auto thunk = reinterpret_cast<void (*)(const u64*)>(entry[1]);
+        if (Nx2Render::Mode() == 3) [[unlikely]] {
+            const u64 thunk_class = (head >> 32) & 3;
+            if (thunk_class == ThunkRender) {
+                std::vector<u64> words(entry + 2, entry + 2 + payload);
+                Nx2Render::RenderQueue::Get().Post([thunk, words = std::move(words)] {
+                    Nx2Render::RenderQueue::Get().current_job.store("render thunk",
+                                                                    std::memory_order_relaxed);
+                    thunk(words.data());
+                });
+                return 2 + payload;
+            }
+            if (thunk_class == ThunkDrain) {
+                Nx2Render::RenderQueue::Get().Drain(1);
+            }
+        }
+        thunk(entry + 2);
         return 2 + payload;
     }
     }
     return 1;
 }
 
+void GpuSplit::PublishConsumed(u64 position) {
+    if (Nx2Render::Mode() == 3) {
+        // v181: the front's waits mean "its effects happened": the render thread runs them.
+        Nx2Render::RenderQueue::Get().Post([this, position] {
+            Nx2Render::RenderQueue::Get().current_job.store("publish consumed",
+                                                            std::memory_order_relaxed);
+            consumed.store(position, std::memory_order_seq_cst);
+            NotifyFront();
+        });
+        return;
+    }
+    consumed.store(position, std::memory_order_seq_cst);
+    NotifyFront();
+}
+
 void GpuSplit::RunIdleHook() {
+    if (Nx2Render::Queueing()) {
+        // v202: the hook submits the Vulkan scheduler. Only run it when the render
+        // thread is idle with nothing queued; otherwise the render thread is busy and
+        // will flush on its own, so skip (posting it flooded the queue: 6 fps).
+        auto& q = Nx2Render::RenderQueue::Get();
+        if (!q.Idle()) {
+            return;
+        }
+    }
     Nx2Profile::Scope scope{Nx2Profile::Zone::BackIdleHook};
     idle_hook(idle_argument);
 }
@@ -796,6 +1016,7 @@ void GpuSplit::RunIdleHook() {
 void GpuSplit::BackLoop(std::stop_token stop_token) {
     using Tegra::Engines::Maxwell3D;
     Common::SetCurrentThreadName("GPUBack");
+    Common::Nx2Alloc::TrackThisThread("GPUBack");
     on_back_thread = true;
     back_running.store(true, std::memory_order_release);
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
@@ -803,10 +1024,70 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     system->RegisterHostThread();
 #ifdef _WIN32
     g_back_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    static const bool stall_dump = [] {
+        const char* value = std::getenv("EDEN_NX2_STALL_DUMP");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (stall_dump) {
+        static std::jthread stall_watchdog([](std::stop_token stop) {
+            u64 last_progress = ~u64{0};
+            int stalled_ms = 0;
+            bool reported = false;
+            int dumps = 0;
+            int others_dumps = 0;
+            // Not during boot and loading (the first 90 s used all the dumps up before).
+            const auto started = std::chrono::steady_clock::now();
+            while (!stop.stop_requested() && dumps < 200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                const u64 progress = g_back_progress.load(std::memory_order_relaxed);
+                const bool busy = g_back_busy.load(std::memory_order_relaxed);
+                if (!busy || progress != last_progress) {
+                    if (reported) {
+                        LOG_WARNING(HW_GPU, "Back stall ended after {} ms in one entry",
+                                    stalled_ms);
+                    }
+                    last_progress = progress;
+                    stalled_ms = 0;
+                    reported = false;
+                    continue;
+                }
+                stalled_ms += 2;
+                // v123: 10 ms (the wall-jump hitch had no single 25 ms entry), only the back's
+                // own stack (suspending every thread froze the game), others only past 60 ms.
+                if (stalled_ms >= 10 && !reported &&
+                    std::chrono::steady_clock::now() - started > std::chrono::seconds(60)) {
+                    reported = true;
+                    ++dumps;
+                    // Stalled in it: the entry is still in the ring.
+                    const u64* const entry = g_back_entry.load(std::memory_order_relaxed);
+                    const u64 head = entry != nullptr ? entry[0] : 0;
+                    const u64 fn = static_cast<Kind>(head & 0xf) == Kind::Call ? entry[1] : 0;
+                    const u64 base = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+                    LOG_WARNING(HW_GPU,
+                                "Back stalled in entry: kind {} method {:#x}, call offset {:#x}",
+                                static_cast<u32>(head & 0xf), (head >> 8) & 0xffff,
+                                fn >= base ? fn - base : fn);
+                    Common::Windows::LogThreadStack(
+                        g_back_thread_id.load(std::memory_order_relaxed),
+                        "back stalled 10 ms in one entry");
+                }
+                if (stalled_ms == 60 && others_dumps < 8) {
+                    ++others_dumps;
+                    Common::Windows::LogOtherThreadStacks("while the back is stalled 60 ms");
+                }
+            }
+        });
+    }
 #endif
     static constexpr bool direct_loop = true;
     static constexpr bool short_spin = true;
-    const u32 spin_limit = short_spin ? 256 : 8192;
+    // EDEN_NX2_BACK_SPIN: pauses before the back sleeps (default 256). With the back on its own
+    // core (EDEN_NX2_CPU_LAYOUT), a longer spin spares the front most wake-up system calls.
+    const u32 spin_limit = [] {
+        const char* value = std::getenv("EDEN_NX2_BACK_SPIN");
+        return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10))
+                                : (short_spin ? 256U : 8192U);
+    }();
     const u64* const ring_data = ring.get();
     const char* const stats_env = std::getenv("EDEN_NX2_REPLAY_STATS");
     const bool collect_stats = stats_env != nullptr && stats_env[0] == '1';
@@ -866,11 +1147,147 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     u32 report_batches = 0;
     u64 read_position = 0;
+    static_assert(static_cast<u64>(Kind::StateBlock) == RingScout::StateBlock &&
+                  static_cast<u64>(Kind::Method) == RingScout::Method &&
+                  static_cast<u64>(Kind::Call) == RingScout::Call);
+    const RingScout::Format ScoutFormat{.mask = RingMask, .has_segment = HasSegment};
+    RingScout scout;
+    // EDEN_NX2_RING_SCOUT=1: prefetches ahead of the draws. Off: 4.24 us a draw with them, 4.12
+    // without (market, 40 s each). EDEN_NX2_HITCH=1 times each entry.
+    static const bool use_scout = [] {
+        const char* value = std::getenv("EDEN_NX2_RING_SCOUT");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool fast_run = [&] {
+        const char* value = std::getenv("EDEN_NX2_HITCH");
+        return (value == nullptr || value[0] != '1') && !collect_stats;
+    }();
+#ifdef _WIN32
+    // Black box: the front has waited 150 ms for the back, which is stuck in something (seen once
+    // for 12 s, with the whole desktop frozen): log what every thread does, again after 1 s and
+    // 4 s. At most 12 times. Off since v485 (EDEN_NX2_BLACK_BOX=1): walking the stack of a thread
+    // stopped in game code ended the emulator while Pokemon Legends: Z-A started.
+    static const bool black_box = [] {
+        const char* value = std::getenv("EDEN_NX2_BLACK_BOX");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (black_box) {
+        static std::jthread watcher([](std::stop_token stop) {
+            constexpr std::array<s64, 3> Steps{150, 1000, 4000};
+            s64 seen = 0;
+            size_t step = 0;
+            int dumps = 0;
+            while (!stop.stop_requested() && dumps < 12) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const s64 start = g_front_wait_start.load(std::memory_order_relaxed);
+                if (start != seen) {
+                    seen = start;
+                    step = 0;
+                }
+                if (start == 0 || step == Steps.size()) {
+                    continue;
+                }
+                const s64 waited =
+                    (std::chrono::steady_clock::now().time_since_epoch().count() - start) / 1'000'000;
+                if (waited >= Steps[step]) {
+                    LOG_WARNING(HW_GPU, "Black box: front waiting {} ms for the back", waited);
+                    Common::Windows::LogOtherThreadStacks("black box");
+                    ++step;
+                    ++dumps;
+                }
+            }
+        });
+    }
+#endif
     while (!stop_token.stop_requested()) {
         Nx2Profile::Report("GPU back thread");
         u64 available = published.load(std::memory_order_acquire);
         if (available == read_position) {
             Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
+#ifdef _WIN32
+            // EDEN_NX2_IDLE_DUMP=1: the back starved for 40 ms (a spike frame where neither GPU
+            // thread works): log what the front, the emulated cores and the Vulkan threads do.
+            static const bool idle_dump = [] {
+                const char* value = std::getenv("EDEN_NX2_IDLE_DUMP");
+                return value != nullptr && value[0] == '1';
+            }();
+            if (idle_dump) [[unlikely]] {
+                g_back_wait_start.store(
+                    std::chrono::steady_clock::now().time_since_epoch().count(),
+                    std::memory_order_relaxed);
+                static std::jthread idle_watchdog([](std::stop_token stop) {
+                    // v123b: 25 ms (the recurring 35-40 ms hitches are the back starving: the
+                    // front or the game was late), after the first 60 s, and the end logged.
+                    s64 reported = 0;
+                    int dumps = 0;
+                    const auto started = std::chrono::steady_clock::now();
+                    while (!stop.stop_requested() && dumps < 40) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        const s64 start = g_back_wait_start.load(std::memory_order_relaxed);
+                        const s64 now =
+                            std::chrono::steady_clock::now().time_since_epoch().count();
+                        if (reported != 0 && start != reported) {
+                            LOG_WARNING(HW_GPU, "Back starve ended after {} ms",
+                                        (now - reported) / 1'000'000);
+                            reported = 0;
+                        }
+                        // v251: the front waited 12 ms for the back (spike frames at the
+                        // market): what the back is doing.
+                        static s64 front_reported = 0;
+                        const s64 front_start = g_front_wait_start.load(std::memory_order_relaxed);
+                        static const auto dump_after = std::chrono::seconds{[] {
+                            const char* value = std::getenv("EDEN_NX2_IDLE_DUMP_AFTER");
+                            return value != nullptr ? std::strtoll(value, nullptr, 10) : 60LL;
+                        }()};
+                        if (front_start != 0 && front_start != front_reported &&
+                            now - front_start > 12'000'000 &&
+                            std::chrono::steady_clock::now() - started > dump_after) {
+                            front_reported = front_start;
+                            ++dumps;
+                            LOG_WARNING(HW_GPU, "Front waited 12 ms for the back: stacks follow");
+                            Common::Windows::LogOtherThreadStacks("front waits");
+                        }
+                        if (start != 0 && start != reported && reported == 0 &&
+                            now - start > 25'000'000 &&
+                            std::chrono::steady_clock::now() - started >
+                                std::chrono::seconds(60)) {
+                            reported = start;
+                            ++dumps;
+                            LOG_WARNING(HW_GPU, "Back starved for 25 ms: stacks follow");
+                            Common::Windows::LogOtherThreadStacks("back starved");
+                        }
+                    }
+                });
+            }
+#endif
+            g_back_busy.store(false, std::memory_order_relaxed);
+            struct WaitClock {
+                std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+                WaitClock() {
+                    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::BackIdle);
+                    Common::g_nx2_back_wait_start_ns.store(begin.time_since_epoch().count(),
+                                                           std::memory_order_relaxed);
+                }
+                ~WaitClock() {
+                    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::BackBusy);
+                    Common::g_nx2_back_wait_start_ns.store(0, std::memory_order_relaxed);
+                    g_back_busy.store(true, std::memory_order_relaxed);
+#ifdef _WIN32
+                    g_back_wait_start.store(0, std::memory_order_relaxed);
+#endif
+                    // Only the back adds: a plain add, not a locked one.
+                    const auto add = [](std::atomic<u64>& value, u64 amount) {
+                        value.store(value.load(std::memory_order_relaxed) + amount,
+                                    std::memory_order_relaxed);
+                    };
+                    const u64 took =
+                        static_cast<u64>((std::chrono::steady_clock::now() - begin).count());
+                    add(g_nx2_frame.back_wait_ns, took);
+                    const size_t bucket = took < 20'000 ? 0 : took < 100'000 ? 1 : took < 1'000'000 ? 2 : 3;
+                    add(g_nx2_frame.gap_count[bucket], 1);
+                    add(g_nx2_frame.gap_ns[bucket], took);
+                }
+            } wait_clock;
             back_idle.store(true, std::memory_order_relaxed);
             // The front usually sends more within microseconds: spin briefly before sleeping.
             for (u32 spins = 0; spins < spin_limit && available == read_position &&
@@ -904,7 +1321,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         stop_token.stop_requested()) {
                         break;
                     }
-                    wake.wait(seen, std::memory_order_seq_cst);
+                    Common::Nx2WaitAddress::Wait(wake, seen);
                 }
                 back_waiting.store(false, std::memory_order_seq_cst);
                 back_idle.store(false, std::memory_order_relaxed);
@@ -916,7 +1333,50 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         // Before any entry runs, so a front that sees these entries consumed also sees this.
         back_quiet.store(false, std::memory_order_seq_cst);
         const bool plain_replay = direct_loop && !verify_repeats;
+        u64 batch_entries = 0;
+        scout.due = 0;
         while (read_position != available) {
+            if (plain_replay && fast_run && !Nx2Profile::Enabled()) [[likely]] {
+                // v311: entry after entry, with only what each one needs, until the ring space has
+                // to be handed back or the front asks for something.
+                const u64 run_end = (std::min)(available, last_store + 4096);
+                do {
+                    const size_t index = read_position & RingMask;
+                    const u64* const entry = ring_data + index;
+                    g_back_entry.store(entry, std::memory_order_relaxed);
+                    if (read_position >= scout.due) {
+                        const auto* const engine = back_engine;
+                        if (use_scout && engine != nullptr && engine->fast_maxwell3d) {
+                            scout.Advance(ring_data, ScoutFormat, read_position, available,
+                                          *static_cast<const Tegra::Engines::Maxwell3D*>(engine));
+                        }
+                    }
+                    const size_t size = ExecuteImpl(
+                        entry, std::min<u64>(available - read_position, RingWords - index));
+                    read_position += size != 0 ? size : RingWords - index;
+                    g_back_progress.store(read_position, std::memory_order_relaxed);
+                    ++batch_entries;
+                } while (read_position < run_end &&
+                         !hook_requested.load(std::memory_order_relaxed) &&
+                         read_position < wait_target.load(std::memory_order_relaxed));
+                if (hook_requested.load(std::memory_order_relaxed) &&
+                    idle_hook != nullptr) [[unlikely]] {
+                    hook_requested.store(false, std::memory_order_seq_cst);
+                    RunIdleHook();
+                }
+                if (read_position != available &&
+                    (read_position - last_store >= 4096 ||
+                     read_position >= wait_target.load(std::memory_order_relaxed))) {
+                    if (idle_hook != nullptr &&
+                        read_position >= wait_target.load(std::memory_order_relaxed)) {
+                        RunIdleHook();
+                    }
+                    PublishConsumed(read_position);
+                    last_store = read_position;
+                }
+                continue;
+            }
+            ++batch_entries;
             const size_t index = read_position & RingMask;
             const u64 head = collect_stats ? ring_data[index] : 0;
             const auto kind = static_cast<Kind>(head & 0xf);
@@ -924,7 +1384,55 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                                  (kind == Kind::MaxwellMethod || kind == Kind::Method) &&
                                  back_engine != nullptr && back_engine->fast_maxwell3d;
             size_t size;
-            if (plain_replay && !Nx2Profile::Enabled()) {
+            static const bool hitch_log = [] {
+                const char* value = std::getenv("EDEN_NX2_HITCH");
+                return value != nullptr && value[0] == '1';
+            }();
+            if (hitch_log) [[unlikely]] {
+                const u64 entry_head = ring_data[index];
+                const auto hitch_begin = std::chrono::steady_clock::now();
+#ifdef _WIN32
+                g_back_entry_start.store(hitch_begin.time_since_epoch().count() + 1,
+                                         std::memory_order_relaxed);
+                static std::jthread watchdog([](std::stop_token stop) {
+                    s64 reported = 0;
+                    while (!stop.stop_requested()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                        const s64 start = g_back_entry_start.load(std::memory_order_relaxed);
+                        const s64 now =
+                            std::chrono::steady_clock::now().time_since_epoch().count();
+                        if (start != 0 && start != reported &&
+                            now - start > 25'000'000) { // 25 ms into one entry
+                            reported = start;
+                            Common::Windows::LogThreadStack(
+                                g_back_thread_id.load(std::memory_order_relaxed),
+                                "back entry over 25 ms");
+                            static int dumps = 0;
+                            if (dumps++ < 40) {
+                                Common::Windows::LogOtherThreadStacks("while the back waits");
+                            }
+                        }
+                    }
+                });
+#endif
+                size = ExecuteImpl(ring_data + index,
+                                   std::min<u64>(available - read_position, RingWords - index));
+#ifdef _WIN32
+                g_back_entry_start.store(0, std::memory_order_relaxed);
+#endif
+                const auto took = std::chrono::steady_clock::now() - hitch_begin;
+                if (took > std::chrono::milliseconds(8)) {
+                    const auto entry_kind = static_cast<Kind>(entry_head & 0xf);
+                    const u64 fn = entry_kind == Kind::Call ? ring_data[index + 1] : 0;
+                    LOG_WARNING(HW_GPU,
+                                "Hitch (back): {:.1f} ms in one entry: kind {} method {:#x} "
+                                "call {:#x} (base {:#x})",
+                                std::chrono::duration<double, std::milli>(took).count(),
+                                static_cast<u32>(entry_kind), (entry_head >> 8) & 0xffff,
+                                fn, reinterpret_cast<u64>(&GpuSplit::Get));
+                }
+            } else if (plain_replay && !Nx2Profile::Enabled()) {
+                g_back_entry.store(ring_data + index, std::memory_order_relaxed);
                 size = ExecuteImpl(ring_data + index,
                                    std::min<u64>(available - read_position, RingWords - index));
             } else {
@@ -936,6 +1444,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 stats.Record(head, size, maxwell);
             }
             read_position += size != 0 ? size : RingWords - index;
+            g_back_progress.store(read_position, std::memory_order_relaxed);
             if (hook_requested.load(std::memory_order_relaxed) &&
                 idle_hook != nullptr) [[unlikely]] {
                 hook_requested.store(false, std::memory_order_seq_cst);
@@ -950,11 +1459,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     read_position >= wait_target.load(std::memory_order_relaxed)) {
                     RunIdleHook();
                 }
-                consumed.store(read_position, std::memory_order_seq_cst);
+                PublishConsumed(read_position);
                 last_store = read_position;
-                NotifyFront();
             }
         }
+        g_nx2_frame.back_entries.fetch_add(batch_entries, std::memory_order_relaxed);
         const bool flush_for_front =
             read_position >= wait_target.load(std::memory_order_acquire) ||
             hook_requested.load(std::memory_order_acquire);
@@ -962,8 +1471,10 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             hook_requested.store(false, std::memory_order_seq_cst);
             RunIdleHook();
         }
-        consumed.store(read_position, std::memory_order_seq_cst);
-        NotifyFront();
+        PublishConsumed(read_position);
+        if (Nx2Render::Mode() == 3) {
+            Nx2Render::RenderQueue::Get().Flush();
+        }
         if (collect_stats && (++report_batches & 0xff) == 0) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= next_report) {
@@ -974,7 +1485,77 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     }
     back_running.store(false, std::memory_order_seq_cst);
     front_wake.fetch_add(1, std::memory_order_seq_cst);
-    front_wake.notify_all();
+    Common::Nx2WaitAddress::NotifyAll(front_wake);
 }
 
+} // namespace VideoCommon
+
+namespace VideoCommon {
+void GpuSplit::RegisterRenderThread() {
+    if (instance.system != nullptr) {
+        instance.system->RegisterHostThread();
+    }
+}
+} // namespace VideoCommon
+
+namespace VideoCommon::Nx2Render {
+void RenderThread::Start() {
+    if (started.load(std::memory_order_acquire)) {
+        return;
+    }
+    started.store(true, std::memory_order_release);
+    thread = std::jthread([this](std::stop_token stop) { Loop(stop); });
+}
+
+void RenderThread::Loop(std::stop_token stop) {
+    Common::SetCurrentThreadName("GPURender");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    GpuSplit::MarkRenderThreadAsBack();
+    GpuSplit::RegisterRenderThread();
+    LOG_INFO(HW_GPU, "Render thread started (EDEN_NX2_RENDER_THREAD={}): the back's draws run "
+                     "here",
+             Mode());
+    u64 handled = 0;
+    while (!stop.stop_requested()) {
+        u64 now = posted.load(std::memory_order_acquire);
+        for (u32 spins = 0; now == handled && spins < 4096; ++spins) {
+            Pause();
+            now = posted.load(std::memory_order_acquire);
+        }
+        if (now == handled) {
+            posted.wait(handled, std::memory_order_acquire);
+            continue;
+        }
+        const Job fn = job.load(std::memory_order_acquire);
+        fn(job_arg);
+        ++handled;
+        done.store(handled, std::memory_order_release);
+        done.notify_one();
+    }
+}
+} // namespace VideoCommon::Nx2Render
+
+#ifdef EDEN_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_reset_counters(void);
+extern "C" void __llvm_profile_set_filename(const char*);
+#endif
+namespace VideoCommon {
+int Nx2PgoControl(bool reset) {
+#ifdef EDEN_PGO_GEN
+    if (reset) {
+        __llvm_profile_reset_counters();
+        return 1;
+    }
+    // A name of its own each time, without %m: a profile already there would be merged into the
+    // live counters. Nothing else writes them (a periodic writer spoiled the profile of v306).
+    static int written = 0;
+    const std::string name = fmt::format("eglantine-pgo-{}.profraw", ++written);
+    __llvm_profile_set_filename(name.c_str());
+    return __llvm_profile_write_file() == 0 ? 1 : -1;
+#else
+    (void)reset;
+    return 0;
+#endif
+}
 } // namespace VideoCommon

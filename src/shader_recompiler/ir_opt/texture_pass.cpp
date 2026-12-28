@@ -1422,6 +1422,23 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
         }
     }
+    // Built from the game's files, with no texture to look at: the size of the one another
+    // instruction reads has that instruction's type; else most are plain 2D ones.
+    std::unordered_map<u64, TextureType> guessed_types;
+    const bool guess_types{env.GuessesTextureTypes()};
+    const auto place_of = [](const ConstBufferAddr& cbuf) {
+        return u64{cbuf.index} << 32 | cbuf.offset;
+    };
+    if (guess_types) {
+        for (const TextureInst& texture_inst : to_replace) {
+            if (IndexedInstruction(*texture_inst.inst) != IR::Opcode::ImageQueryDimensions &&
+                !texture_inst.cbuf.bindless && texture_inst.cbuf.handle_program == ~0U) {
+                guessed_types.try_emplace(
+                    place_of(texture_inst.cbuf),
+                    texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
+            }
+        }
+    }
     for (TextureInst& texture_inst : to_replace) {
         // TODO: Handle arrays
         IR::Inst* const inst{texture_inst.inst};
@@ -1442,6 +1459,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             } else if (const auto it{handle_program_types.find(cbuf.handle_program)};
                 it != handle_program_types.end()) {
                 flags.type.Assign(it->second);
+            } else if (guess_types) {
+                const auto same{guessed_types.find(place_of(cbuf))};
+                flags.type.Assign(same != guessed_types.end() ? same->second
+                                                              : TextureType::Color2D);
             } else {
                 flags.type.Assign(ReadTextureTypeCached(env, cbuf));
             }

@@ -84,6 +84,16 @@ public:
     Inst* next_pseudoop = nullptr; //8 (14)
     unsigned use_count = 0; //4 (0)
     unsigned name = 0; //4 (4)
+    // Eglantine v304: side data of the late passes (ir/nx2_late_passes.cpp), read by the x64 backend.
+    s32 nx2_disp = 0; ///< Memory accesses: added to the address argument
+    u8 nx2_kind = 0;  ///< Fused compares: Nx2FlagKind
+    u8 nx2_cond = 0;  ///< Fused compares: IR::Cond
+    bool nx2_xmm = false;    ///< The result is wanted in a vector register
+    u8 nx2_sign = 0;         ///< Loads: sign extend to that many bits (0: zero extend)
+    u8 nx2_shift = 0;        ///< Add64: the second operand is shifted left by that much
+    u16 nx2_xmm_uses = 0;    ///< (While marking) uses that want it in a vector register
+    bool nx2_upper_first = false; ///< (While emitting) scalar floats: the rest of the result's
+                                  ///< register is that of the first argument's
     alignas(64) std::array<Value, max_arg_count> args; //16 * 4 = 64 (1 cache line)
 };
 //static_assert(sizeof(Inst) == 128);

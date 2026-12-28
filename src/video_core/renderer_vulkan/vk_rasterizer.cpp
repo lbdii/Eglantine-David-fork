@@ -7,11 +7,18 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_like_ocarina.h"
 #include "common/cityhash.h"
+#include "common/nx2_live.h"
+#include "common/nx2_sched_trace.h"
+#include "video_core/za_debug.h"
+#include "video_core/nx2_frame_signature.h"
 #include "video_core/nx2_resource_trace.h"
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <array>
+#include <cmath>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -36,12 +43,15 @@
 
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
+#include "common/fs/path_util.h"
+#include "common/deferred_work.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/game_ids.h"
 #include "core/hle/nvn/hle_running.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu.h"
@@ -64,6 +74,11 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/nx2_frame_shadow.h"
+#include "video_core/nx2_occlusion.h"
+#include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/vk_nx2_gpu_timer.h"
+#include "video_core/renderer_vulkan/vk_nx2_mesh_args.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
@@ -81,7 +96,42 @@
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 
+#include "video_core/nx2_render_queue.h"
+
 namespace Vulkan {
+
+/// A draw or dispatch no game asks for (a command list or its arguments read while the guest
+/// rewrote them): it would keep the host GPU, and the whole desktop with it, for seconds. Logged
+/// and left out.
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static bool Nx2RefuseHugeWork(const char* what, u64 a, u64 b, u64 c, u64 limit) {
+    const u64 total = a * b * c;
+    if (total <= limit / 16) [[likely]] {
+        return false;
+    }
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 200) {
+        LOG_WARNING(Render_Vulkan, "Huge {}: {} x {} x {}{}", what, a, b, c,
+                    total > limit ? ", left out" : "");
+    }
+    return total > limit;
+}
+
+namespace {
+/// v205 (render thread mode 3): the back reaches the real rasterizer directly on a few paths
+/// (compute, 2D, inline-to-memory, caches). It must wait for the render thread before taking the
+/// caches' locks, or a queued job that wants them deadlocks against the back's later drain.
+inline void Nx2RenderExclusive(const char* who = __builtin_FUNCTION()) {
+    if (VideoCommon::Nx2Render::Queueing()) [[unlikely]] {
+        VideoCommon::Nx2Render::RenderQueue::Get().NoteSyncCaller(who);
+        VideoCommon::Nx2Render::RenderQueue::Get().Drain(6);
+    }
+}
+} // namespace
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
 using VideoCommon::ImageViewId;
@@ -426,6 +476,83 @@ bool IsPrimitiveRestartSupported(const Device& device, VkPrimitiveTopology topol
 } // Anonymous namespace
 
 namespace {
+
+/// EDEN_NX2_ZA_CAMLOG=<file>: Pokemon Z-A debugging, one CSV line per frame with the camera of the
+/// main pass (pixel cbuf 5: view-projection, view, projection, their inverses).
+struct ZaCameraLog {
+    std::FILE* file{};
+    bool found{};
+    u64 frame{};
+    std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+};
+
+ZaCameraLog& ZaCamera() {
+    static ZaCameraLog log = [] {
+        ZaCameraLog value;
+        if (const char* path = std::getenv("EDEN_NX2_ZA_CAMLOG"); path && *path) {
+            value.file = std::fopen(path, "w");
+            if (value.file) {
+                std::fputs("frame,seconds,x,y,z,yaw_deg,pitch_deg,fwd_x,fwd_y,fwd_z\n", value.file);
+            }
+        }
+        return value;
+    }();
+    return log;
+}
+
+void ZaCameraProbe(Tegra::Engines::Maxwell3D& maxwell3d, Tegra::MemoryManager& memory) {
+    ZaCameraLog& log = ZaCamera();
+    if (!log.file || log.found) {
+        return;
+    }
+    const auto& cb = maxwell3d.state.shader_stages[4].const_buffers[5];
+    if (!cb.enabled || cb.size < 320) {
+        return;
+    }
+    std::array<f32, 80> m{};
+    memory.ReadBlockUnsafe(cb.address, m.data(), sizeof(m));
+    // Projection at +0x80: reverse-Z infinite perspective, near plane 0.1.
+    if (m[43] != -1.0f || std::abs(m[46] - 0.1f) > 1e-3f || m[47] != 0.0f) {
+        return;
+    }
+    const auto dot = [&](int a, int b) {
+        return m[a] * m[b] + m[a + 1] * m[b + 1] + m[a + 2] * m[b + 2];
+    };
+    // Inverse view at +0x100: rows are the camera axes, then its position.
+    if (std::abs(dot(64, 64) - 1) > 1e-2f || std::abs(dot(72, 72) - 1) > 1e-2f ||
+        std::abs(dot(64, 72)) > 1e-2f) {
+        return;
+    }
+    log.found = true;
+    const f32 fx = -m[72], fy = -m[73], fz = -m[74];
+    constexpr f32 deg = 57.29578f;
+    const f32 pitch = std::asin(std::clamp(fy, -1.0f, 1.0f)) * deg;
+    const f32 yaw = std::atan2(fx, fz) * deg;
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - log.start).count();
+    std::fprintf(log.file, "%llu,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f\n",
+                 static_cast<unsigned long long>(log.frame), seconds, m[76], m[77], m[78], yaw,
+                 pitch, fx, fy, fz);
+}
+
+void ZaCameraEndFrame() {
+    ZaCameraLog& log = ZaCamera();
+    if (!log.file) {
+        return;
+    }
+    if (!log.found) {
+        std::fprintf(log.file, "%llu,,,,,,,,,\n", static_cast<unsigned long long>(log.frame));
+    }
+    log.found = false;
+    VideoCommon::ZaDebug::frame.store(log.frame + 1, std::memory_order_relaxed);
+    if (++log.frame % 30 == 0) {
+        std::fflush(log.file);
+    }
+}
+
+} // Anonymous namespace
+
+namespace {
 // EDEN_NX2_DIAG_SAMPLES: the occlusion query pool of the draw probe (created on first use).
 vk::QueryPool* g_diag_pool{};
 } // Anonymous namespace
@@ -594,6 +721,10 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
       fence_manager(*this, gpu, texture_cache, buffer_cache, query_cache, device, scheduler),
       frame_dump(device, memory_allocator, scheduler),
       wfi_event(device.GetLogical().CreateEvent()) {
+    texture_cache.page_filter.SetParent(inner_invalidation_filter);
+    pipeline_cache.page_filter.SetParent(inner_invalidation_filter);
+    buffer_cache.LinkGpuWriteFilter(inner_invalidation_filter);
+    Nx2GpuTimer::Get().Init(device);
     scheduler.SetQueryCache(query_cache);
     buffer_cache.SetPendingCpuWrites(
         [this](const std::function<void(DAddr, size_t)>& callback) {
@@ -624,12 +755,15 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
 }
 
 RasterizerVulkan::~RasterizerVulkan() {
+    VideoCommon::g_inner_invalidation_filter.store(nullptr, std::memory_order_relaxed);
     VideoCommon::ResourceTrace::Stop();
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
     scheduler.WaitWorker();
     scheduler.Finish();
+    // Members destroyed after it (the FSR upscaler) finish the scheduler once more.
+    scheduler.ForgetQueryCache();
     delete std::exchange(g_diag_pool, nullptr);
 }
 
@@ -653,7 +787,13 @@ void RasterizerVulkan::Nx2ProveNonWriterDraw(const GraphicsPipeline& pipeline) {
         Tegra::g_nx2_code_epoch.load(std::memory_order_acquire) == epoch) {
         return;
     }
-    if (Tegra::Nx2IsNonWriterDraw(programs, epoch)) {
+    // v311: the proofs looked up lately, before the locked map of all of them.
+    const u64 programs_hash = Tegra::Nx2NonWriterSet::Hash{}(programs);
+    KnownNonWriter& known = known_non_writers[programs_hash % known_non_writers.size()];
+    if ((known.hash == programs_hash && known.epoch == epoch &&
+         Tegra::g_nx2_code_epoch.load(std::memory_order_acquire) == epoch) ||
+        Tegra::Nx2IsNonWriterDraw(programs, epoch)) {
+        known = {.hash = programs_hash, .epoch = epoch};
         if (reuse_proof) {
             last_non_writer_programs = programs;
             last_non_writer_epoch = epoch;
@@ -690,6 +830,7 @@ void RasterizerVulkan::Nx2ProveNonWriterDraw(const GraphicsPipeline& pipeline) {
 // Experimental adaptation of PokeDinner commit 76df4591a747: execute the reset shader's
 // indirect record writes on the host until general GPU-address translation is available.
 bool RasterizerVulkan::TryNx2IndirectReset() {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     static const bool enabled = [] {
         const char* value = std::getenv("EDEN_NX2_RESETFIX");
         return !value || std::string_view{value} != "0";
@@ -1014,6 +1155,7 @@ void DiagRecordDraw(Tegra::Engines::Maxwell3D& maxwell3d, Tegra::MemoryManager& 
 
 template <typename Func>
 void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_generated_indices) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
 
     SCOPE_EXIT {
         gpu.TickWork();
@@ -1031,6 +1173,18 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         Profile::Scope scope{Profile::Zone::FlushWork};
         FlushWork();
         gpu_memory->FlushCaching();
+    }
+    if (text_capture) [[unlikely]] {
+        const auto& rt = maxwell3d->regs.rt[0];
+        if (rt.format == Tegra::RenderTargetFormat::A8B8G8R8_UNORM && rt.width <= 1024 &&
+            rt.height <= 64) {
+            frame_dump.Arm(std::move(text_capture->directory), text_capture->sampled,
+                           text_capture->buffers, text_capture->id,
+                           text_capture->sampled_max_bytes,
+                           std::move(text_capture->sampled_tics));
+            text_capture.reset();
+            frame_dump.TickFrame();
+        }
     }
     if (frame_dump.Capturing()) {
         frame_dump.DrainIfFull();
@@ -1071,6 +1225,27 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
                         ps, regs.rt[0].Address(), regs.rt[0].width, regs.rt[0].height, miss);
         }
     };
+    // EDEN_NX2_UI_TRACE=1 (diagnostic): draws into small render targets, drawn once or skipped.
+    static const bool ui_trace = [] {
+        const char* value = std::getenv("EDEN_NX2_UI_TRACE");
+        return value != nullptr && value[0] == '1';
+    }();
+    SCOPE_EXIT {
+        const auto& r = maxwell3d->regs;
+        if (ui_trace && r.rt_control.count == 1 && r.rt[0].width <= 1024 && r.rt[0].height <= 256) {
+            static u32 lines{};
+            static std::map<std::pair<u64, u64>, u32> seen;
+            const u64 ps = (u64{r.pipelines[5].reserved[0] & 0xff} << 32) | r.pipelines[5].reserved[1];
+            if (u32& n = seen[{r.rt[0].Address(), ps}]; lines < 6000 && n++ < 6) {
+                ++lines;
+                LOG_INFO(HW_GPU, "ui draw #{}: rt {:#x} {}x{} fmt {:#x} ps {:#x} {} blend {} {:#x}/{:#x}",
+                         n, r.rt[0].Address(), r.rt[0].width, r.rt[0].height,
+                         static_cast<u32>(r.rt[0].format), ps, submitted ? "drawn" : diag_outcome,
+                         r.blend.enable[0], static_cast<u32>(r.blend.color_source),
+                         static_cast<u32>(r.blend.color_dest));
+            }
+        }
+    };
     const bool diag_active = VideoCommon::Nx2Diag::Active();
     SCOPE_EXIT {
         if (diag_active) {
@@ -1085,12 +1260,151 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         report_failure("no pipeline");
         return;
     }
+    if (VideoCommon::Nx2FrameSignature::Enabled()) [[unlikely]] {
+        const auto& hashes = pipeline->ShaderHashes();
+        const auto& draw = maxwell3d->draw_manager.draw_state;
+        VideoCommon::Nx2FrameSignature::Begin(
+            hashes[1] * 3 + hashes[hashes.size() - 1],
+            u64{is_indexed ? draw.index_buffer.count : draw.vertex_buffer.count});
+        if (VideoCommon::Nx2FrameSignature::WantsPlaces()) {
+            std::vector<u64> places;
+            for (const auto& target : maxwell3d->regs.rt) {
+                places.push_back(target.Address());
+            }
+            places.push_back(maxwell3d->regs.zeta.Address());
+            VideoCommon::Nx2FrameSignature::Places(2, places);
+        }
+        if (VideoCommon::Nx2FrameSignature::WantsConstants()) {
+            for (const u32 stage : {0U, 4U}) {
+                const auto& banks = maxwell3d->state.shader_stages[stage].const_buffers;
+                for (u32 bank = 0; bank < banks.size(); ++bank) {
+                    std::array<u8, 1024> bytes;
+                    const size_t size = (std::min<size_t>)(banks[bank].size, bytes.size());
+                    if (banks[bank].enabled && size != 0 &&
+                        gpu_memory->IsFullyMappedRange(banks[bank].address, size)) {
+                        gpu_memory->ReadBlockUnsafe(banks[bank].address, bytes.data(), size);
+                        VideoCommon::Nx2FrameSignature::Constants(stage * 100 + bank, bytes.data(),
+                                                                  size);
+                    }
+                }
+            }
+        }
+    }
+    // v128: OoT's occlusion test draws while their counts are made up (Nx2Occlusion mode 1).
+    if (maxwell3d->regs.zpass_pixel_count_enable && VideoCommon::Nx2Occlusion::Visible())
+        [[unlikely]] {
+        namespace Occ = VideoCommon::Nx2Occlusion;
+        const auto bump = [](std::atomic<u64>& c) {
+            c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        };
+        bump(Occ::g_test_draws);
+        const auto& r = maxwell3d->regs;
+        bool writes = r.depth_write_enabled != 0 || r.stencil_enable != 0 ||
+                      r.transform_feedback_enabled != 0 || pipeline->Nx2MayWriteMemory();
+        for (const auto& mask : r.color_mask) {
+            writes |= (mask.raw & 0x1111U) != 0;
+        }
+        if (writes) {
+            bump(Occ::g_test_draws_kept);
+        } else if (Occ::g_skip_tests.load(std::memory_order_relaxed)) {
+            bump(Occ::g_test_draws_skipped);
+            return;
+        }
+    }
+    // EDEN_NX2_GRASS_TRACE=1 (diagnostic): Mario Kart World's grass, drawn once for the depth and
+    // once for the colour. What each draw reads, when it is not the same or holds empty entries.
+    static const bool grass_trace = std::getenv("EDEN_NX2_GRASS_TRACE") != nullptr;
+    if (grass_trace) [[unlikely]] {
+        const u64 vertex = pipeline->ShaderHashes()[1];
+        const bool depth_only = vertex == 0xdd58a601c9a70d37ULL;
+        if (depth_only || vertex == 0x412874ad28cf50afULL) {
+            struct Seen {
+                u64 list, list_hash, extra, extra_hash;
+                u32 count, instances, empty;
+            };
+            static std::vector<Seen> depth_draws;
+            static u64 frame_id{}, colour_index{}, lines{}, frames{}, bad{};
+            const auto hash_of = [&](u32 stage, u32 offset, size_t bytes, u64& address,
+                                     u32* empty) -> u64 {
+                const auto& cb = maxwell3d->state.shader_stages[stage].const_buffers[0];
+                address = cb.enabled ? gpu_memory->Read<u64>(cb.address + offset) : 0;
+                if (address == 0 || !gpu_memory->IsFullyMappedRange(address, bytes)) {
+                    return 0;
+                }
+                std::vector<u8> data(bytes);
+                gpu_memory->ReadBlockUnsafe(address, data.data(), bytes);
+                if (empty != nullptr) {
+                    for (size_t i = 0; i + 16 <= bytes; i += 16) {
+                        u64 words[2];
+                        std::memcpy(words, data.data() + i, 16);
+                        *empty += (words[0] | words[1]) == 0;
+                    }
+                }
+                return Common::CityHash64(reinterpret_cast<const char*>(data.data()), bytes);
+            };
+            const auto& draw = maxwell3d->draw_manager.draw_state;
+            Seen now{};
+            now.count = is_indexed ? draw.index_buffer.count : draw.vertex_buffer.count;
+            now.instances = draw.instance_count;
+            const size_t bytes = 16384;
+            now.list_hash = hash_of(0, 368, bytes, now.list, &now.empty);
+            if (depth_only) {
+                if (colour_index != 0 || depth_draws.empty()) {
+                    depth_draws.clear();
+                    colour_index = 0;
+                    ++frame_id;
+                }
+                depth_draws.push_back(now);
+            } else {
+                now.extra_hash = hash_of(0, 400, bytes, now.extra, nullptr);
+                u64 light = 0;
+                u32 light_empty = 0, extra_empty = 0;
+                const u64 light_hash = hash_of(4, 1312, 4096, light, &light_empty);
+                (void)hash_of(0, 400, bytes, now.extra, &extra_empty);
+                const Seen* const before =
+                    colour_index < depth_draws.size() ? &depth_draws[colour_index] : nullptr;
+                ++colour_index;
+                const bool same = before != nullptr && before->list == now.list &&
+                                  before->list_hash == now.list_hash &&
+                                  before->count == now.count &&
+                                  before->instances == now.instances;
+                ++frames;
+                bad += !same;
+                static std::map<u64, std::pair<u64, u64>> known;
+                auto& last = known[now.list];
+                const bool changed = last.first != now.list_hash || last.second != now.extra_hash;
+                last = {now.list_hash, now.extra_hash};
+                if ((!same || changed || frames < 20) && lines++ < 3000) {
+                    LOG_INFO(HW_GPU,
+                             "Grass f{} #{}/{}: {} list {:#x} {:016x} empty {} count {}x{} | extra "
+                             "{:#x} {:016x} empty {} | light {:#x} {:016x} empty {} | depth list "
+                             "{:#x} {:016x} count {}x{} | bad {} of {}",
+                             frame_id, colour_index, depth_draws.size(),
+                             same ? "same" : "DIFFERENT", now.list, now.list_hash, now.empty,
+                             now.count, now.instances, now.extra, now.extra_hash, extra_empty,
+                             light, light_hash, light_empty, before ? before->list : 0,
+                             before ? before->list_hash : 0, before ? before->count : 0,
+                             before ? before->instances : 0, bad, frames);
+                }
+            }
+        }
+    }
     if (!is_indexed && TryNx2IndirectReset()) {
         submitted = true;
         return;
     }
     // Task/mesh pipelines: the draw's vertex count is the number of task workgroups.
     mesh_draw = pipeline->IsMeshPipeline();
+    {
+        static const GraphicsPipeline* census_last{};
+        if (mesh_draw) {
+            VideoCommon::Nx2Occlusion::Census(5);
+        }
+        if (pipeline == census_last) {
+            VideoCommon::Nx2Occlusion::Census(6);
+        }
+        census_last = pipeline;
+    }
     // EDEN_NX2_NO_MESH=1: skip task/mesh draws as before they were supported (A/B comparisons).
     // EDEN_NX2_NO_MESH_FILE=<path>: skip them while that file exists (checked every 1024 draws),
     // to compare the same scene with and without them in one run.
@@ -1109,6 +1423,11 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         report_failure(no_mesh ? "EDEN_NX2_NO_MESH" : "no VK_EXT_mesh_shader");
         return;
     }
+    // Without the emulation the draw takes the count straight from the scratch buffer (it was
+    // drawn with whatever count the registers held: the foliage came and went).
+    if (mesh_draw && !emulated_mesh && mesh_indirect_draw) {
+        RecordNativeMeshCount(*mesh_indirect_draw);
+    }
     // Mesh emulation: one output block per mesh workgroup, written by the pipeline's compute
     // dispatch and drawn as groups * vertices-per-group triangle list vertices.
     mesh_emulation_groups = 0;
@@ -1117,8 +1436,33 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         // The same group count the native path hands vkCmdDrawMeshTasksEXT (MakeDrawParams:
         // the index count for indexed draws), within the device's dispatch limit.
         const auto& draw_state{maxwell3d->draw_manager.draw_state};
-        const u32 groups{(std::min)(MakeDrawParams(draw_state, 1, is_indexed).num_vertices,
-                                    device.GetMaxComputeWorkGroupCount()[0])};
+        u32 groups{(std::min)(MakeDrawParams(draw_state, 1, is_indexed).num_vertices,
+                              device.GetMaxComputeWorkGroupCount()[0])};
+        // This build: a GPU-written workgroup count: room for up to 16 MiB of output (2048
+        // groups at most); the dispatch and the draw read the count on the GPU.
+        u32 indirect_cap{};
+        mesh_indirect_active = false;
+        mesh_indirect_task = false;
+        if (mesh_indirect_draw && !pipeline->MeshEmulationHasTask()) {
+            const u64 block = (std::max)(pipeline->MeshEmulationBlockBytes(), u64{4});
+            indirect_cap = static_cast<u32>(
+                (std::clamp)(u64{16} * 1024 * 1024 / block, u64{64}, u64{2048}));
+            indirect_cap = (std::min)(indirect_cap, device.GetMaxComputeWorkGroupCount()[0]);
+            groups = indirect_cap;
+            mesh_indirect_active = true;
+        } else if (mesh_indirect_draw) {
+            // With a task program: the task dispatch reads the count on the GPU; the payload is
+            // cleared first, so the tasks past it ask for no mesh workgroups.
+            // v371: as many as the native path takes (8192) within 8 MiB of payload. It was 512:
+            // past it, the far trees of Hyrule Field came and went.
+            const u32 fits{static_cast<u32>(
+                u64{8} * 1024 * 1024 /
+                (std::max)(u64{pipeline->MeshEmulationPayloadStride()} * 4, u64{1}))};
+            groups = (std::min)(std::clamp(fits, 512U, 8192U),
+                                device.GetMaxComputeWorkGroupCount()[0]);
+            indirect_cap = groups;
+            mesh_indirect_task = true;
+        }
         // Mesh emulation statistics: draws with and without groups, and the frames with any
         // groups (the game culls on the GPU and sets the counts itself).
         {
@@ -1168,6 +1512,16 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
             output = staging_pool.Request(bytes, probe_draw ? MemoryUsage::Download
                                                             : MemoryUsage::DeviceLocal);
             pipeline->SetMeshEmulationOutput(output.buffer, output.offset, bytes, groups);
+            if (mesh_indirect_active) {
+                pipeline->SetMeshEmulationIndirect({
+                    .pass = mesh_args_pass.get(),
+                    .source = mesh_indirect_draw->source,
+                    .source_offset = mesh_indirect_draw->source_offset,
+                    .scratch = mesh_indirect_draw->scratch,
+                    .scratch_offset = mesh_indirect_draw->scratch_offset,
+                    .max_groups = indirect_cap,
+                });
+            }
         }
         mesh_emulation_indirect = {};
         if (mesh_task_probe.pending && scheduler.IsFree(mesh_task_probe.tick)) {
@@ -1214,6 +1568,16 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
             pipeline->SetMeshEmulationTaskBuffers(
                 payload, offsets, args, {*arena.counter, 0, sizeof(u32)}, capacity_words);
             mesh_emulation_indirect = {args.buffer, args.offset};
+            if (mesh_indirect_task) {
+                pipeline->SetMeshEmulationIndirect({
+                    .pass = mesh_args_pass.get(),
+                    .source = mesh_indirect_draw->source,
+                    .source_offset = mesh_indirect_draw->source_offset,
+                    .scratch = mesh_indirect_draw->scratch,
+                    .scratch_offset = mesh_indirect_draw->scratch_offset,
+                    .max_groups = indirect_cap,
+                });
+            }
         }
         if (probe_draw && output.mapped_span.size() >= output.offset + bytes) {
             const MeshEmulationSetup& setup{*pipeline->MeshEmulation()};
@@ -1240,7 +1604,12 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         mesh_emulation_groups = groups;
         mesh_emulation_vertices_per_group = pipeline->MeshEmulationVerticesPerGroup();
     }
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    std::unique_lock lock_a{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock lock_b{texture_cache.mutex, std::defer_lock};
+    {
+        VideoCommon::Nx2Profile::Scope lock_scope{VideoCommon::Nx2Profile::Zone::CacheLock};
+        std::lock(lock_a, lock_b);
+    }
     if (VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::MacroReadWriterSet)) {
         Nx2ProveNonWriterDraw(*pipeline);
     }
@@ -1274,6 +1643,14 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         !pipeline->Configure(is_indexed, skip_guest_index_binding)) {
         report_failure("configure failed");
         return;
+    }
+    VideoCommon::Nx2DrawStats::OnDraw();
+    ZaCameraProbe(*maxwell3d, *gpu_memory);
+    if (VideoCommon::ZaDebug::Enabled() && pipeline->ShaderHashes()[5] == 0x0641a55ac9489c16ULL) {
+        // Pokemon Z-A tone mapping: its scene texture handle sits at pixel cbuf 2 + 0x20.
+        const auto& cb2 = maxwell3d->state.shader_stages[4].const_buffers[2];
+        VideoCommon::ZaDebug::Line("tonemap_cb2", cb2.address, cb2.size,
+                                   cb2.enabled ? gpu_memory->Read<u32>(cb2.address + 0x20) : 0xdead);
     }
     if (VideoCommon::ResourceTrace::Sampling() &&
         VideoCommon::ResourceTrace::BeginDraw(
@@ -1322,7 +1699,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
 
     query_cache.NotifySegment(true);
     HandleTransformFeedback();
-    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
+    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable && !VideoCommon::Nx2Occlusion::Visible());
     // EDEN_NX2_DIAG_SAMPLES: count the samples this draw passes while a draw list is captured. The
     // game's own occlusion counting is left alone (one occlusion query can be active at a time).
     int diag_query = -1;
@@ -1493,7 +1870,192 @@ void TraceWindowTarget(const Tegra::Engines::Maxwell3D& maxwell3d, Tegra::Memory
 }
 } // Anonymous namespace
 
+namespace {
+/// v229 diagnostics (EDEN_NX2_PASS_STATS=1): draws grouped by render pass (first colour target +
+/// depth target), per frame, with their back time, to find what the game draws that costs most.
+struct Nx2PassStats {
+    struct Entry {
+        u64 rt0{}, zeta{};
+        u32 width{}, height{}, format{}, depth_format{}, rt_count{};
+        u64 draws{}, instances{}, ns{}, passes{};
+    };
+    std::vector<Entry> entries;
+    u64 frames{};
+    u64 last_key_rt0{~0ULL}, last_key_zeta{~0ULL};
+    static bool Enabled() {
+        static const bool enabled = std::getenv("EDEN_NX2_PASS_STATS") != nullptr;
+        return enabled;
+    }
+    static Nx2PassStats& Get() {
+        static Nx2PassStats stats;
+        return stats;
+    }
+    Entry& Find(const Tegra::Engines::Maxwell3D::Regs& regs) {
+        const u64 rt0 = regs.rt_control.count != 0 ? regs.rt[regs.rt_control.target0].Address() : 0;
+        const u64 zeta = regs.zeta_enable ? regs.zeta.Address() : 0;
+        const bool new_pass = rt0 != last_key_rt0 || zeta != last_key_zeta;
+        last_key_rt0 = rt0;
+        last_key_zeta = zeta;
+        for (Entry& e : entries) {
+            if (e.rt0 == rt0 && e.zeta == zeta) {
+                e.passes += new_pass;
+                return e;
+            }
+        }
+        Entry& e = entries.emplace_back();
+        e.rt0 = rt0;
+        e.zeta = zeta;
+        const auto& rt = regs.rt[regs.rt_control.target0];
+        e.width = rt0 ? rt.width : regs.zeta_size.width;
+        e.height = rt0 ? rt.height : regs.zeta_size.height;
+        e.format = static_cast<u32>(rt.format);
+        e.depth_format = static_cast<u32>(regs.zeta.format);
+        e.rt_count = regs.rt_control.count;
+        e.passes = 1;
+        return e;
+    }
+    void Frame() {
+        if (++frames < 600) {
+            return;
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const Entry& a, const Entry& b) { return a.ns > b.ns; });
+        std::string text;
+        u64 total_ns = 0, total_draws = 0;
+        for (const Entry& e : entries) {
+            total_ns += e.ns;
+            total_draws += e.draws;
+        }
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 16); ++i) {
+            const Entry& e = entries[i];
+            text += fmt::format("\n  rt0 {:#x} zeta {:#x} {}x{} fmt {:#x}/{:#x} rts {}: {:.1f} draws/f, "
+                                "{:.1f} passes/f, {:.1f} inst/draw, {:.2f} ms/f back ({:.1f}%)",
+                                e.rt0, e.zeta, e.width, e.height, e.format, e.depth_format,
+                                e.rt_count, double(e.draws) / frames, double(e.passes) / frames,
+                                e.draws ? double(e.instances) / e.draws : 0.0,
+                                double(e.ns) / 1e6 / frames, total_ns ? 100.0 * e.ns / total_ns : 0.0);
+        }
+        LOG_INFO(Render_Vulkan, "Pass stats ({} frames, {:.1f} draws/f, {:.2f} ms/f in Draw):{}",
+                 frames, double(total_draws) / frames, double(total_ns) / 1e6 / frames, text);
+        entries.clear();
+        frames = 0;
+    }
+};
+} // namespace
+
+namespace {
+/// v229 (Zelda: Ocarina of Time only): its sun shadow map is three 1600x1600 depth-only cascade
+/// passes, ~1200 draws a frame (38% of the frame's draws). EDEN_NX2_OOT_SHADOW_SKIP=<mask>:
+/// cascades in the mask (bit = order of first use in the frame) are redrawn every other frame,
+/// staggered, and keep last frame's depth in between.
+struct Nx2OotShadowSkip {
+    u32 mask{};
+    bool enabled{};
+    u64 frame{};
+    std::array<u64, 8> seen{};
+    u32 seen_count{};
+    u64 skipped_draws{}, kept_draws{};
+    static Nx2OotShadowSkip& Get() {
+        static Nx2OotShadowSkip state = [] {
+            Nx2OotShadowSkip init;
+            const char* value = std::getenv("EDEN_NX2_OOT_SHADOW_SKIP");
+            init.mask = value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 0)) : 0;
+            init.enabled = init.mask != 0 &&
+                           Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL;
+            return init;
+        }();
+        return state;
+    }
+    bool Skip(const Tegra::Engines::Maxwell3D::Regs& regs) {
+        if (!enabled || regs.rt_control.count != 0 || !regs.zeta_enable ||
+            regs.zeta_size.width != 1600 || regs.zeta_size.height != 1600) {
+            return false;
+        }
+        const u64 address = regs.zeta.Address();
+        u32 index = 0;
+        while (index < seen_count && seen[index] != address) {
+            ++index;
+        }
+        if (index == seen_count) {
+            if (seen_count == seen.size()) {
+                return false;
+            }
+            seen[seen_count++] = address;
+        }
+        const bool skip = ((mask >> index) & 1) != 0 && ((frame + index) & 1) != 0;
+        (skip ? skipped_draws : kept_draws) += 1;
+        return skip;
+    }
+    void Frame() {
+        if (!enabled) {
+            return;
+        }
+        ++frame;
+        seen_count = 0;
+        if ((frame % 600) == 0) {
+            LOG_INFO(Render_Vulkan, "OoT shadow skip (mask {:#x}): {} cascade draws skipped, {} drawn",
+                     mask, skipped_draws, kept_draws);
+            skipped_draws = kept_draws = 0;
+        }
+    }
+};
+} // namespace
+
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+    if (Nx2OotShadowSkip::Get().enabled && Nx2OotShadowSkip::Get().Skip(maxwell3d->regs)) {
+        return;
+    }
+    {
+        // v231 diagnostic: EDEN_NX2_DEBUG_DRAW_SKIP=N skips N draws out of 4 (no picture), to
+        // see whether the back's draw work sets the frame rate at all.
+        static const u32 debug_setting = [] {
+            const char* value = std::getenv("EDEN_NX2_DEBUG_DRAW_SKIP");
+            return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 0)) : 0U;
+        }();
+        // Live: nx2_live.txt "test_a=N".
+        const u32 debug_skip =
+            static_cast<u32>(Common::Nx2Live::Get(Common::Nx2Live::TestA, debug_setting));
+        static u32 debug_counter = 0;
+        if (debug_skip != 0 && (debug_counter++ & 3) < debug_skip) [[unlikely]] {
+            return;
+        }
+    }
+    const bool nx2_pass_stats = Nx2PassStats::Enabled();
+    const auto nx2_pass_start = nx2_pass_stats ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
+    SCOPE_EXIT {
+        if (nx2_pass_stats) {
+            auto& entry = Nx2PassStats::Get().Find(maxwell3d->regs);
+            ++entry.draws;
+            entry.instances += instance_count;
+            entry.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - nx2_pass_start)
+                            .count();
+        }
+    };
+    // Diagnostic count, approximate: a plain add, not a locked one (1.2% of GPUBack).
+    VideoCommon::g_nx2_frame.draws.store(
+        VideoCommon::g_nx2_frame.draws.load(std::memory_order_relaxed) + 1,
+        std::memory_order_relaxed);
+    {
+        namespace Occ = VideoCommon::Nx2Occlusion;
+        const auto& st = maxwell3d->draw_manager.draw_state;
+        Occ::Census(is_indexed ? 1 : 0);
+        if ((is_indexed ? st.index_buffer.count : st.vertex_buffer.count) == 0) {
+            Occ::Census(2);
+        }
+        if (instance_count == 0) {
+            Occ::Census(3);
+        }
+    }
+    if (Nx2GpuTimer::Enabled()) {
+        const auto& timer_regs = maxwell3d->regs;
+        const u64 timer_vs = (u64{timer_regs.pipelines[1].reserved[0] & 0xff} << 32) |
+                             timer_regs.pipelines[1].reserved[1];
+        const u64 timer_ps = (u64{timer_regs.pipelines[5].reserved[0] & 0xff} << 32) |
+                             timer_regs.pipelines[5].reserved[1];
+        Nx2GpuTimer::Get().Mark(scheduler, Nx2GpuTimer::Draw, timer_vs * 31 + timer_ps);
+    }
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Draw};
     {
         // A draw's first and count can come from memory a skipped (rejected) compute program
@@ -1680,6 +2242,15 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     }
     const auto draw = [this, is_indexed, draw_params, &generated_indices] {
 
+        if (mesh_draw && mesh_emulation_vertices_per_group != 0 && mesh_indirect_active) {
+            scheduler.Record([this, indirect = *mesh_indirect_draw](vk::CommandBuffer cmdbuf) {
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                cmdbuf.DrawIndirect(indirect.scratch, indirect.scratch_offset + 16, 1, 0);
+            });
+            return;
+        }
         if (mesh_draw && mesh_emulation_vertices_per_group != 0) {
             const u32 vertices{mesh_emulation_groups * mesh_emulation_vertices_per_group};
             if (vertices == 0) {
@@ -1706,6 +2277,16 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             });
             return;
         }
+        if (mesh_draw && mesh_indirect_draw) {
+            scheduler.Record([this, indirect = *mesh_indirect_draw](vk::CommandBuffer cmdbuf) {
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                cmdbuf.DrawMeshTasksIndirectEXT(indirect.scratch, indirect.scratch_offset, 1,
+                                                sizeof(VkDrawMeshTasksIndirectCommandEXT));
+            });
+            return;
+        }
         if (mesh_draw) {
             scheduler.Record([this, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
                 if (scheduler.GraphicsPipelineMissing()) {
@@ -1720,6 +2301,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             const auto staging = staging_pool.Request(size, MemoryUsage::Upload);
             std::memcpy(staging.mapped_span.data(), generated_indices.data(), size);
             buffer_cache_runtime.BindGeneratedIndexBuffer(staging);
+        }
+        if (Nx2RefuseHugeWork("draw", draw_params.num_vertices, draw_params.num_instances, 1,
+                              u64{1} << 29)) [[unlikely]] {
+            return;
         }
         scheduler.Record([this, draw_params](vk::CommandBuffer cmdbuf) {
             if (scheduler.GraphicsPipelineMissing()) {
@@ -1852,8 +2437,53 @@ void RasterizerVulkan::DrawIndirectWithGeneratedIndices() {
     PrepareDraw(params.is_indexed, draw, true);
 }
 
+// v321: the workgroup count of a native mesh draw, written by GPU work, clamped and laid out as
+// VkDrawMeshTasksIndirectCommandEXT. Before the active render pass when there is one: the dispatch
+// that wrote the count ended the pass before it.
+void RasterizerVulkan::RecordNativeMeshCount(const MeshIndirectDraw& indirect) {
+    static constexpr u32 MaxGroups = 8192;
+    const auto record = [pass = mesh_args_pass.get(), indirect](vk::CommandBuffer cmdbuf) {
+        pass->Record(cmdbuf, indirect.source, indirect.source_offset, indirect.scratch,
+                     indirect.scratch_offset, 1, MaxGroups);
+    };
+    if (scheduler.CanRecordBeforeActivePass()) {
+        scheduler.RecordBeforeRenderPass(Scheduler::PrePassStage::Task, record);
+        return;
+    }
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([record](vk::CommandBuffer cmdbuf) {
+        static constexpr VkMemoryBarrier TO_PASS{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, TO_PASS);
+        record(cmdbuf);
+        static constexpr VkMemoryBarrier TO_INDIRECT{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, TO_INDIRECT);
+    });
+}
+
 void RasterizerVulkan::DrawIndirect() {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
+    if (Nx2GpuTimer::Enabled()) {
+        const auto& timer_regs = maxwell3d->regs;
+        const u64 timer_vs = (u64{timer_regs.pipelines[1].reserved[0] & 0xff} << 32) |
+                             timer_regs.pipelines[1].reserved[1];
+        const u64 timer_ps = (u64{timer_regs.pipelines[5].reserved[0] & 0xff} << 32) |
+                             timer_regs.pipelines[5].reserved[1];
+        Nx2GpuTimer::Get().Mark(scheduler, Nx2GpuTimer::Draw, timer_vs * 31 + timer_ps);
+    }
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Draw};
+    VideoCommon::Nx2Occlusion::Census(4);
     const auto& params = maxwell3d->draw_manager.indirect_state;
     if (VideoCommon::Nx2Diag::Active()) {
         g_diag_draw = {"indirect", static_cast<u32>(params.max_draw_counts), 0};
@@ -1901,6 +2531,122 @@ void RasterizerVulkan::DrawIndirect() {
         (topology == Maxwell::PrimitiveTopology::LineLoop || restarted_quads ||
          DrawsPolygonOutline(regs, topology))) {
         DrawIndirectWithGeneratedIndices();
+        return;
+    }
+    if (params.count_first_pair && maxwell3d->regs.IsMeshEnabled()) {
+        // This build: an emulated mesh draw (OoT's culled foliage) with a GPU-written count.
+        if (!mesh_args_pass && Nx2MeshArgsPass::Supported(device)) {
+            mesh_args_pass = std::make_unique<Nx2MeshArgsPass>(device);
+            mesh_args_scratch = memory_allocator.CreateBuffer(
+                VkBufferCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .size = VkDeviceSize{256} * MeshArgsSlots,
+                    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                    .queueFamilyIndexCount = 0,
+                    .pQueueFamilyIndices = nullptr,
+                },
+                MemoryUsage::DeviceLocal);
+        }
+        if (!mesh_args_pass) {
+            return;
+        }
+        VkBuffer source{};
+        u32 source_offset{};
+        {
+            std::scoped_lock lock{buffer_cache.mutex};
+            const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                params.indirect_start_address, 8, VideoCommon::ObtainBufferSynchronize::FullSynchronize,
+                VideoCommon::ObtainBufferOperation::DoNothing);
+            buffer->MarkUsage(offset, 8);
+            source = buffer->Handle();
+            source_offset = offset;
+        }
+        mesh_indirect_draw = MeshIndirectDraw{
+            .source = source,
+            .source_offset = source_offset,
+            .scratch = *mesh_args_scratch,
+            .scratch_offset = VkDeviceSize{mesh_args_slot++ % MeshArgsSlots} * 256,
+        };
+        buffer_cache.SetDrawIndirect(nullptr);
+        Draw(false, 1);
+        mesh_indirect_draw.reset();
+        mesh_indirect_active = false;
+        mesh_indirect_task = false;
+        return;
+    }
+    if (params.count_first_pair) {
+        // This build (Ocarina of Time): the record is (count, first) of a DrawArrays macro. The
+        // host GPU copies it into a VkDrawIndirectCommand {count, 1, first, 0} and draws from it,
+        // so the front never waits for the culling work that wrote it.
+        if (!arrays_scratch) {
+            arrays_scratch = memory_allocator.CreateBuffer(
+                VkBufferCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .size = 16 * 65536,
+                    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                    .queueFamilyIndexCount = 0,
+                    .pQueueFamilyIndices = nullptr,
+                },
+                MemoryUsage::DeviceLocal);
+        }
+        VkBuffer source{};
+        u32 source_offset{};
+        {
+            std::scoped_lock lock{buffer_cache.mutex};
+            const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                params.indirect_start_address, 8, VideoCommon::ObtainBufferSynchronize::FullSynchronize,
+                VideoCommon::ObtainBufferOperation::DoNothing);
+            source = buffer->Handle();
+            source_offset = offset;
+        }
+        const VkDeviceSize slot = VkDeviceSize{arrays_scratch_slot++ % 65536} * 16;
+        const VkBuffer scratch = *arrays_scratch;
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([source, source_offset, scratch, slot](vk::CommandBuffer cmdbuf) {
+            static constexpr VkMemoryBarrier TO_COPY{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, TO_COPY);
+            const std::array<VkBufferCopy, 2> copies{{
+                {.srcOffset = source_offset, .dstOffset = slot, .size = 4},
+                {.srcOffset = source_offset + 4, .dstOffset = slot + 8, .size = 4},
+            }};
+            cmdbuf.CopyBuffer(source, scratch, copies);
+            cmdbuf.FillBuffer(scratch, slot + 4, 4, 1);
+            cmdbuf.FillBuffer(scratch, slot + 12, 4, 0);
+            static constexpr VkMemoryBarrier TO_INDIRECT{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, TO_INDIRECT);
+        });
+        buffer_cache.SetDrawIndirect(nullptr);
+        PrepareDraw(false, [this, scratch, slot] {
+            if (mesh_draw) {
+                return;
+            }
+            scheduler.Record([this, scratch, slot](vk::CommandBuffer cmdbuf) {
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                cmdbuf.DrawIndirect(scratch, slot, 1, 16);
+            });
+        });
         return;
     }
     buffer_cache.SetDrawIndirect(&params);
@@ -1982,6 +2728,8 @@ void RasterizerVulkan::DrawIndirect() {
 }
 
 void RasterizerVulkan::DrawTexture() {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
+    Nx2GpuTimer::Get().Mark(scheduler, Nx2GpuTimer::Other, 0);
 
     SCOPE_EXIT {
         gpu.TickWork();
@@ -1995,7 +2743,7 @@ void RasterizerVulkan::DrawTexture() {
     UpdateDynamicStates(nullptr);
 
     query_cache.NotifySegment(true);
-    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
+    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable && !VideoCommon::Nx2Occlusion::Visible());
     const auto& draw_texture_state = maxwell3d->draw_manager.draw_texture_state;
     const auto& sampler = texture_cache.GetSampler(draw_texture_state.src_sampler, false);
     const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
@@ -2078,6 +2826,12 @@ static u8 ColorClearMask(VideoCore::Surface::PixelFormat format) {
 }
 
 void RasterizerVulkan::Clear(u32 layer_count) {
+    if (Nx2OotShadowSkip::Get().enabled && Nx2OotShadowSkip::Get().Skip(maxwell3d->regs)) {
+        return;
+    }
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
+    VideoCommon::Nx2Occlusion::Census(7);
+    Nx2GpuTimer::Get().Mark(scheduler, Nx2GpuTimer::Clear, 0);
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Clear};
     if (Tegra::Engines::g_nx2_trace_draws_after_upscale > 0) {
         const auto& regs = maxwell3d->regs;
@@ -2306,7 +3060,194 @@ bool SyncFixEnabled() {
 }
 } // namespace
 
+bool RasterizerVulkan::Nx2DispatchComputeOn(Tegra::Engines::KeplerCompute& engine) {
+    Tegra::Engines::KeplerCompute* const previous = kepler_compute;
+    kepler_compute = &engine;
+    buffer_cache.Nx2SwapKeplerCompute(&engine);
+    texture_cache.Nx2SwapKeplerCompute(&engine);
+    pipeline_cache.Nx2SwapKeplerCompute(&engine);
+    bool plain = true;
+    try {
+        DispatchCompute();
+        plain = !nx2_dispatch_special;
+    } catch (const Shader::Exception& error) {
+        plain = false;
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render_Vulkan, "Posted compute dispatch rejected: {}", error.what());
+        }
+    }
+    kepler_compute = previous;
+    buffer_cache.Nx2SwapKeplerCompute(previous);
+    texture_cache.Nx2SwapKeplerCompute(previous);
+    pipeline_cache.Nx2SwapKeplerCompute(previous);
+    return plain;
+}
+
+struct RasterizerVulkan::SkippedDispatches {
+    using Clock = std::chrono::steady_clock;
+    struct Kept {
+        u64 sequence{};
+        std::shared_ptr<Tegra::Engines::KeplerCompute::SavedDispatch> state;
+        std::shared_ptr<Tegra::MemoryManager::PageOverlay> constants;
+        Tegra::Engines::KeplerCompute* engine{};
+        Tegra::MemoryManager* memory{};
+    };
+    struct Program {
+        Clock::time_point first{}, last{};
+        bool recurrent{}; ///< Dispatched for half a second already: the game does it itself
+        u32 count{};
+        u32 runs{}; ///< By the game, since it was built
+        std::vector<Kept> kept;
+    };
+    std::unordered_map<u64, Program> programs;
+    Clock::time_point next_try{};
+    u64 sequence{};
+};
+
+void RasterizerVulkan::KeepSkippedDispatch(u64 program) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_COMPUTE_REPLAY");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled || replaying_dispatch || !kepler_compute->IsNativeMode() ||
+        kepler_compute->GetIndirectComputeAddress()) {
+        return;
+    }
+    if (!skipped_dispatches) {
+        skipped_dispatches = std::make_unique<SkippedDispatches>();
+    }
+    using namespace std::chrono_literals;
+    constexpr size_t MaxKept = 256;
+    const auto now = SkippedDispatches::Clock::now();
+    auto& entry = skipped_dispatches->programs[program];
+    if (entry.count++ == 0) {
+        entry.first = now;
+    }
+    entry.last = now;
+    if (entry.recurrent) {
+        return;
+    }
+    if (now - entry.first > 500ms || entry.kept.size() >= MaxKept) {
+        entry.recurrent = true;
+        entry.kept = {};
+        return;
+    }
+    auto constants = std::make_shared<Tegra::MemoryManager::PageOverlay>();
+    constants->thread = std::this_thread::get_id();
+    const auto& qmd{kepler_compute->launch_description};
+    for (size_t index = 0; index < qmd.const_buffer_config.size(); ++index) {
+        const auto& cbuf{qmd.const_buffer_config[index]};
+        if (((qmd.const_buffer_enable_mask >> index) & 1) == 0 || cbuf.size == 0) {
+            continue;
+        }
+        const GPUVAddr end = cbuf.Address() + cbuf.size;
+        for (GPUVAddr page = cbuf.Address() & ~GPUVAddr{0xfff}; page < end; page += 0x1000) {
+            if (constants->Find(page) != nullptr) {
+                continue;
+            }
+            auto bytes = std::make_unique<std::array<u8, 0x1000>>();
+            gpu_memory->ReadBlockUnsafe(page, bytes->data(), bytes->size());
+            constants->pages.emplace_back(page, std::move(bytes));
+        }
+    }
+    entry.kept.push_back({
+        .sequence = ++skipped_dispatches->sequence,
+        .state = kepler_compute->SaveDispatch(),
+        .constants = std::move(constants),
+        .engine = kepler_compute,
+        .memory = gpu_memory,
+    });
+}
+
+void RasterizerVulkan::ReplaySkippedDispatches() {
+    using namespace std::chrono_literals;
+    auto& skipped = *skipped_dispatches;
+    const auto now = SkippedDispatches::Clock::now();
+    if (now < skipped.next_try) {
+        return;
+    }
+    skipped.next_try = now + 50ms;
+    // In the order the game made them: some read what the one before wrote.
+    std::vector<std::pair<u64, SkippedDispatches::Kept>> order;
+    for (auto it = skipped.programs.begin(); it != skipped.programs.end();) {
+        auto& [program, entry] = *it;
+        if (entry.kept.empty() || now - entry.first > 30s) {
+            if (!entry.kept.empty()) {
+                LOG_WARNING(Render_Vulkan,
+                            "Compute program {:016x}: {} skipped dispatches never ran, it took too "
+                            "long to build",
+                            program, entry.kept.size());
+            }
+            it = now - entry.last > 5s ? skipped.programs.erase(it) : std::next(it);
+            continue;
+        }
+        if (entry.runs >= 3) {
+            it = skipped.programs.erase(it); // Its later dispatches replaced those
+            continue;
+        }
+        if (now - entry.last < 300ms) {
+            // Not known yet whether the game goes on dispatching it.
+            return;
+        }
+        for (const auto& kept : entry.kept) {
+            order.emplace_back(program, kept);
+        }
+        ++it;
+    }
+    std::ranges::sort(order, {}, [](const auto& each) { return each.second.sequence; });
+    size_t ran = 0;
+    for (auto& [program, kept] : order) {
+        if (kept.engine != kepler_compute || kept.memory != gpu_memory) {
+            continue; // Another channel's: when that one is bound.
+        }
+        kepler_compute->SwapDispatch(*kept.state);
+        gpu_memory->SetPageOverlay(kept.constants.get());
+        replaying_dispatch = true;
+        SCOPE_EXIT {
+            replaying_dispatch = false;
+            gpu_memory->SetPageOverlay(nullptr);
+            kepler_compute->SwapDispatch(*kept.state);
+        };
+        u64 key{};
+        const ComputePipeline* const pipeline = pipeline_cache.CurrentComputePipeline(key);
+        if (pipeline == nullptr || !pipeline->IsBuilt()) {
+            if (pipeline == nullptr && pipeline_cache.ComputeTranslating() == 0) {
+                skipped.programs.erase(program); // Can't be built
+            }
+            break;
+        }
+        try {
+            DispatchCompute();
+        } catch (const Shader::Exception& error) {
+            LOG_WARNING(Render_Vulkan, "Compute program {:016x} not run again: {}", program,
+                        error.what());
+        }
+        ++ran;
+        if (const auto it = skipped.programs.find(program); it != skipped.programs.end()) {
+            std::erase_if(it->second.kept, [&](const auto& each) {
+                return each.sequence == kept.sequence;
+            });
+            if (it->second.kept.empty()) {
+                LOG_INFO(Render_Vulkan,
+                         "Compute program {:016x}: its {} skipped dispatches ran once it was "
+                         "built, {:.1f} s later",
+                         program, it->second.count,
+                         std::chrono::duration<double>(now - it->second.first).count());
+                skipped.programs.erase(it);
+            }
+        }
+    }
+    if (ran == 0 && skipped.programs.empty()) {
+        skipped_dispatches.reset();
+    }
+}
+
 void RasterizerVulkan::DispatchCompute() {
+    if (skipped_dispatches && !replaying_dispatch) [[unlikely]] {
+        ReplaySkippedDispatches();
+    }
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Compute};
     static constexpr bool writer_preflush = true;
     if (writer_preflush && submit_while_waited &&
@@ -2326,17 +3267,79 @@ void RasterizerVulkan::DispatchCompute() {
     }
 
     u64 native_key{};
+    nx2_dispatch_special = true;
     ComputePipeline* const pipeline{pipeline_cache.CurrentComputePipeline(native_key)};
+    const auto note_skip = [&](u64 program) {
+        static u64 skipped{};
+        if ((++skipped & (skipped - 1)) == 0) {
+            LOG_INFO(Render_Vulkan, "Async compute: {} dispatches skipped while their pipeline builds",
+                     skipped);
+        }
+        KeepSkippedDispatch(program);
+    };
+    if (const u64 translating = pipeline == nullptr ? pipeline_cache.ComputeTranslating() : 0;
+        translating != 0) {
+        if (replaying_dispatch ||
+            !kepler_compute->ProcessOcarinaUpscale(Settings::GetCurrentProgramID(), native_key,
+                                                   translating)) {
+            note_skip(translating);
+        }
+        return;
+    }
     if (!pipeline) {
         if (kepler_compute->IsNativeMode()) throw Shader::RuntimeError("Native compute pipeline unavailable");
         return;
     }
-    if (kepler_compute->IsNativeMode() &&
+    if (kepler_compute->IsNativeMode() && !replaying_dispatch &&
         kepler_compute->ProcessOcarinaUpscale(Settings::GetCurrentProgramID(), native_key,
                                               pipeline->ShaderHash())) {
         return;
     }
-    std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
+    nx2_dispatch_special = false;
+    if (VideoCommon::Nx2FrameSignature::Enabled()) [[unlikely]] {
+        const auto& launch = kepler_compute->launch_description;
+        VideoCommon::Nx2FrameSignature::Begin(
+            native_key != 0 ? native_key : pipeline->ShaderHash(),
+            u64{launch.grid_dim_x} * launch.grid_dim_y * launch.grid_dim_z);
+        if (VideoCommon::Nx2FrameSignature::WantsConstants()) {
+            for (u32 bank = 0; bank < launch.const_buffer_config.size(); ++bank) {
+                const auto& config = launch.const_buffer_config[bank];
+                std::array<u8, 1024> bytes;
+                const size_t size = (std::min<size_t>)(config.size, bytes.size());
+                if (((launch.const_buffer_enable_mask >> bank) & 1) != 0 && size != 0 &&
+                    gpu_memory->IsFullyMappedRange(config.Address(), size)) {
+                    gpu_memory->ReadBlockUnsafe(config.Address(), bytes.data(), size);
+                    VideoCommon::Nx2FrameSignature::Constants(1000 + bank, bytes.data(), size);
+                }
+            }
+        }
+    }
+    Nx2GpuTimer::Get().Mark(scheduler, Nx2GpuTimer::Dispatch,
+                            native_key != 0 ? native_key : pipeline->ShaderHash());
+    // EDEN_NX2_ASYNC_COMPUTE=1: skip a dispatch whose pipeline the driver is still compiling (it
+    // keeps compiling on its worker) instead of stopping the GPU for it; AMD's compiler takes
+    // seconds over some large compute shaders (Pokemon Pokopia), which froze the game that long.
+    static const bool async_compute = [] {
+        const char* value = std::getenv("EDEN_NX2_ASYNC_COMPUTE");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (async_compute && !pipeline->IsBuilt()) {
+        nx2_dispatch_special = true;
+        note_skip(pipeline->ShaderHash());
+        return;
+    }
+    if (skipped_dispatches && !replaying_dispatch) [[unlikely]] {
+        if (const auto it = skipped_dispatches->programs.find(pipeline->ShaderHash());
+            it != skipped_dispatches->programs.end()) {
+            ++it->second.runs;
+        }
+    }
+    std::unique_lock lock_a{texture_cache.mutex, std::defer_lock};
+    std::unique_lock lock_b{buffer_cache.mutex, std::defer_lock};
+    {
+        VideoCommon::Nx2Profile::Scope lock_scope{VideoCommon::Nx2Profile::Zone::CacheLock};
+        std::lock(lock_a, lock_b);
+    }
     texture_cache.EndDepthFeedback();
     // Command list pages the dispatch writes are copied for the split's front right after it.
     buffer_cache.Nx2BeginWriterTrace(pipeline->ShaderHash());
@@ -2444,12 +3447,12 @@ void RasterizerVulkan::DispatchCompute() {
             if (!pipeline->IsBound()) {
                 return;
             }
-            if (fix) {
-                cmdbuf.PipelineBarrier(
-                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                    READ_BARRIER);
-            }
+            // Always: the grid itself is usually written by the dispatch just before.
+            (void)fix;
+            cmdbuf.PipelineBarrier(
+                vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                READ_BARRIER);
             cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
         });
         if (fix) {
@@ -2458,11 +3461,17 @@ void RasterizerVulkan::DispatchCompute() {
         NoteWriterDeps(*pipeline);
         SubmitNx2ListCopies();
         publish_collision_map();
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::Dispatch,
+                                       native_key != 0 ? native_key : pipeline->ShaderHash(),
+                                       gpu_memory->GetID() | (u64{1} << 32));
         return;
     }
     const std::array<u32, 3> dim{qmd.grid_dim_x, qmd.grid_dim_y, qmd.grid_dim_z};
     const std::array<u32, 3> max_dim{device.GetMaxComputeWorkGroupCount()};
     if (dim[0] > max_dim[0] || dim[1] > max_dim[1] || dim[2] > max_dim[2]) {
+        return;
+    }
+    if (Nx2RefuseHugeWork("dispatch", dim[0], dim[1], dim[2], u64{1} << 24)) [[unlikely]] {
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -2477,6 +3486,9 @@ void RasterizerVulkan::DispatchCompute() {
     if (fix) {
         scheduler.NoteComputeWrites();
     }
+    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::Dispatch,
+                                   native_key != 0 ? native_key : pipeline->ShaderHash(),
+                                   gpu_memory->GetID());
     NoteWriterDeps(*pipeline);
     SubmitNx2ListCopies();
     publish_collision_map();
@@ -2507,6 +3519,9 @@ void RasterizerVulkan::ResetCounter(VideoCommon::QueryType type) {
 
 void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
                              VideoCommon::QueryPropertiesFlags flags, u32 payload, u32 subreport) {
+    if (type == VideoCommon::QueryType::Payload) {
+        Common::DeferredWork::Wait(); // As SignalFence
+    }
     query_cache.CounterReport(gpu_addr, type, flags, payload, subreport);
 }
 
@@ -2575,6 +3590,7 @@ void RasterizerVulkan::SubmitNx2ListCopies() {
 }
 
 void RasterizerVulkan::FlushSplitIdle() {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (buffer_cache.HasPendingNx2ListCopies()) {
         std::scoped_lock lock{buffer_cache.mutex};
         SubmitNx2ListCopies();
@@ -2585,6 +3601,7 @@ void RasterizerVulkan::FlushSplitIdle() {
 
 VideoCore::RasterizerInterface::GpuWrittenList RasterizerVulkan::ReadGpuWrittenCommandList(
     DAddr addr, std::span<u8> out, bool past_sync) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (!VideoCommon::GpuSplit::Get().Active() && buffer_cache.HasPendingNx2ListCopies()) {
         std::scoped_lock lock{buffer_cache.mutex};
         SubmitNx2ListCopies();
@@ -2597,6 +3614,8 @@ VideoCore::RasterizerInterface::GpuWrittenList RasterizerVulkan::ReadGpuWrittenC
         return GpuWrittenList::Synced;
     case BufferCache::Nx2ListRead::NeedsSync:
         return GpuWrittenList::NeedsSync;
+    case BufferCache::Nx2ListRead::Late:
+        return GpuWrittenList::Late;
     default:
         return GpuWrittenList::Unknown;
     }
@@ -2667,9 +3686,29 @@ bool RasterizerVulkan::WaitQueryResultsFence(DAddr addr) {
 }
 
 void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (addr == 0 || size == 0) {
         return;
     }
+    struct HitchTimer {
+        DAddr addr;
+        u64 size;
+        u32 which;
+        std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+        ~HitchTimer() {
+            const auto took = std::chrono::steady_clock::now() - begin;
+            VideoCommon::g_nx2_frame.flush_ns.fetch_add(static_cast<u64>(took.count()),
+                                                        std::memory_order_relaxed);
+            VideoCommon::g_nx2_frame.flush_count.fetch_add(1, std::memory_order_relaxed);
+            if (took > std::chrono::milliseconds(10)) {
+                LOG_WARNING(Render_Vulkan,
+                            "Hitch (CPU read): flushing {:#x} ({} bytes, caches {:#x}) took "
+                            "{:.1f} ms",
+                            addr, size, which,
+                            std::chrono::duration<double, std::milli>(took).count());
+            }
+        }
+    } hitch_timer{addr, size, static_cast<u32>(which)};
     if (True(which & VideoCommon::CacheType::TextureCache)) {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.DownloadMemory(addr, size);
@@ -2683,7 +3722,52 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
     }
 }
 
+std::function<void()> RasterizerVulkan::FlushRegionForReader(DAddr addr, u64 size) {
+    // Ocarina of Time reads a value back as an area starts: the GPU back thread waited 62 ms for
+    // the GPU there, with 6000 draws to go. Only with EDEN_NX2_READER_WAITS=1: the game sends
+    // nothing more before it has the value, and the frame took as long.
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_READER_WAITS");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled || addr == 0 || size == 0) {
+        FlushRegion(addr, size);
+        return {};
+    }
+    Nx2RenderExclusive();
+    {
+        std::scoped_lock lock{texture_cache.mutex};
+        texture_cache.DownloadMemory(addr, size);
+    }
+    std::shared_ptr<BufferCache::ReaderDownload> download;
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        download = buffer_cache.DownloadMemoryForReader(addr, size);
+    }
+    query_cache.FlushRegion(addr, size);
+    if (!download) {
+        return {};
+    }
+    const u64 tick = scheduler.Flush();
+    return [this, download, tick] {
+        const auto begin = std::chrono::steady_clock::now();
+        scheduler.GetMasterSemaphore().Wait(tick);
+        {
+            std::scoped_lock lock{buffer_cache.mutex};
+            buffer_cache.FinishReaderDownload(*download);
+        }
+        if (const auto took = std::chrono::steady_clock::now() - begin;
+            took > std::chrono::milliseconds{10}) {
+            LOG_INFO(Render_Vulkan, "CPU read: the game waited {:.1f} ms for the GPU, not the "
+                     "GPU thread",
+                     std::chrono::duration<double, std::milli>(took).count());
+        }
+    };
+}
+
 bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    // v211: a lookup under the caches' own locks; no wait for the render thread (it was
+    // 6k waits/s, 60% of the back's wait in render-thread mode).
     if ((True(which & VideoCommon::CacheType::BufferCache))) {
         std::scoped_lock lock{buffer_cache.mutex};
         if (buffer_cache.IsRegionGpuModified(addr, size)) {
@@ -2701,6 +3785,10 @@ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheT
 }
 
 VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {
+    // Another thread of the game waits for these bytes already: they are written soon.
+    buffer_cache.WaitReaderDownloads(addr, size);
+    // v211: a lookup under the caches' own locks; no wait for the render thread (it was
+    // 6k waits/s, 60% of the back's wait in render-thread mode).
     std::optional<VideoCore::RasterizerDownloadArea> texture_area;
     // EDEN_NX2_FLUSH_AREA_STATS=1 (diagnostic): how guest reads of trapped pages resolve and how
     // long they wait for the texture cache lock.
@@ -2753,6 +3841,7 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
 }
 
 void RasterizerVulkan::PrepareRegionWrite(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (addr == 0 || size == 0 || False(which & VideoCommon::CacheType::BufferCache)) {
         return;
     }
@@ -2761,6 +3850,7 @@ void RasterizerVulkan::PrepareRegionWrite(DAddr addr, u64 size, VideoCommon::Cac
 }
 
 void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (addr == 0 || size == 0) {
         return;
     }
@@ -2781,6 +3871,7 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
 }
 
 void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     // The GPU's own cached writes (constant buffer data, every draw): most land where no image,
     // query or shader was ever registered, which page_filter tells without the caches' locks.
     const auto any = [&](const VideoCommon::PageFilter& filter) {
@@ -2831,8 +3922,49 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
     }
 }
 
+namespace {
+/// EDEN_NX2_DEFER_CPU_WRITE (Ocarina of Time: on unless =0; other titles: on with =1): a CPU write
+/// trap that finds a cache lock held (the GPU back thread holds both for each draw's preparation)
+/// does not wait for it. The write is collected instead, as for a GPU-modified buffer, and the
+/// caches see it at the next fence (InvalidateGPUCache), before the guest's later commands run.
+/// The emulated cores spent 4-5% each waiting there, and the back 5% waiting for them.
+[[nodiscard]] bool DeferBusyCpuWrites() {
+    static const int forced = [] {
+        const char* value = std::getenv("EDEN_NX2_DEFER_CPU_WRITE");
+        return value == nullptr ? -1 : value[0] == '0' ? 0 : 1;
+    }();
+    if (forced >= 0) {
+        return forced == 1;
+    }
+    return Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::DeferCpuWrites);
+}
+} // Anonymous namespace
+
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     DEBUG_ASSERT(addr != 0 || size != 0);
+    if (DeferBusyCpuWrites()) {
+        std::unique_lock buffer_lock{buffer_cache.mutex, std::try_to_lock};
+        if (!buffer_lock.owns_lock()) {
+            Tegra::Nx2NoteDeferredCodeWrite(addr, size);
+            return true;
+        }
+        if (buffer_cache.OnCPUWrite(addr, size)) {
+            Tegra::Nx2NoteDeferredCodeWrite(addr, size);
+            return true;
+        }
+        buffer_lock.unlock();
+        std::unique_lock texture_lock{texture_cache.mutex, std::try_to_lock};
+        if (!texture_lock.owns_lock()) {
+            // The buffer cache saw the write; the texture cache sees it with the collected ones.
+            Tegra::Nx2NoteDeferredCodeWrite(addr, size);
+            return true;
+        }
+        texture_cache.WriteMemory(addr, size, "OnCPUWrite");
+        texture_lock.unlock();
+        pipeline_cache.InvalidateRegion(addr, size);
+        return false;
+    }
     namespace Spikes = VideoCommon::Nx2Spikes;
     using SpikeClock = Spikes::Clock;
     const bool spikes = Spikes::Counting();
@@ -2876,6 +4008,7 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (addr == 0 || size == 0) {
         return;
     }
@@ -2892,6 +4025,7 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::OnCacheInvalidations(std::span<const std::pair<DAddr, u64>> ranges) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (ranges.empty()) {
         return;
     }
@@ -2920,6 +4054,7 @@ void RasterizerVulkan::OnCacheInvalidations(std::span<const std::pair<DAddr, u64
 }
 
 bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (addr == 0 || size == 0) return true;
     {
         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
@@ -2940,6 +4075,7 @@ void RasterizerVulkan::InvalidateGPUCache() {
 }
 
 void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.UnmapMemory(addr, size);
@@ -2952,6 +4088,7 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.UnmapGPUMemory(as_id, addr, size);
@@ -2960,6 +4097,8 @@ void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::SignalFence(std::function<void()>&& func, bool force_completion) {
+    // The guest may write over the textures and buffers read so far once it is told.
+    Common::DeferredWork::Wait();
     fence_manager.SignalFence(std::move(func), force_completion);
 }
 
@@ -2968,14 +4107,20 @@ void RasterizerVulkan::SyncOperation(std::function<void()>&& func) {
 }
 
 void RasterizerVulkan::SignalSyncPoint(u32 value) {
+    // The guest may write over the textures and buffers read so far once it is told.
+    Common::DeferredWork::Wait();
     fence_manager.SignalSyncPoint(value);
 }
 
 void RasterizerVulkan::SignalReference() {
+    // The guest may write over the textures and buffers read so far once it is told.
+    Common::DeferredWork::Wait();
     fence_manager.SignalReference();
 }
 
 void RasterizerVulkan::ReleaseFences(bool force) {
+    // The guest may write over the textures and buffers read so far once it is told.
+    Common::DeferredWork::Wait();
     fence_manager.WaitPendingFences(force);
 }
 
@@ -3076,6 +4221,22 @@ void RasterizerVulkan::FlushCommands() {
 }
 
 void RasterizerVulkan::TickFrame() {
+    if (VideoCommon::Nx2FrameSignature::Enabled()) [[unlikely]] {
+        VideoCommon::Nx2FrameSignature::Frame(
+            Core::g_nx2_present_count.load(std::memory_order_relaxed));
+    }
+    VideoCommon::Nx2Knob::Refresh();
+    // v307: InnerInvalidation returns before the buffer cache with this setting.
+    VideoCommon::g_inner_invalidation_filter.store(
+        Settings::values.skip_cpu_inner_invalidation.GetValue() ? &inner_invalidation_filter
+                                                                : nullptr,
+        std::memory_order_relaxed);
+    Nx2OotShadowSkip::Get().Frame();
+    if (Nx2PassStats::Enabled()) {
+        Nx2PassStats::Get().Frame();
+    }
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
+    Nx2GpuTimer::Get().TickFrame();
     VideoCommon::ResourceTrace::TickFrame();
     draw_counter = 0;
     // Debug server requests (docs/nx2/debug-mcp.md), taken between frames on the owning thread.
@@ -3100,6 +4261,9 @@ void RasterizerVulkan::TickFrame() {
             }
         }
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
+            if (capture->at_text) {
+                text_capture = std::move(capture);
+            } else
             frame_dump.Arm(std::move(capture->directory), capture->sampled, capture->buffers,
                            capture->id, capture->sampled_max_bytes, std::move(capture->sampled_tics));
         }
@@ -3128,6 +4292,7 @@ void RasterizerVulkan::TickFrame() {
                 read->id, ReadGpuMemory(spaces, read->gpu_address, read->size));
         }
     }
+    ZaCameraEndFrame();
     frame_dump.TickFrame();
     if (VideoCommon::Nx2Diag::Active()) {
         auto& diag = VideoCommon::Nx2Diag::Diagnostics::Get();
@@ -3198,12 +4363,20 @@ bool RasterizerVulkan::HasDrawTransformFeedback() {
 bool RasterizerVulkan::AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
                                              const Tegra::Engines::Fermi2D::Surface& dst,
                                              const Tegra::Engines::Fermi2D::Config& copy_config) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     std::scoped_lock lock{texture_cache.mutex};
     return texture_cache.BlitImage(dst, src, copy_config);
 }
 
-bool RasterizerVulkan::UsesNvidiaDlss() const {
+bool RasterizerVulkan::UsesNvidiaDlssOnly() const {
     return texture_cache_runtime.UsesNvidiaDlss();
+}
+
+bool RasterizerVulkan::UsesNvidiaDlss() const {
+    // This build: Ocarina of Time's anti-aliasing also goes to the AMD FSR SDK where DLSS can't.
+    return texture_cache_runtime.UsesNvidiaDlss() ||
+           (Settings::GetCurrentProgramID() == Common::GameIds::OcarinaOfTimeProgramId &&
+            texture_cache_runtime.UsesFfxCameraMotion());
 }
 
 bool RasterizerVulkan::SupportsGameDlssNetwork() const {
@@ -3221,6 +4394,7 @@ bool RasterizerVulkan::AccelerateTemporalUpscale(
     const Tegra::Engines::Fermi2D::Surface& src, const Tegra::Engines::Fermi2D::Surface& dst,
     const Tegra::Engines::Fermi2D::Surface& motion_vectors, const Tegra::Texture::TICEntry* depth,
     std::array<f32, 2> jitter, std::array<f32, 2> motion_scale) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     std::scoped_lock lock{texture_cache.mutex};
     return texture_cache.TemporalUpscale(dst, src, motion_vectors, depth, jitter, motion_scale);
 }
@@ -3367,6 +4541,7 @@ void RasterizerVulkan::NoteCameraMotionClear() {
 
 bool RasterizerVulkan::AccelerateCameraMotionUpscale(const Tegra::Engines::Fermi2D::Surface& src,
                                                      const Tegra::Engines::Fermi2D::Surface& dst) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     namespace Ocarina = VideoCommon::OcarinaUpscale;
     auto& motion = camera_motion;
     motion.armed = true;
@@ -3492,6 +4667,31 @@ bool RasterizerVulkan::AccelerateCameraMotionUpscale(const Tegra::Engines::Fermi
     motion.jitter_depth = scene->depth;
     motion.jitter_depth_size = size;
     motion.jitter = Ocarina::Jitter(++motion.phase);
+    // Fritchii 6be6a6cc6 (zortos293/Lichii#1744): AMD clips each viewport to a whole pixel, so a
+    // negative offset dropped the last column and row of jittered draws (flicker along the right
+    // and bottom edges with FSR). On AMD the offsets stay in [0, 1). EDEN_NX2_JITTER_EDGE=0 off.
+    {
+        static const bool edge_fix = [] {
+            const char* value = std::getenv("EDEN_NX2_JITTER_EDGE");
+            return !(value && value[0] == '0');
+        }();
+        const auto driver = device.GetDriverID();
+        const bool amd = driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                         driver == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+        // Fritchii 25b6c1e26 (CheezyEmu): OoT's FSR 4 on AMD without camera jitter. With motion
+        // vectors from the camera alone, jittered moving characters shook. EDEN_NX2_OOT_JITTER=1
+        // keeps the jitter.
+        static const bool keep_jitter = [] {
+            const char* value = std::getenv("EDEN_NX2_OOT_JITTER");
+            return value && value[0] == '1';
+        }();
+        if (amd && !keep_jitter && !UsesNvidiaDlssOnly()) {
+            motion.jitter = {};
+        } else if (edge_fix && amd) {
+            motion.jitter[0] += 0.5f;
+            motion.jitter[1] += 0.5f;
+        }
+    }
     motion.jitter_ready = true;
     motion.jitter_active = false;
     return finish(true);
@@ -3501,8 +4701,19 @@ Tegra::Engines::AccelerateDMAInterface& RasterizerVulkan::AccessAccelerateDMA() 
     return accelerate_dma;
 }
 
+void RasterizerVulkan::Nx2OnListEpoch(u64 epoch) {
+    std::scoped_lock lock{buffer_cache.mutex};
+    VideoCommon::Nx2FrameShadow::OnListEpoch(
+        epoch,
+        [](void* user, u64 address, u64 size, const u8* bytes) {
+            static_cast<BufferCache*>(user)->Nx2ReapplyLaterWrite(address, size, bytes);
+        },
+        &buffer_cache);
+}
+
 void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                                 std::span<const u8> memory) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     auto cpu_addr = gpu_memory->GpuToCpuAddress(address);
     if (gpu_memory->UsesNativeTiling()) {
         u32 first_word{};
@@ -3523,6 +4734,24 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
         return;
     }
     gpu_memory->WriteBlockUnsafe(address, memory.data(), copy_size);
+    Nx2InlineCaches(address, copy_size, memory);
+}
+
+bool RasterizerVulkan::Nx2InlineWriteGuest(GPUVAddr address, size_t copy_size,
+                                           std::span<const u8> memory) {
+    if (!gpu_memory->GpuToCpuAddress(address)) {
+        return false;
+    }
+    gpu_memory->WriteBlockUnsafe(address, memory.data(), copy_size);
+    return true;
+}
+
+void RasterizerVulkan::Nx2InlineCaches(GPUVAddr address, size_t copy_size,
+                                       std::span<const u8> memory) {
+    const auto cpu_addr = gpu_memory->GpuToCpuAddress(address);
+    if (!cpu_addr) [[unlikely]] {
+        return;
+    }
     // EDEN_NX2_INLINE_DEFER=0: invalidate every cache at once (for comparisons). Debug knob 3
     // inverts it while the game runs.
     static const bool defer_start = [] {
@@ -3564,6 +4793,7 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
 
 std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (!framebuffer_addr) {
         return {};
     }
@@ -3835,6 +5065,26 @@ bool RasterizerVulkan::FrameDumpDrawInputs(bool is_indexed, std::span<const u64>
         const auto& attribute = regs.vertex_attrib_format[index];
         if (attribute.hex != 0 && attribute.constant == 0) {
             args.attributes.emplace_back(index, attribute.hex);
+        }
+    }
+    // Slots 100-106: blending of the first target.
+    if (regs.blend_per_target_enabled) {
+        const auto& t = regs.blend_per_target[0];
+        for (const auto& [slot, value] : std::initializer_list<std::pair<u32, u32>>{
+                 {100, regs.blend.enable[0]}, {101, static_cast<u32>(t.color_op)},
+                 {102, static_cast<u32>(t.color_source)}, {103, static_cast<u32>(t.color_dest)},
+                 {104, t.separate_alpha}, {105, static_cast<u32>(t.alpha_source)},
+                 {106, static_cast<u32>(t.alpha_dest)}}) {
+            args.attributes.emplace_back(slot, value);
+        }
+    } else {
+        const auto& t = regs.blend;
+        for (const auto& [slot, value] : std::initializer_list<std::pair<u32, u32>>{
+                 {100, t.enable[0]}, {101, static_cast<u32>(t.color_op)},
+                 {102, static_cast<u32>(t.color_source)}, {103, static_cast<u32>(t.color_dest)},
+                 {104, t.separate_alpha}, {105, static_cast<u32>(t.alpha_source)},
+                 {106, static_cast<u32>(t.alpha_dest)}}) {
+            args.attributes.emplace_back(slot, value);
         }
     }
     for (u32 index = 0; index < regs.vertex_streams.size(); ++index) {
@@ -4256,6 +5506,9 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         device.IsExtVertexInputDynamicStateSupported() &&
         (flags[Dirty::VertexInput] || flags[VideoCommon::Dirty::VertexBuffers])) {
         UpdateVertexInput(regs);
+    } else if (!pipeline || !pipeline->HasDynamicVertexInput() || emulated_mesh) {
+        // A pipeline with static vertex input leaves the dynamic state undefined.
+        nx2_vertex_input_valid = false;
     }
 }
 
@@ -5013,65 +6266,116 @@ void RasterizerVulkan::UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& 
 }
 
 void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
+    using VideoCommon::VertexInputKey;
     auto& dirty{maxwell3d->dirty.flags};
     const bool vertex_input_dirty = dirty[Dirty::VertexInput];
-    const bool vertex_buffers_dirty = dirty[VideoCommon::Dirty::VertexBuffers];
-    if (!vertex_input_dirty && !vertex_buffers_dirty) {
+    if (!vertex_input_dirty && !dirty[VideoCommon::Dirty::VertexBuffers]) {
         return;
     }
-    dirty[Dirty::VertexInput] = false;
-    for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
-        dirty[Dirty::VertexAttribute0 + index] = false;
-    }
-    for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
-        dirty[Dirty::VertexBinding0 + index] = false;
-    }
+    static const auto keep_mask = [] {
+        Tegra::Engines::Maxwell3D::DirtyState::Flags mask;
+        mask.set();
+        mask.reset(Dirty::VertexInput);
+        for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
+            mask.reset(Dirty::VertexAttribute0 + index);
+        }
+        for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
+            mask.reset(Dirty::VertexBinding0 + index);
+        }
+        return mask;
+    }();
+    dirty &= keep_mask;
 
-    const u32 max_attributes =
-        static_cast<u32>(std::min<size_t>(Maxwell::NumVertexAttributes,
-                                          device.GetMaxVertexInputAttributes()));
-    const u32 max_bindings =
-        static_cast<u32>(std::min<size_t>(Maxwell::NumVertexArrays,
-                                          device.GetMaxVertexInputBindings()));
-
-    VideoCommon::VertexInputKey key{
-        .num_attributes = max_attributes,
-        .num_bindings = max_bindings,
-    };
-    for (u32 index = 0; index < max_attributes; ++index) {
-        key.attributes[index] = regs.vertex_attrib_format[index].hex;
+    VertexInputKey& key = nx2_vertex_input_key;
+    bool changed = nx2_vertex_input_state == nullptr;
+    static_assert(sizeof(regs.vertex_attrib_format) == sizeof(nx2_vertex_input_words));
+    static_assert(Maxwell::NumVertexArrays == VertexInputKey::MaxEntries);
+    if (changed || std::memcmp(nx2_vertex_input_words.data(), &regs.vertex_attrib_format,
+                               sizeof(nx2_vertex_input_words)) != 0) {
+        std::memcpy(nx2_vertex_input_words.data(), &regs.vertex_attrib_format,
+                    sizeof(nx2_vertex_input_words));
+        changed = true;
+        key = VertexInputKey{
+            .num_attributes = static_cast<u32>(std::min<size_t>(
+                Maxwell::NumVertexAttributes, device.GetMaxVertexInputAttributes())),
+            .num_bindings = static_cast<u32>(
+                std::min<size_t>(Maxwell::NumVertexArrays, device.GetMaxVertexInputBindings())),
+        };
+        for (u32 index = 0; index < key.num_attributes; ++index) {
+            const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
+            if (attribute.constant || attribute.buffer >= key.num_bindings) {
+                key.attributes[index] = VertexInputKey::UnusedAttribute;
+                continue;
+            }
+            key.attributes[index] = attribute.hex;
+            key.used_bindings |= 1U << attribute.buffer;
+        }
     }
-    for (u32 binding = 0; binding < max_bindings; ++binding) {
+    u32 instanced = 0;
+    u32 repacked = 0;
+    for (u32 bits = key.used_bindings; bits != 0; bits &= bits - 1) {
+        const u32 binding = static_cast<u32>(std::countr_zero(bits));
         const auto& stream{regs.vertex_streams[binding]};
-        key.strides[binding] = stream.stride.Value();
-        key.divisors[binding] = stream.frequency;
-        key.instanced |= (regs.vertex_stream_instances.IsInstancingEnabled(binding) ? 1U : 0U)
-                         << binding;
-        key.repacked |= (buffer_cache_runtime.IsVertexRepacked(binding) ? 1U : 0U) << binding;
+        const u32 bit = 1U << binding;
+        const bool is_instanced = regs.vertex_stream_instances.IsInstancingEnabled(binding);
+        const u32 stride = stream.stride.Value();
+        const u32 divisor = is_instanced ? stream.frequency : 1;
+        instanced |= is_instanced ? bit : 0;
+        repacked |= buffer_cache_runtime.IsVertexRepacked(binding) ? bit : 0;
+        if (key.strides[binding] != stride || key.divisors[binding] != divisor) {
+            key.strides[binding] = stride;
+            key.divisors[binding] = divisor;
+            changed = true;
+        }
     }
-    const u64 hash = key.Hash();
-    std::shared_ptr<const VertexInputState> state = vertex_input_cache.Find(key, hash);
-    if (!state) {
-        auto built = std::make_shared<VertexInputState>();
-        BuildVertexInput(regs, max_attributes, max_bindings, *built);
-        state = std::move(built);
-        vertex_input_cache.Insert(key, hash, state);
+    if (key.instanced != instanced || key.repacked != repacked) {
+        key.instanced = instanced;
+        key.repacked = repacked;
+        changed = true;
     }
-
-    scheduler.Record([input = std::move(state)](vk::CommandBuffer cmdbuf) {
+    // The input layout recorded last, and nothing replaced it since in this command buffer (the
+    // recording epoch moves on with everything that may): nothing to record. Each draw looked the
+    // layout up, copied a shared_ptr twice and recorded SetVertexInputEXT (EDEN_NX2_VI_SKIP=0: as
+    // before when the command buffer is new or an attribute was written).
+    static const bool vi_skip = [] {
+        const char* value = std::getenv("EDEN_NX2_VI_SKIP");
+        return value == nullptr || value[0] != '0';
+    }();
+    const u64 epoch = scheduler.RecordingEpoch();
+    if (!changed && nx2_vertex_input_valid && nx2_vertex_input_epoch == epoch &&
+        (vi_skip || !vertex_input_dirty)) {
+        return;
+    }
+    nx2_vertex_input_valid = true;
+    nx2_vertex_input_epoch = epoch;
+    if (changed) {
+        static constexpr size_t MaxStates = 16384;
+        if (vertex_input_cache.Size() >= MaxStates) [[unlikely]] {
+            scheduler.WaitWorker();
+            vertex_input_cache.Clear();
+        }
+        bool is_new{};
+        VertexInputState& state = vertex_input_cache.FindOrInsert(key, is_new);
+        if (is_new) {
+            BuildVertexInput(key, state);
+        }
+        nx2_vertex_input_state = &state;
+    }
+    scheduler.Record([input = nx2_vertex_input_state](vk::CommandBuffer cmdbuf) {
         cmdbuf.SetVertexInputEXT(input->bindings, input->attributes);
     });
 }
 
-void RasterizerVulkan::BuildVertexInput(const Tegra::Engines::Maxwell3D::Regs& regs,
-                                        u32 max_attributes, u32 max_bindings,
+void RasterizerVulkan::BuildVertexInput(const VideoCommon::VertexInputKey& key,
                                         VertexInputState& state) {
-    for (u32 index = 0; index < max_attributes; ++index) {
-        const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
-        const u32 binding{attribute.buffer};
-        if (attribute.constant || binding >= max_bindings) {
+    for (u32 index = 0; index < key.num_attributes; ++index) {
+        Maxwell::VertexAttribute attribute{};
+        attribute.hex = key.attributes[index];
+        if (attribute.constant) {
             continue;
         }
+        const u32 binding{attribute.buffer};
+        const bool is_repacked = ((key.repacked >> binding) & 1) != 0;
         state.attributes.push_back({
             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
             .pNext = nullptr,
@@ -5079,26 +6383,27 @@ void RasterizerVulkan::BuildVertexInput(const Tegra::Engines::Maxwell3D::Regs& r
             .binding = binding,
             .format = MaxwellToVK::VertexFormat(device, attribute.type, attribute.size,
                                                attribute.bgra != 0),
-            .offset = attribute.offset +
-                      (buffer_cache_runtime.IsVertexRepacked(binding) && attribute.offset >= 65 ? 3 : 0),
+            .offset = attribute.offset + (is_repacked && attribute.offset >= 65 ? 3 : 0),
         });
     }
 
-    for (u32 binding = 0; binding < max_bindings; ++binding) {
-        const auto& input_binding{regs.vertex_streams[binding]};
-        const bool is_instanced{regs.vertex_stream_instances.IsInstancingEnabled(binding)};
+    for (u32 bits = key.used_bindings; bits != 0; bits &= bits - 1) {
+        const u32 binding = static_cast<u32>(std::countr_zero(bits));
+        const bool is_instanced = ((key.instanced >> binding) & 1) != 0;
+        const bool is_repacked = ((key.repacked >> binding) & 1) != 0;
         state.bindings.push_back({
             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
             .pNext = nullptr,
             .binding = binding,
-            .stride = buffer_cache_runtime.IsVertexRepacked(binding) ? 72U : input_binding.stride.Value(),
+            .stride = is_repacked ? 72U : key.strides[binding],
             .inputRate = is_instanced ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX,
-            .divisor = is_instanced ? input_binding.frequency : 1,
+            .divisor = is_instanced ? key.divisors[binding] : 1,
         });
     }
 }
 
 void RasterizerVulkan::InitializeChannel(Tegra::Control::ChannelState& channel) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     CreateChannel(channel);
     {
         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
@@ -5111,6 +6416,7 @@ void RasterizerVulkan::InitializeChannel(Tegra::Control::ChannelState& channel) 
 }
 
 void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     const s32 channel_id = channel.bind_id;
     BindToChannel(channel_id);
     {
@@ -5127,6 +6433,7 @@ void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
 }
 
 void RasterizerVulkan::ReleaseChannel(s32 channel_id) {
+    Nx2RenderExclusive(); // v205: never hold a cache lock while waiting for the render thread
     if (channel_id == bound_channel_id) {
         state_tracker.ClearChannel();
     }

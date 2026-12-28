@@ -23,11 +23,12 @@
 
 #include <boost/container/small_vector.hpp>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/shader_info.h"
+#include "video_core/renderer_vulkan/vk_part_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
@@ -39,6 +40,15 @@ namespace Vulkan {
 
 using Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS;
 
+/// v352: SPIR-V words of the pipeline this thread is about to create or build: the build workers
+/// take the smaller programs first (Common::ThreadWorker::QueueWork).
+inline thread_local u32 g_build_cost = 0;
+/// Names the SPIR-V of that pipeline, for PartCacheFile: all stages, the ones before the fragment
+/// one, and that one; 0 when it isn't known.
+inline thread_local ShaderKeys g_build_shaders{};
+/// The same for a compute pipeline.
+inline thread_local u64 g_build_compute = 0;
+
 // Timing of pipelines built on the workers, logged only when slow, to tell a wait for the worker
 // queue from a slow driver compile, and how long a draw/dispatch held the submission thread.
 inline void ReportPipelineBuild(const char* kind, u64 hash,
@@ -47,9 +57,9 @@ inline void ReportPipelineBuild(const char* kind, u64 hash,
     static std::atomic<u32> logged{};
     const auto now = std::chrono::steady_clock::now();
     const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-    if ((now - queued > std::chrono::milliseconds{50}) && logged.fetch_add(1) < 400) {
-        LOG_INFO(Render_Vulkan, "{} pipeline {:016x}: {:.1f} ms in the worker queue, {:.1f} ms to build",
-                 kind, hash, ms(started - queued), ms(now - started));
+    if ((now - queued > std::chrono::milliseconds{50} || now - started > std::chrono::milliseconds{20}) && logged.fetch_add(1) < 1500) {
+        LOG_INFO(Render_Vulkan, "{} pipeline {:016x}: {:.1f} ms in the worker queue, {:.1f} ms to build ({} words)",
+                 kind, hash, ms(started - queued), ms(now - started), g_build_cost);
     }
 }
 

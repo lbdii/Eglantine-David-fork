@@ -11,6 +11,8 @@
 
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 
+#include <cstdlib>
+
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/decoder/a64.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
@@ -19,9 +21,44 @@
 
 namespace Dynarmic::A64 {
 
+namespace {
+struct Nx2LastRanges {
+    u64 location_pc = ~0ULL;
+    std::vector<std::pair<u64, u64>> ranges;
+};
+thread_local Nx2LastRanges nx2_last_ranges;
+} // namespace
+
+std::vector<std::pair<u64, u64>> Nx2TakeSuperblockRanges(u64 location_pc) {
+    if (nx2_last_ranges.location_pc != location_pc) {
+        return {};
+    }
+    nx2_last_ranges.location_pc = ~0ULL;
+    return std::move(nx2_last_ranges.ranges);
+}
+
 void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
     const bool single_step = descriptor.SingleStepping();
     TranslatorVisitor visitor{block, descriptor, std::move(options)};
+
+    // Eglantine v244: EDEN_JIT_SUPERBLOCK=1 goes on translating at the target of an unconditional
+    // B, =2 also of a BL (after setting X30 and pushing the return stack buffer), up to
+    // EDEN_JIT_SUPERBLOCK_MAX (default 3) times per block and never back into code already in
+    // the block. Each such branch was a block exit and an entry (~10% of OoT's JIT samples sat
+    // on block entries). The block's guest ranges are kept for invalidation.
+    static const int superblock_mode = [] {
+        const char* value = std::getenv("EDEN_JIT_SUPERBLOCK");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    static const int superblock_max = [] {
+        const char* value = std::getenv("EDEN_JIT_SUPERBLOCK_MAX");
+        return value != nullptr ? std::atoi(value) : 3;
+    }();
+    if (!single_step) {
+        visitor.nx2_superblock_mode = superblock_mode;
+        visitor.nx2_follows_left = superblock_max;
+    }
+    visitor.nx2_segment_start = descriptor.PC();
 
     bool should_continue = true;
     do {
@@ -35,9 +72,24 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
         } else {
             should_continue = visitor.RaiseException(Exception::NoExecuteFault);
         }
-        visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
+        if (visitor.nx2_follow_target) {
+            const u64 target = *visitor.nx2_follow_target;
+            visitor.nx2_follow_target.reset();
+            visitor.nx2_segments.emplace_back(visitor.nx2_segment_start, pc + 4);
+            visitor.nx2_segment_start = target;
+            --visitor.nx2_follows_left;
+            visitor.ir.current_location = visitor.ir.current_location->SetPC(target);
+        } else {
+            visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
+        }
         block.CycleCount()++;
     } while (should_continue && !single_step);
+    nx2_last_ranges.location_pc = descriptor.PC();
+    nx2_last_ranges.ranges.clear();
+    if (!visitor.nx2_segments.empty()) {
+        nx2_last_ranges.ranges = std::move(visitor.nx2_segments);
+        nx2_last_ranges.ranges.emplace_back(visitor.nx2_segment_start, visitor.ir.current_location->PC());
+    }
 
     if (single_step && should_continue) {
         visitor.ir.SetTerm(IR::Term::LinkBlock{*visitor.ir.current_location});

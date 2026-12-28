@@ -118,6 +118,12 @@ add_library(
     hex_util.cpp
     hex_util.h
     host_memory.cpp
+    deferred_work.cpp
+    deferred_work.h
+    late_protect.cpp
+    late_protect.h
+    parallel_slices.cpp
+    parallel_slices.h
     host_memory.h
     input.h
     intrusive_red_black_tree.h
@@ -132,6 +138,9 @@ add_library(
     memory_detect.h
     multi_level_page_table.cpp
     multi_level_page_table.h
+    nx2_alloc_stats.cpp
+    nx2_alloc_stats.h
+    nx2_heap.h
     nx2_sampler.cpp
     nx2_sampler.h
     overflow.h
@@ -336,3 +345,14 @@ if(ANDROID)
 endif()
 
 create_target_directory_groups(common)
+
+if (WIN32)
+    # The heap behind operator new (nx2_heap.h)
+    target_sources(common PRIVATE ${PROJECT_SOURCE_DIR}/externals/mimalloc/src/static.c)
+    set_source_files_properties(${PROJECT_SOURCE_DIR}/externals/mimalloc/src/static.c PROPERTIES
+        COMPILE_OPTIONS "-w;-I${PROJECT_SOURCE_DIR}/externals/mimalloc/include"
+        COMPILE_DEFINITIONS "MI_STATIC_LIB;MI_SKIP_COLLECT_ON_EXIT=1"
+        SKIP_PRECOMPILE_HEADERS ON)
+    set_source_files_properties(nx2_alloc_stats.cpp PROPERTIES
+        COMPILE_OPTIONS "-I${PROJECT_SOURCE_DIR}/externals/mimalloc/include")
+endif()

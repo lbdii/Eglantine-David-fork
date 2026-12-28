@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <QGuiApplication>
 #include "qt_common/qt_common.h"
 
@@ -93,6 +95,10 @@ UTIL_OVERRIDES(Information)
 UTIL_OVERRIDES(Warning)
 UTIL_OVERRIDES(Critical)
 UTIL_OVERRIDES(Question)
+
+/// When set, asked first for a file or a folder: (title, folder, filter, want a folder, chosen);
+/// false leaves it to the system's window.
+extern std::function<bool(const QString&, const QString&, const QString&, bool, QString&)> g_picker;
 
 const QString GetOpenFileName(const QString& title, const QString& dir, const QString& filter,
                               QString* selectedFilter = nullptr);

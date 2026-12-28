@@ -30,6 +30,19 @@ void ControllerNavigation::UnloadController() {
     }
 }
 
+int ControllerNavigation::HeldDirection() const {
+    std::scoped_lock lock{mutex};
+    const auto& stick = stick_values[Settings::NativeAnalog::LStick];
+    const auto held = [this](Settings::NativeButton::Values button) {
+        return button_values[button].value;
+    };
+    return stick.down || held(Settings::NativeButton::DDown)      ? Qt::Key_Down
+           : stick.up || held(Settings::NativeButton::DUp)        ? Qt::Key_Up
+           : stick.left || held(Settings::NativeButton::DLeft)    ? Qt::Key_Left
+           : stick.right || held(Settings::NativeButton::DRight) ? Qt::Key_Right
+                                                                  : 0;
+}
+
 void ControllerNavigation::TriggerButton(Settings::NativeButton::Values native_button,
                                          Qt::Key key) {
     if (button_values[native_button].value && !button_values[native_button].locked) {
@@ -65,6 +78,18 @@ void ControllerNavigation::ControllerUpdateButton() {
         button_values[i].value = button;
     }
 
+    // Home by itself, as it is let go: with another button it is a shortcut (Home + Y...).
+    const auto& home = button_values[Settings::NativeButton::Home];
+    if (home.value) {
+        for (std::size_t i = 0; i < button_values.size(); ++i) {
+            home_alone &= !button_values[i].value || i == Settings::NativeButton::Home;
+        }
+    } else {
+        if (!home.locked && home_alone) {
+            emit TriggerKeyboardEvent(Qt::Key_HomePage);
+        }
+        home_alone = true;
+    }
     switch (controller_type) {
     case Core::HID::NpadStyleIndex::Fullkey:
     case Core::HID::NpadStyleIndex::JoyconDual:

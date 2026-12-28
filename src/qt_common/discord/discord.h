@@ -14,6 +14,8 @@ public:
 
     virtual void Pause() = 0;
     virtual void Update() = 0;
+    /// The game waits while the player is on the home screen.
+    virtual void SetAway([[maybe_unused]] bool away) {}
 };
 
 class NullImpl : public DiscordInterface {

@@ -57,6 +57,12 @@ struct ChannelState {
         DmaPusher dma_pusher;
     };
     std::optional<Payload> payload;
+    /// v180 (EDEN_NX2_RENDER_THREAD=2): the copy of maxwell_3d the rasterizer reads, and the
+    /// rasterizer the engines call (it syncs the copy first).
+    std::unique_ptr<Engines::Maxwell3D> render_view;
+    std::unique_ptr<VideoCore::RasterizerInterface> view_rasterizer;
+    std::unique_ptr<Engines::MaxwellDMA> render_dma;
+    std::unique_ptr<Engines::KeplerCompute> render_compute;
     std::shared_ptr<MemoryManager> memory_manager;
 
     s32 bind_id = -1;

@@ -32,6 +32,60 @@ class MemoryTrackerBase {
     static constexpr size_t NUM_HIGH_PAGES = 1ULL << (MAX_CPU_PAGE_BITS - HIGHER_PAGE_BITS);
     static constexpr size_t MANAGER_POOL_SIZE = 32;
     static constexpr size_t WORDS_STACK_NEEDED = HIGHER_PAGE_SIZE / BYTES_PER_WORD;
+    static constexpr size_t EPOCH_BLOCK_BITS = 26;
+
+    /// v308: counts that only grow, per 4 MiB region and per 64 MiB block. The sum over a range
+    /// stays the same exactly while every part of it does.
+    struct RegionEpochs {
+        std::array<u64, NUM_HIGH_PAGES> regions{};
+        std::array<u64, (1ULL << (MAX_CPU_PAGE_BITS - EPOCH_BLOCK_BITS))> blocks{};
+        u64 all{};
+
+        [[nodiscard]] u64 Of(VAddr addr, u64 size) const noexcept {
+            const size_t first = addr >> HIGHER_PAGE_BITS;
+            const size_t last = (addr + size - 1) >> HIGHER_PAGE_BITS;
+            if (first == last) [[likely]] {
+                return all + regions[first & (NUM_HIGH_PAGES - 1)];
+            }
+            return OfMany(addr, size);
+        }
+
+        void Bump(VAddr addr, u64 size) noexcept {
+            if (size == 0) {
+                return;
+            }
+            const VAddr last = addr + size - 1;
+            for (size_t i = addr >> HIGHER_PAGE_BITS; i <= last >> HIGHER_PAGE_BITS; ++i) {
+                ++regions[i & (NUM_HIGH_PAGES - 1)];
+            }
+            for (size_t i = addr >> EPOCH_BLOCK_BITS; i <= last >> EPOCH_BLOCK_BITS; ++i) {
+                ++blocks[i & (blocks.size() - 1)];
+            }
+        }
+
+        void BumpAll() noexcept {
+            ++all;
+        }
+
+    private:
+        [[nodiscard]] u64 OfMany(VAddr addr, u64 size) const noexcept {
+            u64 sum = all;
+            if (size == 0) {
+                return sum;
+            }
+            const VAddr last = addr + size - 1;
+            if (size <= 4 * HIGHER_PAGE_SIZE) {
+                for (size_t i = addr >> HIGHER_PAGE_BITS; i <= last >> HIGHER_PAGE_BITS; ++i) {
+                    sum += regions[i & (NUM_HIGH_PAGES - 1)];
+                }
+            } else {
+                for (size_t i = addr >> EPOCH_BLOCK_BITS; i <= last >> EPOCH_BLOCK_BITS; ++i) {
+                    sum += blocks[i & (blocks.size() - 1)];
+                }
+            }
+            return sum;
+        }
+    };
     using Manager = WordManager<DeviceTracker, WORDS_STACK_NEEDED, HIGHER_PAGE_SIZE>;
 
 public:
@@ -73,21 +127,25 @@ public:
         });
     }
 
-    /// Nx2Perf bind_memo: bumped whenever CPU-modified bits may be set (cpu) and whenever
-    /// GPU-modified bits change (gpu). A binding synced clean stays clean while cpu is unchanged.
-    [[nodiscard]] u64 CpuEpoch() const noexcept {
-        return cpu_epoch;
+    /// Nx2Perf bind_memo: moves whenever CPU-modified bits of the range may be set (cpu) and
+    /// whenever its GPU-modified bits change (gpu). A binding synced clean stays clean while cpu is
+    /// unchanged. v308: per range; one count for all of memory moved with every write anywhere.
+    [[nodiscard]] u64 CpuEpoch(VAddr cpu_addr, u64 size) const noexcept {
+        return cpu_epochs.Of(cpu_addr, size);
     }
-    [[nodiscard]] u64 GpuEpoch() const noexcept {
-        return gpu_epoch;
+    [[nodiscard]] u64 GpuEpoch(VAddr cpu_addr, u64 size) const noexcept {
+        return gpu_epochs.Of(cpu_addr, size);
     }
     void BumpGpuEpoch() noexcept {
-        ++gpu_epoch;
+        gpu_epochs.BumpAll();
+    }
+    void BumpGpuEpoch(VAddr cpu_addr, u64 size) noexcept {
+        gpu_epochs.Bump(cpu_addr, size);
     }
 
     /// Mark region as CPU modified, notifying the device_tracker about this change
     void MarkRegionAsCpuModified(VAddr dirty_cpu_addr, u64 query_size) {
-        ++cpu_epoch;
+        cpu_epochs.Bump(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::CPU, true, manager->cpu_addr + offset, size);
         });
@@ -102,7 +160,7 @@ public:
 
     /// Mark region as modified from the host GPU
     void MarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
-        ++gpu_epoch;
+        gpu_epochs.Bump(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::GPU, true, manager->cpu_addr + offset, size);
         });
@@ -117,7 +175,7 @@ public:
 
     /// Unmark region as modified from the host GPU
     void UnmarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
-        ++gpu_epoch;
+        gpu_epochs.Bump(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::GPU, false, manager->cpu_addr + offset, size);
         });
@@ -133,10 +191,7 @@ public:
     /// Mark region as modified from the CPU
     /// but don't mark it as modified until FlusHCachedWrites is called.
     void CachedCpuWrite(VAddr dirty_cpu_addr, u64 query_size) {
-        static constexpr bool reuse_clean = true;
-        if (reuse_clean) {
-            ++cpu_epoch;
-        }
+        cpu_epochs.Bump(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [this](Manager* manager, u64 offset, size_t size) {
             const VAddr cpu_address = manager->cpu_addr + offset;
             manager->ChangeRegionState(Type::CachedCPU, true, cpu_address, size);
@@ -146,15 +201,16 @@ public:
 
     /// Flushes cached CPU writes, and notify the device_tracker about the deltas
     void FlushCachedWrites(VAddr query_cpu_addr, u64 query_size) noexcept {
-        ++cpu_epoch;
+        cpu_epochs.Bump(query_cpu_addr & ~u64{HIGHER_PAGE_MASK},
+                        query_size + (query_cpu_addr & HIGHER_PAGE_MASK));
         IteratePages<false>(query_cpu_addr, query_size, [](Manager* manager, [[maybe_unused]] u64 offset, [[maybe_unused]] size_t size) {
             manager->FlushCachedWrites();
         });
     }
 
     void FlushCachedWrites() noexcept {
-        ++cpu_epoch;
         for (auto id : cached_pages) {
+            cpu_epochs.Bump(VAddr{id} << HIGHER_PAGE_BITS, HIGHER_PAGE_SIZE);
             top_tier[id]->FlushCachedWrites();
         }
         cached_pages.clear();
@@ -171,7 +227,9 @@ public:
     /// Call 'func' for each GPU modified range and unmark those pages as GPU modified
     template <typename Func>
     void ForEachDownloadRange(VAddr query_cpu_range, u64 query_size, bool clear, Func&& func) {
-        gpu_epoch += clear ? 1 : 0;
+        if (clear) {
+            gpu_epochs.Bump(query_cpu_range, query_size);
+        }
         IteratePages<false>(query_cpu_range, query_size, [&func, clear](Manager* manager, u64 offset, size_t size) {
             manager->ForEachModifiedRange(Type::GPU, clear, manager->cpu_addr + offset, size, func);
         });
@@ -187,7 +245,7 @@ public:
 
     template <typename Func>
     void ForEachDownloadRangeAndClear(VAddr query_cpu_range, u64 query_size, Func&& func) {
-        ++gpu_epoch;
+        gpu_epochs.Bump(query_cpu_range, query_size);
         IteratePages<false>(query_cpu_range, query_size, [&func](Manager* manager, u64 offset, size_t size) {
             manager->ForEachModifiedRange(Type::GPU, true, manager->cpu_addr + offset, size, func);
         });
@@ -220,6 +278,44 @@ public:
                     manager->IsRegionModified(Type::Untracked, offset, size));
         });
     }
+
+    /// v129: once a frame, volatile pages (word_manager.h) count as CPU-modified again; every
+    /// 128 frames their write counts halve; with the switch off, every volatile page ends.
+    void RefreshVolatilePages() noexcept {
+        const bool on = Nx2Perf::On(Nx2Perf::Opt::VolatilePages);
+        const bool decay = (++volatile_frames & 127) == 0;
+        size_t pages = 0;
+        for (Manager* manager : top_tier) {
+            if (manager == nullptr) {
+                continue;
+            }
+            if (!on && !manager->any_volatile) {
+                continue;
+            }
+            if (manager->RefreshVolatile(decay && on, !on)) {
+                cpu_epochs.Bump(manager->cpu_addr, HIGHER_PAGE_SIZE);
+            }
+            if (decay) {
+                pages += manager->VolatilePageCount();
+            }
+        }
+        if (decay && on && pages != volatile_page_count.load(std::memory_order_relaxed)) {
+            volatile_page_count.store(pages, std::memory_order_relaxed);
+            static int logs = 0;
+            if (logs++ < 40) {
+                LOG_INFO(HW_GPU, "Volatile pages: {} ({} KiB) left unprotected", pages, pages * 4);
+            }
+        }
+    }
+    template <typename Func>
+    void ForEachVolatilePage(Func&& func) const {
+        for (const Manager* manager : top_tier) {
+            if (manager != nullptr) {
+                manager->ForEachVolatilePage(func);
+            }
+        }
+    }
+    inline static std::atomic<size_t> volatile_page_count{};
 
     /// Verify mode: true when the clean words of the managers over a range match a recount.
     [[nodiscard]] bool CleanWordsHold(VAddr query_cpu_addr, u64 query_size) const noexcept {
@@ -309,8 +405,9 @@ private:
     }
 
     void CreateRegion(std::size_t page_index) {
-        ++cpu_epoch; // A new manager starts with every page CPU-modified
         const VAddr base_cpu_addr = page_index << HIGHER_PAGE_BITS;
+        // A new manager starts with every page CPU-modified
+        cpu_epochs.Bump(base_cpu_addr, HIGHER_PAGE_SIZE);
         top_tier[page_index] = GetNewManager(base_cpu_addr);
     }
 
@@ -334,8 +431,9 @@ private:
     std::deque<Manager*> free_managers;
     ::Common::unordered_set<u32> cached_pages;
     DeviceTracker* device_tracker = nullptr;
-    u64 cpu_epoch{};
-    u64 gpu_epoch{};
+    RegionEpochs cpu_epochs;
+    RegionEpochs gpu_epochs;
+    u64 volatile_frames{};
 };
 
 } // namespace VideoCommon

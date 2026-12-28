@@ -40,5 +40,13 @@ struct GameDetailsExtras {
     std::vector<GameAddOn> add_ons;
     u64 pipeline_cache_bytes = 0;
     bool shaders_precompiled = false;
+    /// Sets of shaders found in the game files and compiled so far; no sets before a scan.
+    struct Precompile {
+        std::size_t sets = 0;
+        std::size_t done = 0;
+        double seconds = 0.0; ///< Expected for the rest
+    };
+    Precompile precompile_heavy;
+    Precompile precompile_all;
     bool custom_config = false;
 };

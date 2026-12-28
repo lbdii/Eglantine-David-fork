@@ -151,12 +151,17 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         .height = layout.screen.GetHeight(),
     };
 
-    if (layers.size() != framebuffers.size()) {
+    // Layers are added, never all rebuilt, when the number of framebuffers changes: Ocarina of
+    // Time switches between layer counts during play, and each rebuild allocated every layer's
+    // images and staging buffer again (bursts of up to 1.5 GB of VRAM with a freeze). Draw uses
+    // the first framebuffers.size() layers; each adapts to its framebuffer's size and format.
+    // A swapchain or window change (resource_update_required) still rebuilds them.
+    if (resource_update_required) {
         layers.clear();
-        for (size_t i = 0; i < framebuffers.size(); ++i) {
-            layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
-                                window_size, window_adapt->GetDescriptorSetLayout(), filters);
-        }
+    }
+    while (layers.size() < framebuffers.size()) {
+        layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
+                            window_size, window_adapt->GetDescriptorSetLayout(), filters);
     }
 
     window_adapt->Draw(device, rasterizer, scheduler, image_index, layers, framebuffers, layout, frame);

@@ -51,24 +51,26 @@ void AxxEmitX64::AddFastmemPatch(CodePtr location, CodePtr resume_location, void
     info.recompile = recompile ? 1 : 0;
     // Code is emitted in address order; only a block's deferred fallbacks can come after a later
     // access of the same block.
-    auto it = fastmem_patch_info.end();
-    if (!fastmem_patch_info.empty() && fastmem_patch_info.back().rip >= info.rip) {
-        it = std::lower_bound(fastmem_patch_info.begin(), fastmem_patch_info.end(), info.rip,
+    auto& infos = NX2_PATCH_INFOS(info.rip);
+    auto it = infos.end();
+    if (!infos.empty() && infos.back().rip >= info.rip) {
+        it = std::lower_bound(infos.begin(), infos.end(), info.rip,
                               [](const FastmemPatchInfo& entry, u32 value) { return entry.rip < value; });
-        if (it != fastmem_patch_info.end() && it->rip == info.rip) {
+        if (it != infos.end() && it->rip == info.rip) {
             return;
         }
     }
-    fastmem_patch_info.insert(it, info);
+    infos.insert(it, info);
 }
 
 FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
     const u64 base = std::bit_cast<u64>(code.getCode());
+    const auto& infos = NX2_PATCH_INFOS(static_cast<u32>(rip_ - base));
     const auto iter = rip_ >= base && rip_ - base <= UINT32_MAX
-                        ? std::lower_bound(fastmem_patch_info.begin(), fastmem_patch_info.end(), u32(rip_ - base),
+                        ? std::lower_bound(infos.begin(), infos.end(), u32(rip_ - base),
                                            [](const FastmemPatchInfo& entry, u32 value) { return entry.rip < value; })
-                        : fastmem_patch_info.end();
-    if (iter != fastmem_patch_info.end() && iter->rip == u32(rip_ - base)) {
+                        : infos.end();
+    if (iter != infos.end() && iter->rip == u32(rip_ - base)) {
         FakeCall result{
             .call_rip = base + iter->callback,
             .ret_rip = base + iter->resume_rip,
@@ -89,25 +91,95 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
     UNREACHABLE(); //("iter != fastmem_patch_info.end()");
 }
 
+/// The fault path of an access that adds `disp` itself: the callbacks take the whole address in
+/// `vaddr`, which gets it for the call only.
+void AxxEmitX64::Nx2EmitFoldedFault(AxxEmitContext& ctx, IR::Inst* inst, CodePtr location, void (*callback)(), Xbyak::Reg64 vaddr, s32 disp, const DoNotFastmemMarker& marker, Xbyak::Label* end, const std::function<void()>& after) {
+    // The fault handler makes the faulting access call this with a return address: drop it.
+    const auto entry = code.getCurr<void (*)()>();
+    code.lea(rsp, ptr[rsp + 8]);
+    code.lea(vaddr, ptr[vaddr + disp]);
+    code.call(callback);
+    code.lea(vaddr, ptr[vaddr - disp]);
+    AddFastmemPatch(location, code.getCurr(), entry, marker, conf.recompile_on_fastmem_failure);
+    if (after) {
+        after();
+    }
+    EmitCheckMemoryAbort(ctx, inst, end);
+    code.jmp(*end, code.T_NEAR);
+}
+
+/// The fault path of a 32 or 64-bit access to or from a vector register: the callbacks take the
+/// value in a general register, borrowed for the call.
+void AxxEmitX64::Nx2EmitXmmFault(AxxEmitContext& ctx, IR::Inst* inst, bool is_write, size_t bitsize, Xbyak::Xmm value, Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const std::optional<DoNotFastmemMarker>& marker, Xbyak::Label* abort, Xbyak::Label* end) {
+    const auto entry = code.getCurr<void (*)()>();
+    if (marker) {
+        code.lea(rsp, ptr[rsp + 8]); // (The return address given by the fault handler.)
+    }
+    code.L(*abort);
+    const Xbyak::Reg64 borrowed = vaddr.getIdx() == rax.getIdx() ? rcx : rax;
+    // Above the callee's home space.
+    code.lea(rsp, ptr[rsp - 48]);
+    code.mov(qword[rsp + 32], borrowed);
+    if (is_write) {
+        if (bitsize == 32) {
+            code.movd(borrowed.cvt32(), value);
+        } else {
+            code.movq(borrowed, value);
+        }
+    }
+    if (disp != 0) {
+        code.lea(vaddr, ptr[vaddr + disp]);
+    }
+    const auto key = std::make_tuple(false, bitsize, vaddr.getIdx(), borrowed.getIdx());
+    code.call(is_write ? write_fallbacks[key] : read_fallbacks[key]);
+    if (disp != 0) {
+        code.lea(vaddr, ptr[vaddr - disp]);
+    }
+    if (!is_write) {
+        if (bitsize == 32) {
+            code.movd(value, borrowed.cvt32());
+        } else {
+            code.movq(value, borrowed);
+        }
+    }
+    code.mov(borrowed, qword[rsp + 32]);
+    code.lea(rsp, ptr[rsp + 48]);
+    if (marker) {
+        AddFastmemPatch(location, code.getCurr(), entry, *marker, conf.recompile_on_fastmem_failure);
+    }
+    EmitCheckMemoryAbort(ctx, inst, end);
+    code.jmp(*end, code.T_NEAR);
+}
+
 template<std::size_t bitsize, auto callback>
 void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
 
+    // Eglantine v304: the address argument's constant offset (ir/nx2_late_passes.cpp).
+    const s32 disp = inst->nx2_disp;
+
     if (!conf.page_table && !fastmem_marker) {
         // Neither fastmem nor page table: Use callbacks
         if constexpr (bitsize == 128) {
             ctx.reg_alloc.HostCall(code, nullptr, {}, args[1]);
+            if (disp != 0) code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
             if (ordered) code.mfence();
             code.CallFunction(memory_read_128);
             ctx.reg_alloc.DefineValue(code, inst, xmm1);
         } else {
             ctx.reg_alloc.HostCall(code, inst, {}, args[1]);
+            if (disp != 0) code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
             code.mov(code.ABI_PARAM3.cvt32(), bitsize / CHAR_BIT);
             if (ordered) code.mfence();
-            Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            NX2_CORE_CALLBACK(callback).EmitCall(code);
             code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
+            if (inst->nx2_sign != 0) {
+                if constexpr (bitsize == 8) code.movsx(code.ABI_RETURN.changeBit(inst->nx2_sign), code.ABI_RETURN.cvt8());
+                if constexpr (bitsize == 16) code.movsx(code.ABI_RETURN.changeBit(inst->nx2_sign), code.ABI_RETURN.cvt16());
+                if constexpr (bitsize == 32) code.movsxd(code.ABI_RETURN, code.ABI_RETURN.cvt32());
+            }
         }
         EmitCheckMemoryAbort(ctx, inst);
         return;
@@ -121,25 +193,78 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(code, HostLoc::RDX);
     }
 
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
+    const bool fold = disp != 0 && fastmem_marker.has_value();
+    const Xbyak::Reg64 vaddr = disp != 0 && !fold ? ctx.reg_alloc.UseScratchGpr(code, args[1]) : ctx.reg_alloc.UseGpr(code, args[1]);
+    if (disp != 0 && !fold) {
+        code.lea(vaddr, ptr[vaddr + disp]);
+    }
+    if constexpr (bitsize == 32 || bitsize == 64) {
+        // v304: a float loaded where it is used.
+        if (inst->nx2_xmm && !ordered) {
+            const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm(code);
+            SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+            bool require_abort_handling = false;
+            const Xbyak::RegExp src_ptr = fastmem_marker ? EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling)
+                                                         : EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+            const CodePtr location = code.getCurr();
+            if constexpr (bitsize == 32) {
+                code.movss(value, dword[src_ptr + (fold ? disp : 0)]);
+            } else {
+                code.movsd(value, qword[src_ptr + (fold ? disp : 0)]);
+            }
+            ctx.deferred_emits.emplace_back([=, this, &ctx] {
+                Nx2EmitXmmFault(ctx, inst, false, bitsize, value, vaddr, fold ? disp : 0, location, fastmem_marker, abort, end);
+            });
+            code.L(*end);
+            ctx.reg_alloc.DefineValue(code, inst, value);
+            return;
+        }
+    }
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm(code).getIdx() : ctx.reg_alloc.ScratchGpr(code).getIdx();
+    // v304: ldrsw and the like (the callbacks return the value zero extended).
+    const int sign = bitsize <= 32 && !ordered ? inst->nx2_sign : 0;
+    const auto extend_sign = [this, sign, value_idx] {
+        const Xbyak::Reg64 value{value_idx};
+        if (sign == 0) return;
+        if constexpr (bitsize == 8) code.movsx(value.changeBit(sign), value.cvt8());
+        if constexpr (bitsize == 16) code.movsx(value.changeBit(sign), value.cvt16());
+        if constexpr (bitsize == 32) code.movsxd(value, value.cvt32());
+    };
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
     SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
-    if (fastmem_marker) {
+    const auto read = [&](const Xbyak::RegExp& address) -> CodePtr {
+        if (sign == 0) {
+            return EmitReadMemoryMov<bitsize>(code, value_idx, address, ordered);
+        }
+        const CodePtr location = code.getCurr();
+        const Xbyak::Reg64 value{value_idx};
+        if constexpr (bitsize == 8) code.movsx(value.changeBit(sign), code.byte[address]);
+        if constexpr (bitsize == 16) code.movsx(value.changeBit(sign), word[address]);
+        if constexpr (bitsize == 32) code.movsxd(value, dword[address]);
+        return location;
+    };
+
+    if (fold) {
+        const auto location = read(r13 + vaddr + disp);
+        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+            Nx2EmitFoldedFault(ctx, inst, location, wrapped_fn, vaddr, disp, *fastmem_marker, end, extend_sign);
+        });
+    } else if (fastmem_marker) {
         // Use fastmem
         bool require_abort_handling = false;
         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
 
-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        const auto location = read(src_ptr);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
             code.call(wrapped_fn);
 
             AddFastmemPatch(location, code.getCurr(), wrapped_fn, *fastmem_marker, conf.recompile_on_fastmem_failure);
+            extend_sign();
 
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
@@ -148,11 +273,12 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use page table
         ASSERT(conf.page_table);
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
-        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        read(src_ptr);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
             code.call(wrapped_fn);
+            extend_sign();
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
         });
@@ -172,6 +298,8 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
 
+    const s32 disp = inst->nx2_disp;
+
     if (!conf.page_table && !fastmem_marker) {
         // Neither fastmem nor page table: Use callbacks
         if constexpr (bitsize == 128) {
@@ -179,12 +307,14 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             ctx.reg_alloc.Use(code, args[2], HostLoc::XMM1);
             ctx.reg_alloc.EndOfAllocScope();
             ctx.reg_alloc.HostCall(code, nullptr);
+            if (disp != 0) code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
             code.CallFunction(memory_write_128);
         } else {
             // { this, vaddr, value, size }
             ctx.reg_alloc.HostCall(code, nullptr, {}, args[1], args[2]);
+            if (disp != 0) code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
             code.mov(code.ABI_PARAM4.cvt32(), bitsize / CHAR_BIT);
-            Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            NX2_CORE_CALLBACK(callback).EmitCall(code);
         }
         if (ordered) code.mfence();
         EmitCheckMemoryAbort(ctx, inst);
@@ -199,16 +329,53 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(code, HostLoc::RDX);
     }
 
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
+    // The fault path changes the address register for the callback: not when it is stored too.
+    bool fold = disp != 0 && fastmem_marker.has_value();
+    Xbyak::Reg64 vaddr = disp != 0 && !fold ? ctx.reg_alloc.UseScratchGpr(code, args[1]) : ctx.reg_alloc.UseGpr(code, args[1]);
+    if (disp != 0 && !fold) {
+        code.lea(vaddr, ptr[vaddr + disp]);
+    }
+    if constexpr (bitsize == 32 || bitsize == 64) {
+        // v304: a float stored from where it is.
+        if (Nx2Has(Nx2XmmScalars) && !ordered && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
+            const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(code, args[2]);
+            SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+            bool require_abort_handling = false;
+            const Xbyak::RegExp dest_ptr = fastmem_marker ? EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling)
+                                                          : EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+            const CodePtr location = code.getCurr();
+            if constexpr (bitsize == 32) {
+                code.movss(dword[dest_ptr + (fold ? disp : 0)], value);
+            } else {
+                code.movsd(qword[dest_ptr + (fold ? disp : 0)], value);
+            }
+            ctx.deferred_emits.emplace_back([=, this, &ctx] {
+                Nx2EmitXmmFault(ctx, inst, true, bitsize, value, vaddr, fold ? disp : 0, location, fastmem_marker, abort, end);
+            });
+            code.L(*end);
+            return;
+        }
+    }
     const int value_idx = bitsize == 128
                             ? ctx.reg_alloc.UseXmm(code, args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(code, args[2]).getIdx() : ctx.reg_alloc.UseGpr(code, args[2]).getIdx());
+    if (bitsize != 128 && fold && vaddr.getIdx() == value_idx) {
+        const Xbyak::Reg64 whole = ctx.reg_alloc.ScratchGpr(code);
+        code.lea(whole, ptr[vaddr + disp]);
+        vaddr = whole;
+        fold = false;
+    }
 
     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
     SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
-    if (fastmem_marker) {
+    if (fold) {
+        const auto location = EmitWriteMemoryMov<bitsize>(code, r13 + vaddr + disp, value_idx, ordered);
+        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+            Nx2EmitFoldedFault(ctx, inst, location, wrapped_fn, vaddr, disp, *fastmem_marker, end);
+        });
+    } else if (fastmem_marker) {
         // Use fastmem
         bool require_abort_handling = false;
         const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
@@ -251,8 +418,8 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
 
         ctx.reg_alloc.HostCall(code, inst, {}, args[1]);
 
-        code.mov(code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)], u8(1));
-        code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
+        code.mov(code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)], u8(1));
+        NX2_CORE_CONFIG(code.ABI_PARAM1);
         if (ordered) {
             code.mfence();
         }
@@ -268,8 +435,8 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.EndOfAllocScope();
         ctx.reg_alloc.HostCall(code, nullptr);
 
-        code.mov(code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)], u8(1));
-        code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
+        code.mov(code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)], u8(1));
+        NX2_CORE_CONFIG(code.ABI_PARAM1);
         ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
         code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
         if (ordered) {
@@ -307,12 +474,12 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr(code);
     Xbyak::Label end;
     code.mov(code.ABI_RETURN, u32(1));
-    code.movzx(tmp.cvt32(), code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)]);
+    code.movzx(tmp.cvt32(), code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)]);
     code.test(tmp.cvt8(), tmp.cvt8());
     code.je(end);
     code.xor_(tmp.cvt32(), tmp.cvt32());
-    code.xchg(tmp.cvt8(), code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)]);
-    code.mov(code.ABI_PARAM1, u64(&conf));
+    code.xchg(tmp.cvt8(), code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)]);
+    NX2_CORE_CONFIG(code.ABI_PARAM1);
     if constexpr (bitsize != 128) {
         using T = mcl::unsigned_integer_of_size<bitsize>;
         code.CallLambda([](AxxUserConfig& conf, Axx::VAddr vaddr, T value) -> u32 {
@@ -370,8 +537,8 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
 
     EmitExclusiveLock(code, conf, tmp, tmp2.cvt32());
 
-    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)], u8(1));
-    code.mov(tmp, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
+    code.mov(code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)], u8(1));
+    NX2_CORE_MONITOR_ADDRESS(tmp);
     code.mov(qword[tmp], vaddr);
 
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
@@ -398,7 +565,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
         code.call(wrapped_fn);
     }
 
-    code.mov(tmp, std::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
+    NX2_CORE_MONITOR_VALUE(tmp);
     EmitWriteMemoryMov<bitsize>(code, tmp, value_idx, false);
 
     EmitExclusiveUnlock(code, conf, tmp, tmp2.cvt32());
@@ -447,17 +614,17 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
     SharedLabel end = ctx.GenSharedLabel();
 
     code.mov(status, u32(1));
-    code.movzx(tmp.cvt32(), code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)]);
+    code.movzx(tmp.cvt32(), code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)]);
     code.test(tmp.cvt8(), tmp.cvt8());
     code.je(*end, code.T_NEAR);
-    code.mov(tmp, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
+    NX2_CORE_MONITOR_ADDRESS(tmp);
     code.cmp(qword[tmp], vaddr);
     code.jne(*end, code.T_NEAR);
 
     EmitExclusiveTestAndClear(code, conf, vaddr, tmp, rax);
 
-    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(AxxJitState, exclusive_state)], u8(0));
-    code.mov(tmp, std::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
+    code.mov(code.byte[code.ABI_JIT_PTR + NX2_STATE(exclusive_state)], u8(0));
+    NX2_CORE_MONITOR_VALUE(tmp);
 
     if constexpr (bitsize == 128) {
         code.mov(rax, qword[tmp + 0]);
@@ -534,6 +701,12 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
     EmitCheckMemoryAbort(ctx, inst);
 }
 
+#undef NX2_CORE_CALLBACK
+#undef NX2_STATE
+#undef NX2_PATCH_INFOS
+#undef NX2_CORE_CONFIG
+#undef NX2_CORE_MONITOR_ADDRESS
+#undef NX2_CORE_MONITOR_VALUE
 #undef AxxEmitX64
 #undef AxxEmitContext
 #undef AxxJitState

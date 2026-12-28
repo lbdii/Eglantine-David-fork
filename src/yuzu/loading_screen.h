@@ -29,6 +29,7 @@ class QByteArray;
 class QGraphicsOpacityEffect;
 class QLabel;
 class QMovie;
+class QPushButton;
 class QPropertyAnimation;
 class LoadingProgressBar;
 class LoadingBackdrop;
@@ -60,6 +61,8 @@ signals:
     /// Signals that this widget is completely hidden now and should be replaced with the other
     /// widget
     void Hidden();
+    /// The button under the bar, shown while a pre-compilation runs.
+    void PrecompileStopRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -87,6 +90,7 @@ private:
     LoadingProgressBar* progress_bar = nullptr;
     QLabel* detail = nullptr;
     QLabel* banner = nullptr;
+    QPushButton* stop_button = nullptr;
 
     QGraphicsOpacityEffect* opacity_effect = nullptr;
     std::unique_ptr<QPropertyAnimation> fadeout_animation;

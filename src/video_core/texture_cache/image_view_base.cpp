@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/compatible_formats.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/formatter.h"

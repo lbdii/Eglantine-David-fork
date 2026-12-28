@@ -463,6 +463,7 @@ public:
     std::array<Id, 8> frag_color{};
     Id sample_mask{};
     Id frag_depth{};
+    Id demoted{}; ///< Whether the pixel was discarded (Profile::kill_demoted_at_end)
 
     std::array<Id, 2> software_matrix_functions{};
     std::optional<CooperativeHmmaTypes> cooperative_hmma; ///< Set when a program lowers HMMA to it

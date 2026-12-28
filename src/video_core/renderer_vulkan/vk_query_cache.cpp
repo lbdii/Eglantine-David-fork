@@ -67,14 +67,22 @@ public:
     void Reset() override {
         ASSERT(references == 0);
         VideoCommon::BankBase::Reset();
-        if (device.IsHostQueryResetSupported()) {
+        // By the card, before everything of this submission: AMD's driver sometimes held this thread
+        // for 30 to 40 ms resetting them from here (Mario Kart World, as a scene starts). The bank
+        // is out of use, and its results are only read once that submission is done.
+        // EDEN_NX2_QUERY_HOST_RESET=1: from here, as before.
+        static const bool from_host = [] {
+            const char* const value = std::getenv("EDEN_NX2_QUERY_HOST_RESET");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (from_host && device.IsHostQueryResetSupported()) {
             const auto& dev = device.GetLogical();
             dev.ResetQueryPool(*query_pool, 0, BANK_SIZE);
         } else {
-            scheduler.RequestOutsideRenderPassOperationContext();
-            scheduler.Record([pool = *query_pool](vk::CommandBuffer cmdbuf) {
-                cmdbuf.ResetQueryPool(pool, 0, BANK_SIZE);
-            });
+            scheduler.RecordWithUploadBuffer(
+                [pool = *query_pool](vk::CommandBuffer, vk::CommandBuffer upload_cmdbuf) {
+                    upload_cmdbuf.ResetQueryPool(pool, 0, BANK_SIZE);
+                });
         }
         host_results.fill(0ULL);
         next_bank = 0;

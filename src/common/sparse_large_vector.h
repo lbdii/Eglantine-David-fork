@@ -30,6 +30,7 @@ constexpr u64 HostPageSize = 0x1000;
 constexpr u64 HostPageBits = 12;
 constexpr u64 HostPageMask = ~(HostPageSize - 1);
 bool CommitVectorPage(uintptr_t addr, bool write) noexcept;
+bool CommitVectorRegion(uintptr_t addr, std::size_t size) noexcept;
 #else
 inline const u64 HostPageSize = sysconf(_SC_PAGESIZE);
 inline const u64 HostPageBits = std::countr_zero(HostPageSize);
@@ -66,8 +67,31 @@ public:
     SparseLargeVector(SparseLargeVector&& other) = delete;
     SparseLargeVector& operator=(SparseLargeVector&& other) = delete;
 
+    /// v307: commits the whole buffer at once. Every access checked its page's bit first (0.8% of
+    /// the GPU back thread, several per binding). Physical memory is still only taken by the pages
+    /// that are touched. For buffers of moderate size; the others keep committing page by page.
+    void CommitAll() noexcept {
+        if (alloc_size == 0) {
+            return;
+        }
+#ifdef _WIN32
+        if (!CommitVectorRegion(reinterpret_cast<uintptr_t>(base_ptr), alloc_size)) {
+            return;
+        }
+#else
+        if (mprotect(reinterpret_cast<void*>(base_ptr), alloc_size, PROT_READ | PROT_WRITE) != 0) {
+            return;
+        }
+#endif
+        for (auto& pages : committed_pages) {
+            pages.store(~u64{0}, std::memory_order_release);
+        }
+        always_committed = alloc_size / sizeof(T);
+    }
+
     void ResizeAndClear(std::size_t count) noexcept {
         if (auto const new_size = count * sizeof(T); new_size != alloc_size) {
+            always_committed = 0;
             FreeMemoryPages(base_ptr, alloc_size);
             alloc_size = new_size;
             base_ptr = static_cast<T*>(AllocateMemoryPages(alloc_size));
@@ -149,6 +173,16 @@ public:
         return base_ptr[index];
     }
 
+    /// Only after CommitAll(), or for an entry known to be committed.
+    constexpr const T& GetUnchecked(size_t index) const {
+        return base_ptr[index];
+    }
+
+    /// Whether CommitAll() succeeded: every index can be read unchecked.
+    [[nodiscard]] constexpr bool IsFullyCommitted() const noexcept {
+        return always_committed != 0;
+    }
+
     [[nodiscard]] constexpr const T& operator[](std::size_t index) const noexcept {
         return GetOrDefault(index);
     }
@@ -163,6 +197,9 @@ public:
 
 private:
     [[nodiscard]] constexpr bool IsCommittedPage(std::size_t index) const noexcept {
+        if (index < always_committed) [[likely]] {
+            return true;
+        }
         if (index > alloc_size / sizeof(T)) {
             LOG_CRITICAL(Common_Memory, "Out of bounds access on large vector @ {}", index);
             return false;
@@ -193,6 +230,7 @@ private:
 
     std::size_t alloc_size{};
     T* base_ptr{};
+    std::size_t always_committed{}; ///< Entries readable without a check (CommitAll): all or none
 
     std::vector<std::atomic<u64>> committed_pages{};
 #ifdef _WIN32

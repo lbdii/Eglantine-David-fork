@@ -42,7 +42,14 @@ struct OverlapResult {
 [[nodiscard]] u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
 
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
+/// SwizzleImage wrote this large image (32 MiB or more) back to guest memory since it was started.
+[[nodiscard]] bool WasLargeImageSavedToGuest(GPUVAddr gpu_addr);
+
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
+
+/// The same for data in guest memory, read piece by piece up to the first block with alpha.
+[[nodiscard]] bool AstcDataLooksOpaque(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                                       size_t size);
 
 [[nodiscard]] u32 CalculateLayerStride(const ImageInfo& info) noexcept;
 
@@ -165,6 +172,7 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
 
 [[nodiscard]] bool CanShareAttachmentStorage(const ImageInfo& lhs, const ImageInfo& rhs);
 [[nodiscard]] bool IsAttachmentBackingUsable(const ImageBase& image);
+[[nodiscard]] bool CanHostAttachmentPrefix(const ImageInfo& existing, const ImageInfo& candidate);
 [[nodiscard]] std::optional<Extent3D> GrowAttachmentExtent(const ImageInfo& candidate,
                                                          const ImageInfo& existing);
 

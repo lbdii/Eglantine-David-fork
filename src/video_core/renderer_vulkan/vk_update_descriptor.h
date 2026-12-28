@@ -94,6 +94,15 @@ public:
         AddImageInfo(image_view, sampler);
     }
 
+    /// v308: entries made in advance (SampledTextureCache::Texture).
+    template <typename Texture>
+    void AddSampledImages(const Texture* textures, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            payload_cursor[i].raw = textures[i].descriptor;
+        }
+        payload_cursor += count;
+    }
+
     void AddImage(VkImageView image_view) {
         AddImageInfo(image_view, VK_NULL_HANDLE);
     }

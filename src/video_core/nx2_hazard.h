@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -36,13 +38,14 @@ enum class Site : u32 {
     ClaimGpuModified,
     WriteGpuModified,
     TextureUpload,
+    BoundUpload,
     Count,
 };
 
 inline constexpr const char* SiteNames[] = {
     "uniform (fast bind)", "uniform (compute)", "uniform (stream reuse)",
     "buffer immediate upload", "buffer mapped upload", "claim of GPU-modified range",
-    "write over GPU-modified range", "texture upload"};
+    "write over GPU-modified range", "texture upload", "bytes a bind uses"};
 
 [[nodiscard]] inline bool Enabled() {
     static const bool enabled = [] {
@@ -124,9 +127,88 @@ inline void NoteGuestWrite(DAddr addr, u64 size) {
     }
 }
 
+/// The range the running bind really uses (its upload covers whole pages), and what it is.
+enum class Bind : u32 { Other, Index, Vertex, Uniform, UniformRange, Storage, Texture,
+                        ComputeUniform, ComputeStorage, ComputeTexture, Count };
+inline constexpr const char* BindNames[] = {"other", "index", "vertex", "uniform", "uniform range",
+                                            "storage", "texture buffer", "compute uniform",
+                                            "compute storage", "compute texture buffer"};
+inline Bind g_bind{Bind::Other};
+inline DAddr g_bind_addr{};
+inline u64 g_bind_size{};
+inline u64 g_program{}; ///< The compute or pixel program being set up (EDEN_NX2_HAZARD).
+
+inline void NoteBind(Bind bind, DAddr addr,
+                     u64 size) {
+    g_bind = bind;
+    g_bind_addr = addr;
+    g_bind_size = size;
+}
+
+struct BoundHazard {
+    u64 count{};
+    u64 units{};
+    u64 frames{};
+    u64 last_list{};
+    DAddr addr{};
+    u64 size{};
+    u64 first_unit{};
+};
+inline std::map<std::pair<u32, u64>, BoundHazard> g_bound; ///< Back thread only.
+
+/// Bytes the running bind uses, uploaded now, that the guest wrote for a later frame.
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+inline void CheckBound(DAddr addr, u64 size) {
+    const DAddr begin = addr > g_bind_addr ? addr : g_bind_addr;
+    const DAddr end = addr + size < g_bind_addr + g_bind_size ? addr + size
+                                                               : g_bind_addr + g_bind_size;
+    if (begin >= end) {
+        return;
+    }
+    std::atomic<u64>* const table = Detail::Table();
+    const u64 list = g_back_epoch.load(std::memory_order_relaxed) & Detail::EpochMask;
+    u64 units = 0;
+    u64 first = 0;
+    for (u64 unit = begin >> 6; unit <= (end - 1) >> 6; ++unit) {
+        const u64 entry =
+            table[unit & ((u64{1} << Detail::TableBits) - 1)].load(std::memory_order_relaxed);
+        if ((entry >> Detail::EpochBits) == unit && (entry & Detail::EpochMask) > list) {
+            first = units == 0 ? unit : first;
+            ++units;
+        }
+    }
+    const size_t index = static_cast<size_t>(Site::BoundUpload);
+    Detail::g_counters.checks[index].fetch_add(1, std::memory_order_relaxed);
+    if (units == 0) {
+        return;
+    }
+    Detail::g_counters.hazards[index].fetch_add(1, std::memory_order_relaxed);
+    Detail::g_counters.bytes[index].fetch_add(units * 64, std::memory_order_relaxed);
+    BoundHazard& h = g_bound[{static_cast<u32>(g_bind), g_bind_addr >> 12}];
+    ++h.count;
+    h.units += units;
+    h.frames += h.last_list != list ? 1 : 0;
+    h.last_list = list;
+    h.addr = g_bind_addr;
+    h.size = g_bind_size;
+    h.first_unit = first << 6;
+    if (Verbose()) {
+        LOG_INFO(HW_GPU, "nx2 hz {} {} {:016x} {} {} {}", list, static_cast<u32>(g_bind), g_program,
+                 static_cast<s64>(h.first_unit) - static_cast<s64>(h.addr), units, h.size);
+    }
+}
+
 /// The back reads guest memory [addr, addr + size) for the list it runs.
 inline void CheckRead(Site site, DAddr addr, u64 size) {
     if (!Enabled()) {
+        return;
+    }
+    if (site == Site::MappedUpload) {
+        CheckBound(addr, size);
         return;
     }
     const size_t index = static_cast<size_t>(site);
@@ -176,6 +258,35 @@ inline void NoteGpuModifiedWrite(Site site, DAddr addr, u64 size) {
                  SiteNames[index], addr, size, written,
                  g_back_epoch.load(std::memory_order_relaxed), count);
     }
+}
+
+/// Back thread, once a frame: every 600, the binds that used later bytes, most first.
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+inline void LogBound() {
+    static u32 ticks{};
+    if (!Enabled() || ++ticks % 600 != 0 || g_bound.empty()) {
+        return;
+    }
+    for (u32 n = 0; n < 40 && !g_bound.empty(); ++n) {
+        auto best = g_bound.begin();
+        for (auto it = g_bound.begin(); it != g_bound.end(); ++it) {
+            if (it->second.count > best->second.count) {
+                best = it;
+            }
+        }
+        const BoundHazard& h = best->second;
+        LOG_INFO(HW_GPU,
+                 "nx2 hazard bound: {} [{:#x}, +{:#x}) {} times in {} frames, {} units, first at "
+                 "+{:#x}",
+                 BindNames[best->first.first], h.addr, h.size, h.count, h.frames, h.units,
+                 static_cast<s64>(h.first_unit) - static_cast<s64>(h.addr));
+        g_bound.erase(best);
+    }
+    g_bound.clear();
 }
 
 /// One line per site that saw anything (called with the present statistics).

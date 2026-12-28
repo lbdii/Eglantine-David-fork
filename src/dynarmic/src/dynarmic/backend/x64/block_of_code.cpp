@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstdlib>
 #include "dynarmic/backend/x64/block_of_code.h"
 
 #ifdef _WIN32
@@ -24,8 +25,13 @@
 #    include <sys/sysctl.h>
 #endif
 
+#include "common/nx2_large_pages.h"
+
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include "common/assert.h"
 #include "dynarmic/mcl/bit.hpp"
@@ -36,6 +42,7 @@
 #include "dynarmic/backend/x64/hostloc.h"
 #include "dynarmic/backend/x64/perf_map.h"
 #include "dynarmic/backend/x64/stack_layout.h"
+#include "dynarmic/interface/nx2_jit_options.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -65,16 +72,68 @@ constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
 constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
 #ifdef _WIN32
 constexpr size_t COMMIT_STEP = 4 * 1024 * 1024;
+constexpr size_t Nx2LargeCode = 64 * 1024 * 1024;
 
 // Reserves the code space; EnsureMemoryCommitted commits it as code is emitted. Xbyak's default
 // allocator commits all of it up front: 512 MiB per core, 3 GiB of commit charge for six cores
 // of which a game fills a fraction.
 struct ReservingAllocator final : Xbyak::Allocator {
     uint8_t* alloc(size_t size) override {
+        if (uint8_t* const p = AllocLarge(size)) {
+            return p;
+        }
         return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
     }
     void free(uint8_t* p) override {
+        bool large = false;
+        {
+            std::scoped_lock lock{large_mutex};
+            large = std::erase(large_spaces, p) != 0;
+        }
+        if (large) { // In two parts (AllocLarge).
+            VirtualFree(p + Nx2LargeCode, 0, MEM_RELEASE);
+        }
         VirtualFree(p, 0, MEM_RELEASE);
+    }
+
+    static inline std::mutex large_mutex;
+    static inline std::vector<const uint8_t*> large_spaces;
+    static bool IsLarge(const uint8_t* p) {
+        std::scoped_lock lock{large_mutex};
+        return std::find(large_spaces.begin(), large_spaces.end(), p) != large_spaces.end();
+    }
+
+    /// v425: the start of the code space, where the code that runs goes, in 2 MiB pages, and the
+    /// rest reserved right behind it. (Large pages cannot be committed in a reserved space.)
+    static uint8_t* AllocLarge(size_t size) {
+        using namespace ::Common::LargePages;
+        if (size < Nx2LargeCode * 4 || !Allowed()) {
+            return nullptr;
+        }
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            void* const probe = VirtualAlloc(nullptr, size + PageSize, MEM_RESERVE, PAGE_NOACCESS);
+            if (probe == nullptr) {
+                return nullptr;
+            }
+            const size_t base = (reinterpret_cast<size_t>(probe) + PageSize - 1) & ~(PageSize - 1);
+            VirtualFree(probe, 0, MEM_RELEASE);
+            auto* const first = static_cast<uint8_t*>(::Common::LargePages::Allocate(
+                reinterpret_cast<void*>(base), Nx2LargeCode, PAGE_EXECUTE_READWRITE));
+            if (first == nullptr) {
+                if (GetLastError() == ERROR_INVALID_ADDRESS) {
+                    continue; // Something took the place meanwhile.
+                }
+                return nullptr;
+            }
+            if (VirtualAlloc(first + Nx2LargeCode, size - Nx2LargeCode, MEM_RESERVE,
+                             PAGE_NOACCESS) != nullptr) {
+                std::scoped_lock lock{large_mutex};
+                large_spaces.push_back(first);
+                return first;
+            }
+            VirtualFree(first, 0, MEM_RELEASE);
+        }
+        return nullptr;
     }
     bool useProtect() const override {
         return false;
@@ -151,6 +210,12 @@ static const HostFeature features = []() {
             f |= HostFeature::FastBMI2;
         }
     }
+    // (Tests on a host that has more than the target.)
+    if (std::getenv("EDEN_JIT_NO_AVX512") != nullptr) {
+        f &= ~(HostFeature::AVX512F | HostFeature::AVX512CD | HostFeature::AVX512VL |
+               HostFeature::AVX512BW | HostFeature::AVX512DQ | HostFeature::AVX512BITALG |
+               HostFeature::AVX512VBMI);
+    }
     return f;
 #endif
 }();
@@ -226,32 +291,102 @@ void BlockOfCode::DisableWriting() {
 void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
     size_ = static_cast<const u8*>(code_begin) - getCode();
+    // (Decided here: the options are only read once the code space is empty.)
+    if (Nx2Has(Nx2ColdCode) && maxSize_ >= size_ + 32 * 1024 * 1024) {
+        if (nx2_cold_begin == 0) {
+            nx2_cold_begin = (size_ + (maxSize_ - size_) / 8 * 5) & ~size_t{0xFFFF};
+            nx2_hot_end = nx2_cold_begin;
+#ifdef _WIN32
+            nx2_cold_committed = nx2_cold_begin;
+#endif
+        }
+        nx2_cold_size = nx2_cold_begin;
+    } else if (nx2_cold_begin != 0) {
+        nx2_cold_size = nx2_cold_begin;
+    }
 }
 
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);
+    if (nx2_cold_begin != 0) {
+        const size_t hot = nx2_in_cold ? nx2_hot_size : size_;
+        const size_t cold = nx2_in_cold ? size_ : nx2_cold_size;
+        return std::min(nx2_hot_end - std::min(hot, nx2_hot_end), maxSize_ - std::min(cold, maxSize_));
+    }
     const u8* current_ptr = getCurr<const u8*>();
     if (current_ptr >= &top_[maxSize_])
         return 0;
     return &top_[maxSize_] - current_ptr;
 }
 
+void* BlockOfCode::Nx2ReserveData(size_t size) {
+    size = (size + 0xFFFF) & ~size_t{0xFFFF};
+    if (nx2_cold_begin == 0 || SpaceRemaining() < size + 16 * 1024 * 1024) {
+        return nullptr;
+    }
+    u8* const data = top_ + nx2_hot_end - size;
+#ifdef _WIN32
+#    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+    constexpr DWORD protection = PAGE_READWRITE;
+#    else
+    constexpr DWORD protection = PAGE_EXECUTE_READWRITE;
+#    endif
+    if (committed_size > nx2_hot_end - size || !VirtualAlloc(data, size, MEM_COMMIT, protection)) {
+        return nullptr;
+    }
+#endif
+    nx2_hot_end -= size;
+    return data;
+}
+
+void BlockOfCode::Nx2SwitchToCold() {
+    ASSERT(nx2_cold_begin != 0 && !nx2_in_cold);
+    nx2_in_cold = true;
+    nx2_hot_size = size_;
+    size_ = nx2_cold_size;
+}
+
+void BlockOfCode::Nx2SwitchToHot() {
+    ASSERT(nx2_in_cold);
+    nx2_in_cold = false;
+    nx2_cold_size = size_;
+    size_ = nx2_hot_size;
+}
+
 bool BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
 #ifdef _WIN32
-    if (committed_size < size_ + codesize) {
+    const size_t hot_size = nx2_in_cold ? nx2_hot_size : size_;
+    const size_t cold_size = nx2_in_cold ? size_ : nx2_cold_size;
+    if (committed_size == 0 && ReservingAllocator::IsLarge(top_)) {
+        committed_size = Nx2LargeCode;
+    }
+    if (committed_size < hot_size + codesize) {
         // The code space is only reserved (CodeAllocator), so everything up to the end of the next
         // emission has to be committed; in steps, as each VirtualAlloc call is a kernel call.
         const size_t new_size =
-            std::min<size_t>(maxSize_, (std::max)(committed_size + COMMIT_STEP, size_ + codesize));
+            std::min<size_t>(maxSize_, (std::max)(committed_size + COMMIT_STEP, hot_size + codesize));
 #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
         constexpr DWORD protection = PAGE_READWRITE;
 #    else
         constexpr DWORD protection = PAGE_EXECUTE_READWRITE;
 #    endif
-        if (!VirtualAlloc(top_, new_size, MEM_COMMIT, protection)) {
+        if (!VirtualAlloc(top_ + committed_size, new_size - committed_size, MEM_COMMIT, protection)) {
             return false;
         }
         committed_size = new_size;
+    }
+    if (nx2_cold_begin != 0 && nx2_cold_committed < cold_size + codesize) {
+        const size_t new_end =
+            std::min<size_t>(maxSize_, (std::max)(nx2_cold_committed + COMMIT_STEP, cold_size + codesize));
+#    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+        constexpr DWORD protection = PAGE_READWRITE;
+#    else
+        constexpr DWORD protection = PAGE_EXECUTE_READWRITE;
+#    endif
+        if (!VirtualAlloc(top_ + nx2_cold_committed, new_end - nx2_cold_committed, MEM_COMMIT, protection)) {
+            return false;
+        }
+        nx2_cold_committed = new_end;
     }
 #endif
     return true;
@@ -421,6 +556,14 @@ void BlockOfCode::UpdateTicks() {
 
 void BlockOfCode::LookupBlock() {
     cb.LookupBlock.EmitCall(*this);
+}
+
+bool BlockOfCode::Nx2NzcvReuseEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_JIT_NZCV_REUSE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
 }
 
 void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {

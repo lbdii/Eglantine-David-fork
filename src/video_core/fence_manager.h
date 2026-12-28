@@ -10,6 +10,8 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -20,8 +22,11 @@
 #include <vector>
 #include <queue>
 
+#include "video_core/nx2_fence_thread.h"
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/nx2_sched_trace.h"
+#include "common/nx2_wait_address.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/delayed_destruction_ring.h"
@@ -128,11 +133,8 @@ public:
         }
         if constexpr (can_async_check) {
             guard.unlock();
-            static constexpr bool notify_empty = true;
-            if (!notify_empty) {
-                cv.notify_all();
-            } else if (queue_was_empty) {
-                cv.notify_one();
+            if (queue_was_empty) {
+                WakeReleaseThread();
             }
         }
         rasterizer.InvalidateGPUCache();
@@ -191,7 +193,7 @@ protected:
     virtual ~FenceManager() {
         if constexpr (can_async_check) {
             fence_thread.request_stop();
-            cv.notify_all();
+            WakeReleaseThread();
             fence_thread.join();
         }
     }
@@ -216,6 +218,12 @@ protected:
     TQueryCache& query_cache;
 
 private:
+    /// v311: WaitOnAddress, half the cost of a condition variable for the GPU thread.
+    void WakeReleaseThread() {
+        fence_signal.fetch_add(1, std::memory_order_seq_cst);
+        Common::Nx2WaitAddress::NotifyAll(fence_signal);
+    }
+
     template <bool force_wait>
     void TryReleasePendingFences() {
         while (!fences.empty()) {
@@ -247,8 +255,11 @@ private:
     }
 
     void ReleaseThreadFunc(std::stop_token stop_token) {
+        g_on_fence_release_thread = true;
         Common::SetCurrentThreadName("GPUFencingThread");
-        Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+        // As high as the threads it shares cores with (emulated cores, GPU threads): it holds the
+        // buffer cache lock the GPU back thread needs to draw, and must not wait behind them.
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
         Common::SetCurrentThreadToPerformanceCores();
 
         // Every fence the host GPU has already passed is released together: Switch 2 titles
@@ -277,7 +288,15 @@ private:
         while (!stop_token.stop_requested()) {
             {
                 std::unique_lock lock(guard);
-                cv.wait(lock, [&] { return stop_token.stop_requested() || !fences.empty(); });
+                while (fences.empty() && !stop_token.stop_requested()) {
+                    // A fence pushed from here on moves the signal.
+                    const u32 seen = fence_signal.load(std::memory_order_seq_cst);
+                    lock.unlock();
+                    if (!stop_token.stop_requested()) {
+                        Common::Nx2WaitAddress::Wait(fence_signal, seen);
+                    }
+                    lock.lock();
+                }
                 if (stop_token.stop_requested()) [[unlikely]] {
                     return;
                 }
@@ -293,22 +312,48 @@ private:
                     take_front();
                 }
             }
+            Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FenceDone, batch.size());
             size_t texture_pops = 0;
             size_t buffer_pops = 0;
             for (const Released& released : batch) {
                 texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
                 buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
             }
+            // EDEN_NX2_FENCE_POP_EACH (default on): the cache lock is taken for each released
+            // fence's downloads rather than for the whole batch, so the GPU thread's draws, which
+            // need it too, slip in between instead of waiting for up to 64 copies (Mario Kart
+            // World: 35-130 ms a second of draws waiting for this lock, the main stutter source).
+            static const bool pop_each = [] {
+                const char* value = std::getenv("EDEN_NX2_FENCE_POP_EACH");
+                return value == nullptr || value[0] != '0';
+            }();
             if (texture_pops != 0) {
-                std::scoped_lock lock{texture_cache.mutex};
-                for (size_t i = 0; i < texture_pops; ++i) {
-                    texture_cache.PopAsyncFlushes();
+                if (pop_each) {
+                    for (size_t i = 0; i < texture_pops; ++i) {
+                        std::scoped_lock lock{texture_cache.mutex};
+                        texture_cache.PopAsyncFlushes();
+                    }
+                } else {
+                    std::scoped_lock lock{texture_cache.mutex};
+                    for (size_t i = 0; i < texture_pops; ++i) {
+                        texture_cache.PopAsyncFlushes();
+                    }
                 }
             }
             if (buffer_pops != 0) {
-                std::scoped_lock lock{buffer_cache.mutex};
+                buffer_cache.PrefetchAsyncBuffers(buffer_pops);
+                std::unique_lock lock{buffer_cache.mutex};
                 const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Now() : 0;
+                // v414: each hand-over costs both threads a trip of the lock's cache line and a
+                // wait; most pops take a microsecond. Hand it over once held for a while.
+                auto held_since = std::chrono::steady_clock::now();
                 for (size_t i = 0; i < buffer_pops; ++i) {
+                    if (pop_each && i != 0 &&
+                        std::chrono::steady_clock::now() - held_since >
+                            std::chrono::microseconds{12}) {
+                        buffer_cache.mutex.HandOff();
+                        held_since = std::chrono::steady_clock::now();
+                    }
                     buffer_cache.PopAsyncFlushes();
                 }
                 if (Nx2Profile::Enabled()) {
@@ -453,7 +498,7 @@ private:
     std::mutex guard;
     std::mutex ring_guard;
     std::mutex uncommitted_guard; ///< Guards uncommitted_operations
-    std::condition_variable cv;
+    std::atomic<u32> fence_signal{}; ///< The release thread sleeps on it
 
     std::jthread fence_thread;
 

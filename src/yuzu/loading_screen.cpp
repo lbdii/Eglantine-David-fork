@@ -16,6 +16,7 @@
 #include <QLabel>
 #include <QLinearGradient>
 #include <QPainter>
+#include <QPushButton>
 #include <QPainterPath>
 #include <QPixmap>
 #include <QPropertyAnimation>
@@ -26,6 +27,7 @@
 #include "qt_common/util/game_art.h"
 #include "video_core/rasterizer_interface.h"
 #include "yuzu/game/home_background.h"
+#include "video_core/shader_warm/shader_warm_builder.h"
 #include "yuzu/loading_screen.h"
 
 // Mingw seems to not have QMovie at all. If QMovie is missing then use a single frame instead of an
@@ -279,6 +281,17 @@ LoadingScreen::LoadingScreen(QWidget* parent)
     layout->addWidget(progress_bar, 0, Qt::AlignHCenter);
     layout->addSpacing(10);
     layout->addWidget(detail, 0, Qt::AlignHCenter);
+    layout->addSpacing(18);
+    stop_button = new QPushButton(tr("Stop (resumes later)"), fade_parent);
+    stop_button->setCursor(Qt::PointingHandCursor);
+    stop_button->hide();
+    layout->addWidget(stop_button, 0, Qt::AlignHCenter);
+    connect(stop_button, &QPushButton::clicked, this, [this] {
+        stop_button->setEnabled(false);
+        stop_button->setText(tr("Finishing the shaders in progress…"));
+        VideoCommon::ShaderWarm::CurrentPrecompile().stop = true;
+        emit PrecompileStopRequested();
+    });
     layout->addStretch(1);
     layout->addWidget(banner, 0, Qt::AlignRight | Qt::AlignBottom);
 
@@ -360,6 +373,11 @@ void LoadingScreen::Prepare(Loader::AppLoader& loader) {
         logo->setPixmap(map);
     }
 
+    stop_button->setVisible(VideoCommon::ShaderWarm::CurrentPrecompile().mode.load() !=
+                            VideoCommon::ShaderWarm::PrecompileMode::None);
+    stop_button->setEnabled(true);
+    stop_button->setText(tr("Stop (resumes later)"));
+
     OnLoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
 }
 
@@ -424,7 +442,37 @@ void LoadingScreen::ShowBusy(const QString& text) {
 }
 
 void LoadingScreen::UpdateBuildText(std::size_t value, std::size_t total, Clock::time_point now) {
-    stage_label->setText(tr("Building shaders"));
+    const auto& precompile = VideoCommon::ShaderWarm::CurrentPrecompile();
+    if (precompile.mode.load() != VideoCommon::ShaderWarm::PrecompileMode::None) {
+        const u64 weight_total = precompile.weight_total.load();
+        if (weight_total == 0 || precompile.total.load() != total) {
+            stage_label->setText(tr("Step 1 of 2: pre-compiling compute shaders"));
+            detail->setText(tr("%1 / %2").arg(value).arg(total));
+            return;
+        }
+        stage_label->setText(tr("Step 2 of 2: pre-compiling the game's shaders"));
+        const u64 weight = precompile.weight_done.load();
+        const double seconds =
+            std::chrono::duration<double>(Clock::now().time_since_epoch()).count() -
+            static_cast<double>(precompile.start_us.load()) / 1e6;
+        const double fraction = static_cast<double>(weight) / static_cast<double>(weight_total);
+        QString text = tr("%1 / %2  ·  %3%")
+                           .arg(value)
+                           .arg(total)
+                           .arg(static_cast<int>(value * 100 / std::max<std::size_t>(total, 1)));
+        // The first estimate counts until enough was built to measure.
+        const double expected = VideoCommon::ShaderWarm::EstimatePrecompileSeconds(weight_total);
+        const double measured = fraction > 0.0 ? seconds / fraction : expected;
+        const double trust = std::clamp(std::min(seconds / 60.0, fraction * 50.0), 0.0, 1.0);
+        const double left =
+            std::max(0.0, (trust * measured + (1.0 - trust) * expected) * (1.0 - fraction));
+        text += QStringLiteral("  ·  ") +
+                FormatRemaining(std::chrono::seconds{static_cast<long long>(left)});
+        detail->setText(text);
+        return;
+    }
+    // Those of the disk cache; the pre-compiled ones wait in the driver's own cache.
+    stage_label->setText(tr("Loading the shaders already used in this game"));
 
     const int percent = static_cast<int>(value * 100 / total);
     QString text = tr("%1 / %2  ·  %3%").arg(value).arg(total).arg(percent);

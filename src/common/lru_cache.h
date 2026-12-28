@@ -57,6 +57,10 @@ public:
         Attach(id);
     }
 
+    [[nodiscard]] TickType TickOf(size_t id) const {
+        return item_pool[id].tick;
+    }
+
     void Free(size_t id) {
         Detach(id);
         auto& item = item_pool[id];

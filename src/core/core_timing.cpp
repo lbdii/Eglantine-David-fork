@@ -18,6 +18,7 @@
 #include "common/windows/timer_resolution.h"
 #endif
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
@@ -255,6 +256,27 @@ std::optional<s64> CoreTiming::Advance() {
 
         if (const auto event_type{evt.type.lock()}) {
             const auto evt_time = evt.time;
+            {
+                // v164: how late events run (guest timers, sleeps, vsync), logged every 10 s.
+                static u64 n{}, sum{}, worst{}, over1{}, over5{};
+                static s64 window{};
+                const s64 late = global_timer - evt_time;
+                ++n;
+                sum += static_cast<u64>(late > 0 ? late : 0);
+                worst = (std::max)(worst, static_cast<u64>(late > 0 ? late : 0));
+                over1 += late > 1'000'000;
+                over5 += late > 5'000'000;
+                if (global_timer - window > 10'000'000'000LL) {
+                    if (window != 0) {
+                        LOG_INFO(Core,
+                                 "Event lateness (10 s): {} events, mean {:.1f} us, max {:.2f} ms, "
+                                 "{} over 1 ms, {} over 5 ms",
+                                 n, n ? sum / 1000.0 / n : 0.0, worst / 1e6, over1, over5);
+                    }
+                    window = global_timer;
+                    n = sum = worst = over1 = over5 = 0;
+                }
+            }
             const auto evt_sequence_num = event_type->sequence_number;
 
             if (evt.reschedule_time == 0) {

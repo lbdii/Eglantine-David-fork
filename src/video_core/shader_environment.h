@@ -302,8 +302,27 @@ public:
         return std::nullopt;
     }
 
+    /// v352: like GraphicsEnvironment::Detach: copies the constant buffers, locates the texture
+    /// pool and stops using the engine, so a worker thread can translate the program.
+    [[nodiscard]] bool Detach(Tegra::MaxwellDeviceMemoryManager& device_memory);
+
+    /// Frees the constant buffers Detach copied, once translation is done.
+    void ReleaseSnapshotBuffers() noexcept;
+
 private:
+    struct EngineSnapshot {
+        std::array<std::vector<u8>, 8> const_buffers;
+        Tegra::MaxwellDeviceMemoryManager* device_memory{};
+        DAddr texture_pool{};
+        u32 texture_pool_limit{};
+        bool via_header_index{};
+        bool native_tiling{};
+    };
+
+    Tegra::Texture::TICEntry ReadTextureDescriptor(u32 handle);
+
     Tegra::Engines::KeplerCompute* kepler_compute{};
+    std::optional<EngineSnapshot> snapshot;
 };
 
 /// Answers for reads a FileEnvironment has no record of (shader precache: programs from the game
@@ -316,6 +335,15 @@ struct GuessMissing {
     Shader::TexturePixelFormat pixel_format{static_cast<Shader::TexturePixelFormat>(16)};
     bool storage_pointer_bank0{true};  ///< Bank 0 always held storage pointers in the test title's records
     bool storage_pointer_other{false}; ///< Banks 1-4 never did (95% identical SPIR-V offline)
+    /// Ocarina of Time's grass and foliage programs (the cuts, 20 s each on AMD's compiler): bank 4
+    /// holds tables of buffers, some of them missing in some areas. 1: all there, 2 to 5: the ways
+    /// seen with some missing.
+    static constexpr u32 OotTableStates = 5;
+    u32 oot_tables{0};
+    /// Set when a program asked for one of them.
+    mutable bool asked_tables{false};
+
+    [[nodiscard]] bool StoragePointer(u32 index, u32 offset, bool indirect) const;
 };
 
 class FileEnvironment final : public Shader::Environment {
@@ -339,7 +367,11 @@ public:
     /// that file, so a damaged or stale cache can otherwise choose its own allocation size; the
     /// budget refuses such a record before anything is sized. The default is unbounded, which is
     /// what callers reading records this build wrote get.
-    void Deserialize(std::ifstream& file, bool with_mesh_state = false, u64 remaining = ~u64{0});
+    /// A mesh program saved without a task program: clears the task register that was saved with
+    /// it, and returns by what its part of the pipeline's key changes (ShaderCache::MeshStateHash).
+    u64 ClearMeshInitRegister();
+
+    void Deserialize(std::istream& file, bool with_mesh_state = false, u64 remaining = ~u64{0});
 
     [[nodiscard]] u64 ReadInstruction(u32 address) override;
 
@@ -365,6 +397,10 @@ public:
     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
 
     [[nodiscard]] Shader::TextureType ReadTextureType(u32 handle) override;
+
+    [[nodiscard]] bool GuessesTextureTypes() const override {
+        return guess != nullptr && texture_types.empty();
+    }
 
     [[nodiscard]] Shader::TexturePixelFormat ReadTexturePixelFormat(u32 handle) override;
 

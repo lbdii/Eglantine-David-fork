@@ -1152,6 +1152,9 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
     // Register the new thread.
     KThread::Register(*this, thread);
 
+    LOG_INFO(Kernel, "Service thread {} on guest core {}: {}", thread->GetThreadId(),
+             ServiceThreadCore, process_name);
+
     // Begin running the thread.
     ASSERT(R_SUCCEEDED(thread->Run(*this)));
 }

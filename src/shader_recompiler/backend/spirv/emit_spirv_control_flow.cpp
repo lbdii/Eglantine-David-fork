@@ -12,6 +12,9 @@ void EmitJoin(EmitContext&) {
 
 void EmitDemoteToHelperInvocation(EmitContext& ctx) {
     if (ctx.profile.support_demote_to_helper_invocation) {
+        if (Sirit::ValidId(ctx.demoted)) {
+            ctx.OpStore(ctx.demoted, ctx.true_value);
+        }
         ctx.OpDemoteToHelperInvocationEXT();
     } else {
         const Id kill_label{ctx.OpLabel()};

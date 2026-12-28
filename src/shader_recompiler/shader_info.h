@@ -512,8 +512,11 @@ enum class HandleOp : u32 {
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage) {
-    std::array<u32, 64> stack{};
-    std::array<u32, 256> slots{};
+    // v150: left uninitialized (1.3 KiB zeroed per texture handle per draw before); pop() is
+    // bounded by size, and a slot never written reads as 0 through `written`.
+    std::array<u32, 64> stack;
+    std::array<u32, 256> slots;
+    std::array<u64, 4> written{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {
@@ -548,12 +551,17 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         }
         if (op == HandleOp::Tee) {
             const u32 slot = operand();
-            if (slot < slots.size() && size > 0) slots[slot] = stack[size - 1];
+            if (slot < slots.size() && size > 0) {
+                slots[slot] = stack[size - 1];
+                written[slot >> 6] |= u64{1} << (slot & 63);
+            }
             continue;
         }
         if (op == HandleOp::Load) {
             const u32 slot = operand();
-            push(slot < slots.size() ? slots[slot] : 0U);
+            push(slot < slots.size() && ((written[slot >> 6] >> (slot & 63)) & 1) != 0
+                     ? slots[slot]
+                     : 0U);
             continue;
         }
         if (op == HandleOp::Select) {

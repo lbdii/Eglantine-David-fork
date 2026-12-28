@@ -13,6 +13,9 @@
 #include "common/container/unordered_map.h"
 #include <boost/icl/separate_interval_set.hpp>
 #include <windows.h>
+#include <psapi.h>
+#include <stop_token>
+#include <vector>
 #include "common/dynamic_library.h"
 
 #else // ^^^ Windows ^^^ vvv POSIX vvv
@@ -57,6 +60,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <mutex>
+#include <shared_mutex>
 #include <random>
 #include <utility>
 #include <thread>
@@ -66,11 +70,14 @@
 #include <cstdio>
 #include <chrono>
 
+#include "common/deferred_work.h"
+#include "common/thread.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/div_ceil.h"
 #include "common/free_region_manager.h"
 #include "common/host_memory.h"
+#include "common/late_protect.h"
 #include "common/logging.h"
 #include "common/settings.h"
 
@@ -173,6 +180,34 @@ public:
 
         // Allocate backing file map
         backing_handle = pfn_CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE, SEC_COMMIT, backing_size, nullptr, nullptr, 0);
+        // v404: the section is charged whole against the commit limit. On a 16 GiB machine that takes
+        // a larger page file, which Windows grows while it refuses the first requests; giving up
+        // there left the game without fastmem. A plain allocation of the size asks for the growth.
+        for (int attempt = 0; !backing_handle && attempt < 40; ++attempt) {
+            const DWORD error = GetLastError();
+            if (attempt == 0 || attempt == 39) {
+                MEMORYSTATUSEX status{};
+                status.dwLength = sizeof(status);
+                GlobalMemoryStatusEx(&status);
+                LOG_WARNING(HW_Memory,
+                            "{} MiB of backing memory refused (error {}): {} MiB of memory free, "
+                            "{} of {} MiB left to commit",
+                            backing_size >> 20, error, status.ullAvailPhys >> 20,
+                            status.ullAvailPageFile >> 20, status.ullTotalPageFile >> 20);
+            }
+            if (void* const grow = VirtualAlloc(nullptr, backing_size, MEM_RESERVE | MEM_COMMIT,
+                                                PAGE_READWRITE)) {
+                VirtualFree(grow, 0, MEM_RELEASE);
+            } else {
+                Sleep(250);
+            }
+            backing_handle = pfn_CreateFileMapping2(
+                INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE,
+                SEC_COMMIT, backing_size, nullptr, nullptr, 0);
+            if (backing_handle) {
+                LOG_INFO(HW_Memory, "Backing memory allocated at attempt {}", attempt + 2);
+            }
+        }
         if (!backing_handle) {
             LOG_CRITICAL(HW_Memory, "Failed to allocate {} MiB of backing memory", backing_size >> 20);
             return false;
@@ -199,10 +234,18 @@ public:
             LOG_CRITICAL(HW_Memory, "Failed to reserve {} GiB of virtual memory", virtual_size >> 30);
             return false;
         }
+        const char* const page_ahead = std::getenv("EDEN_NX2_PAGE_AHEAD");
+        if (page_ahead == nullptr || page_ahead[0] != '0') {
+            page_ahead_thread = std::jthread([this](std::stop_token stop) { PageAhead(stop); });
+        }
         return true;
     }
 
     ~Impl() {
+        if (page_ahead_thread.joinable()) {
+            page_ahead_thread.request_stop();
+            page_ahead_thread.join();
+        }
         Release();
     }
 
@@ -246,7 +289,7 @@ public:
         }
         const size_t virtual_end = virtual_offset + length;
 
-        std::scoped_lock lock{placeholder_mutex};
+        std::shared_lock lock{placeholder_mutex};
         auto [it, end] = placeholders.equal_range({virtual_offset, virtual_end});
         while (it != end) {
             const size_t offset = (std::max)(it->lower(), virtual_offset);
@@ -271,6 +314,133 @@ public:
     u8* virtual_base{};
 
 private:
+    /// v497: the game writes its memory through the virtual view, the GPU threads read it through
+    /// the backing view. Windows ties a page to a view at its first access there, one page fault
+    /// for each 4 KiB: 275 ms of the copy threads as Ocarina of Time's market appears, beside
+    /// 380 ms of copying. This does it ahead, while the game loads, only for pages the game has
+    /// already touched (they are in memory: none is added). EDEN_NX2_PAGE_AHEAD=0: never.
+    /// v513: the long frames of an arrival add up to 604 ms with it, 723 to 775 ms without.
+    void PageAhead(std::stop_token stop) {
+        using Clock = std::chrono::steady_clock;
+        constexpr size_t Page = 4096, Chunk = size_t{2} << 20, Pages = Chunk / Page;
+        SetCurrentThreadName("PageAhead");
+        // v513: not a low priority. It faults pages in under the locks of the process's memory: when
+        // every core was busy, a thread of low priority that held one ran again only when Windows
+        // lifts starved threads, once a second, and the emulator with it (8 s, v498).
+        SetCurrentThreadPriority(ThreadPriority::Normal);
+        struct Mapping {
+            size_t virtual_offset, host_offset, length;
+        };
+        std::vector<Mapping> mappings;
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> seen(Pages), here(Pages);
+        std::vector<u8> complete(backing_size / Chunk + 1); // Passes before looking there again
+        u64 touched = 0, passes = 0;
+        bool busy_pass = false;
+        Clock::duration busy{};
+        auto logged = Clock::now();
+        const auto query = [this](std::vector<PSAPI_WORKING_SET_EX_INFORMATION>& info,
+                                  const u8* base, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                info[i].VirtualAddress = const_cast<u8*>(base + i * Page);
+                info[i].VirtualAttributes.Flags = 0;
+            }
+            return QueryWorkingSetEx(process, info.data(),
+                                     static_cast<DWORD>(count * sizeof(info[0]))) != 0;
+        };
+        while (!stop.stop_requested()) {
+            u64 pass_touched = 0;
+            if (!MemoryIsLow()) {
+                mappings.clear();
+                {
+                    std::shared_lock lock{placeholder_mutex};
+                    for (const auto& placeholder : placeholders) {
+                        const auto it = placeholder_host_pointers.find(placeholder.lower());
+                        if (it != placeholder_host_pointers.end()) {
+                            mappings.push_back({placeholder.lower(), it->second,
+                                                placeholder.upper() - placeholder.lower()});
+                        }
+                    }
+                }
+                size_t since_pause = 0;
+                auto begin = Clock::now();
+                for (const Mapping& map : mappings) {
+                    for (size_t at = 0; at < map.length && !stop.stop_requested();) {
+                        const size_t host = map.host_offset + at;
+                        const size_t size = (std::min)(Chunk - host % Chunk, map.length - at);
+                        const size_t count = size / Page;
+                        at += size;
+                        // Asking Windows holds up the page faults of the threads that upload an
+                        // area: not at that moment.
+                        while (DeferredWork::Loaded() && !stop.stop_requested()) {
+                            Sleep(4);
+                        }
+                        u8& wait = complete[host / Chunk];
+                        if (wait != 0) {
+                            --wait;
+                            continue;
+                        }
+                        if (host + size > backing_size || count == 0 ||
+                            !query(here, backing_base + host, count)) {
+                            continue;
+                        }
+                        const auto valid = [](const auto& info) {
+                            return info.VirtualAttributes.Valid != 0;
+                        };
+                        if (std::all_of(here.begin(), here.begin() + count, valid)) {
+                            wait = 20;
+                        } else if (query(seen, virtual_base + map.virtual_offset + at - size,
+                                         count)) {
+                            const u64 before = pass_touched;
+                            for (size_t i = 0; i < count; ++i) {
+                                if (valid(seen[i]) && !valid(here[i])) {
+                                    static_cast<void>(*static_cast<const volatile u8*>(
+                                        backing_base + host + i * Page));
+                                    ++pass_touched;
+                                }
+                            }
+                            if (pass_touched == before && !busy_pass) {
+                                wait = 3; // Nothing new here: not at every pass
+                            }
+                        }
+                        since_pause += size;
+                        if (since_pause >= (size_t{16} << 20)) {
+                            since_pause = 0;
+                            busy += Clock::now() - begin;
+                            Sleep(1);
+                            begin = Clock::now();
+                        }
+                    }
+                }
+                busy += Clock::now() - begin;
+                ++passes;
+            }
+            touched += pass_touched;
+            if (pass_touched > 2048 && !busy_pass) { // The game loads: look everywhere again
+                for (u8& wait : complete) {
+                    wait = wait <= 3 ? 0 : wait;
+                }
+            }
+            busy_pass = pass_touched > 2048;
+            if (const auto now = Clock::now(); now - logged > std::chrono::seconds{10}) {
+                if (touched > 256) {
+                    LOG_INFO(HW_Memory,
+                             "Pages ahead: {} MiB tied to the GPU threads' view in {} passes, "
+                             "{:.0f} ms of this thread",
+                             touched >> 8, passes,
+                             std::chrono::duration<double, std::milli>(busy).count());
+                }
+                touched = passes = 0;
+                busy = {};
+                logged = now;
+            }
+            // While the game loads, again soon; otherwise it costs next to nothing.
+            const int waits = pass_touched > 2048 ? 2 : 20;
+            for (int i = 0; i < waits && !stop.stop_requested(); ++i) {
+                Sleep(100);
+            }
+        }
+    }
+
     /// Maps the backing placeholder as views of BackingViewSize. If Windows cannot split the
     /// placeholder, the backing is one view as before.
     bool MapBackingViews() {
@@ -452,6 +622,7 @@ private:
         return false;
     }
 
+    std::jthread page_ahead_thread;
     HANDLE process{};        ///< Current process handle
     HANDLE backing_handle{}; ///< File based backing memory
     size_t backing_view_size{};  ///< BackingViewSize, or backing_size if it is one view
@@ -463,7 +634,28 @@ private:
     PFN_MapViewOfFile3 pfn_MapViewOfFile3{};
     PFN_UnmapViewOfFile2 pfn_UnmapViewOfFile2{};
 
-    std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
+    /// v366: Protect only looks placeholders up, so protections share the lock: map and unmap take
+    /// it alone. As a plain mutex, entering an area of Ocarina of Time, the GPU back thread spent
+    /// 9% of its time asleep on it behind the guest cores' own protection changes (2% in them).
+    class PlaceholderLock {
+    public:
+        void lock() {
+            AcquireSRWLockExclusive(&srw);
+        }
+        void unlock() {
+            ReleaseSRWLockExclusive(&srw);
+        }
+        void lock_shared() {
+            AcquireSRWLockShared(&srw);
+        }
+        void unlock_shared() {
+            ReleaseSRWLockShared(&srw);
+        }
+
+    private:
+        SRWLOCK srw = SRWLOCK_INIT;
+    };
+    PlaceholderLock placeholder_mutex; ///< Lock for placeholders
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
     ::Common::unordered_map<size_t, size_t> placeholder_host_pointers; ///< Placeholder backing offset
 };
@@ -811,6 +1003,7 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
 }
 
 HostMemory::~HostMemory() {
+    LateProtect::Settle(0, ~size_t{});
 #ifdef _WIN32
     if (fallback_buffer) {
         VirtualFree(backing_base, backing_size, MEM_RELEASE);
@@ -836,6 +1029,7 @@ void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, M
     if (length == 0 || !virtual_base || !impl) {
         return;
     }
+    LateProtect::Settle(virtual_offset, length);
     impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms);
 #endif
 }
@@ -848,6 +1042,7 @@ void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap)
     if (length == 0 || !virtual_base || !impl) {
         return;
     }
+    LateProtect::Settle(virtual_offset, length);
     impl->Unmap(virtual_offset + virtual_base_offset, length);
 #endif
 }
@@ -860,6 +1055,15 @@ void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission 
     if (length == 0 || !virtual_base || !impl) {
         return;
     }
+    LateProtect::Settle(virtual_offset, length);
+    if (!LateProtect::Take(this, virtual_offset, length, perm)) {
+        ProtectNow(virtual_offset, length, perm);
+    }
+#endif
+}
+
+void HostMemory::ProtectNow(size_t virtual_offset, size_t length, MemoryPermission perm) {
+#if !(defined(__OPENORBIS__) || defined(__managarm__))
     const bool read = True(perm & MemoryPermission::Read);
     const bool write = True(perm & MemoryPermission::Write);
     const bool execute = True(perm & MemoryPermission::Execute);
@@ -983,6 +1187,33 @@ bool MemoryIsLow() {
         }
     }
     return low.load(std::memory_order_relaxed);
+}
+
+bool MemoryWasLow() {
+    static std::atomic<s64> last_low{};
+    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (MemoryIsLow()) {
+        last_low.store(now, std::memory_order_relaxed);
+        return true;
+    }
+    const s64 last = last_low.load(std::memory_order_relaxed);
+    return last != 0 && now - last < 600;
+}
+
+void PageInBatch::Flush() {
+#ifdef _WIN32
+    std::array<WIN32_MEMORY_RANGE_ENTRY, 64> entries;
+    static_assert(entries.size() == std::tuple_size_v<decltype(ranges)>);
+    for (size_t i = 0; i < count; ++i) {
+        entries[i] = {const_cast<u8*>(ranges[i].pointer), ranges[i].size};
+    }
+    if (count != 0) {
+        PrefetchVirtualMemory(GetCurrentProcess(), count, entries.data(), 0);
+    }
+#endif
+    count = 0;
 }
 
 ColdHintAction HostMemory::HintCold(size_t physical_offset, size_t length,

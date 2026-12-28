@@ -206,6 +206,11 @@ const CPUCaps g_cpu_caps = [] {
         caps.monitorx = Common::Bit<29>(cpu_id[2]);
     }
 
+    if (max_ex_fn >= 0x80000008) {
+        __cpuid(cpu_id, 0x80000008);
+        caps.rdpru = Common::Bit<4>(cpu_id[1]);
+    }
+
     if (max_ex_fn >= 0x80000007) {
         __cpuid(cpu_id, 0x80000007);
         caps.invariant_tsc = Common::Bit<8>(cpu_id[3]);

@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <vector>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+
+#include "common/common_types.h"
+#include "common/param_package.h"
+#include "common/uuid.h"
+#include "yuzu/home/home_view.h"
+
+class QtConfig;
+namespace Core {
+class System;
+}
+namespace InputCommon {
+class InputSubsystem;
+}
+namespace Settings {
+class BasicSetting;
+}
+
+/// The pages of the console home: a game's options, and all the settings a player needs, worked
+/// with a controller. What belongs to the window (dialogs left, starting, stopping) is asked of it
+/// through Hooks.
+class HomeMenus : public QObject {
+    Q_OBJECT
+
+public:
+    struct Addon { ///< An update, a mod, extra content
+        std::string key;
+        QString name, version;
+        bool on{};
+        bool update{}; ///< Only one of them at a time
+    };
+    struct Hooks {
+        std::function<void(const QString& path, u64 id)> play, prepare, saves, all_game_settings;
+        std::function<void(const QString& path, u64 id)> forget_shaders;
+        std::function<void(const HomeView::Game& game)> screenshots;
+        std::function<void()> stop_game;
+        std::function<u64()> running; ///< The game that waits, 0 for none
+        std::function<std::vector<Addon>(const QString& path, u64 id)> addons;
+        std::function<void(u64 id, std::vector<std::string> disabled)> set_disabled_addons;
+        std::function<void(u64 id)> icon_changed;
+        std::function<void(u64 id, const QString& title)> find_icon;
+        std::function<void()> games_changed; ///< The folders, or what is in them
+        std::function<void()> save;          ///< Applies the settings and writes them
+        std::function<void()> store_for_game; ///< The running game's own settings
+        std::function<void()> toggle_docked;
+        std::function<bool()> fsr_on;
+        std::function<void(bool)> set_fsr;
+        std::function<bool()> fullscreen;
+        std::function<void(bool)> set_fullscreen;
+        std::function<bool()> overlay;
+        std::function<void(bool)> set_overlay;
+        std::function<void(bool)> set_discord;
+        std::function<void(bool)> use_shortcuts;    ///< Off while one is being chosen
+        std::function<void()> shortcuts_changed;
+        std::function<void(const QString& file)> install;
+        std::function<void()> firmware, keys, all_settings, about, logs, quit;
+    };
+
+    HomeMenus(HomeView* view, Core::System& system, InputCommon::InputSubsystem* input,
+              Hooks hooks, QObject* parent);
+    ~HomeMenus() override;
+
+    void OpenGame(const HomeView::Game& game);
+    void OpenSettings();
+    /// One file for whoever looks into a problem: the logs, the crashes, the computer, the
+    /// settings; nothing that says who the player is.
+    void MakeReport();
+    void OpenControllers();
+    void AddFolder();
+    /// Waits for a file of these kinds, or a folder when there are none; empty when given up.
+    QString BrowseNow(const QString& title, const QString& folder, const QStringList& kinds);
+
+private:
+    using Row = HomeView::Row;
+    using Choices = std::vector<std::pair<u32, QString>>;
+
+    /// `own`: for one game, with the value of the others as a first choice.
+    Row Choice(Settings::BasicSetting& setting, QString title, QString detail, Choices choices,
+               bool own = false);
+    Row Switch(Settings::BasicSetting& setting, QString title, QString detail, bool own = false);
+    Row Level(Settings::BasicSetting& setting, QString title, QString detail, int step,
+              QString unit = {});
+    /// The game is running and the setting only counts as one starts.
+    bool Locked(const Settings::BasicSetting& setting) const;
+    std::vector<Row> PictureRows(bool own);
+    Row FrameRateRow(bool own);
+    u64 settings_title{}; ///< Whose own settings are shown
+
+    void OpenPicture();
+    void OpenSound();
+    void OpenConsole();
+    void OpenFolders();
+    void OpenFiles();
+    void OpenAddons(const HomeView::Game& game);
+    void OpenGameSettings(const HomeView::Game& game);
+    void OpenImage(const HomeView::Game& game);
+    void OpenUsers();
+
+    /// Goes through the disks. `pick` gets a file ending in one of `kinds`, or, with none, a folder.
+    void RenameUser(const Common::UUID& id, const QString& name);
+    void ChooseUserPicture(const Common::UUID& id);
+    void Browse(QString title, QString folder, QStringList kinds,
+                std::function<void(const QString&)> pick, std::function<void()> closed = {});
+
+    // Controllers
+    void OpenPlayer(int player);
+    void OpenButtons(int player);
+    void OpenDevices(int player);
+    void SetType(int player, int by);
+    void OpenShortcuts();
+    void OpenShortcut(const std::string& name, const QString& title);
+    /// The shortcut as it is kept, empty when given up.
+    void ListenShortcut(bool keyboard, const QString& title,
+                        std::function<void(const std::string&)> set);
+    void SetShortcut(const std::string& name, bool keyboard, const std::string& keys);
+    void Listen(QString what, bool stick, std::function<void(const Common::ParamPackage&)> set);
+    void StopListening();
+    void ApplyDevice(int player, const Common::ParamPackage& device);
+    QString InputText(const Common::ParamPackage& param) const;
+    QString DeviceText(int player) const;
+
+    HomeView* view;
+    Core::System& system;
+    InputCommon::InputSubsystem* input;
+    Hooks hooks;
+    std::vector<Addon> addons;
+    std::unique_ptr<QtConfig> game_config; ///< While the settings of one game are open
+
+    std::function<void(const Common::ParamPackage&)> set_input;
+    QTimer listen_poll, listen_end;
+};

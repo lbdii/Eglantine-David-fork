@@ -16,7 +16,7 @@
 
 #include <fmt/format.h>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/boot_counter.h"
 #include "common/cityhash.h"
 #include "common/diag_request.h"

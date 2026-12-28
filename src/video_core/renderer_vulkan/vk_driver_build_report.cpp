@@ -72,6 +72,15 @@ std::chrono::steady_clock::time_point window_start{std::chrono::steady_clock::no
 
 } // Anonymous namespace
 
+Probe& CurrentProbe() {
+    thread_local Probe probe;
+    return probe;
+}
+
+bool OnPrecacheThread() {
+    return precache_thread;
+}
+
 PrecacheScope::PrecacheScope() {
     precache_thread = true;
 }
@@ -81,6 +90,7 @@ PrecacheScope::~PrecacheScope() {
 }
 
 void Record(Kind kind, std::chrono::steady_clock::duration time) {
+    CurrentProbe().ms = std::chrono::duration<double, std::milli>(time).count();
     if (!precache_thread) {
         using VideoCommon::Nx2Spikes::Event;
         VideoCommon::Nx2Spikes::Note(Event::DriverBuild, time);

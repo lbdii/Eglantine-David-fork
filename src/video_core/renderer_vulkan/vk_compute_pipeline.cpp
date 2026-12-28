@@ -7,6 +7,8 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/nx2_frame_signature.h"
+#include "video_core/nx2_hazard.h"
 #include "video_core/nx2_resource_trace.h"
 #include <algorithm>
 #include <cstdlib>
@@ -20,6 +22,7 @@
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_pipeline_binary_store.h"
 #include "video_core/renderer_vulkan/vk_driver_build_report.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
@@ -31,6 +34,7 @@
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "common/cityhash.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -84,6 +88,12 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             last_descriptor_payload.reserve(num_descriptor_entries);
         }
     }
+    if (g_build_compute != 0) {
+        const std::vector<u32> words =
+            builder.LayoutKey(uses_push_descriptor, uses_descriptor_buffer);
+        file_key = Common::CityHash64WithSeed(reinterpret_cast<const char*>(words.data()),
+                                              words.size() * sizeof(u32), g_build_compute);
+    }
     descriptor_set_layout = *layout->set;
     pipeline_layout = *layout->pipeline;
     if (!uses_descriptor_buffer) {
@@ -124,7 +134,8 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         if (uses_descriptor_buffer) {
             flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         }
-        if (BuildsUnoptimized(device.GetDriverID(), shader_hash)) {
+        if (BuildsUnoptimized(device.GetDriverID(), shader_hash) ||
+            BuildsAllUnoptimized(device.GetDriverID(), false)) {
             flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
         }
         const VkComputePipelineCreateInfo compute_ci{
@@ -152,7 +163,44 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         };
         try {
             const auto build_begin = std::chrono::steady_clock::now();
-            pipeline = device.GetLogical().CreateComputePipeline(compute_ci, *pipeline_cache);
+            if (auto* const binaries = PipelineBinaryStore::Instance()) {
+                pipeline = binaries->CreateCompute(compute_ci, *pipeline_cache);
+            } else if (auto* const file = PartCacheFile::Instance(); file && file_key != 0) {
+                // From our own file (see PartCacheFile), or into it. Two of Ocarina of Time's
+                // programs took AMD's driver 20 s in the game: all grass was gone for some frames
+                // at each cut meanwhile.
+                const auto ms = [&] {
+                    return std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - build_begin)
+                        .count();
+                };
+                if (const vk::PipelineCache saved = file->Load(file_key)) {
+                    VkPipelineCreationFeedback feedback{}, stage{};
+                    const VkPipelineCreationFeedbackCreateInfo feedback_info{
+                        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                        .pNext = nullptr,
+                        .pPipelineCreationFeedback = &feedback,
+                        .pipelineStageCreationFeedbackCount = 1,
+                        .pPipelineStageCreationFeedbacks = &stage,
+                    };
+                    auto ci = compute_ci;
+                    ci.pNext = &feedback_info;
+                    pipeline = device.GetLogical().CreateComputePipeline(ci, *saved);
+                    file->NoteBuilt(
+                        ((feedback.flags | stage.flags) &
+                         VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0,
+                        ms());
+                } else {
+                    const vk::PipelineCache fresh = file->MakeEmpty();
+                    pipeline = device.GetLogical().CreateComputePipeline(compute_ci, *fresh);
+                    if (!DriverBuildReport::OnPrecacheThread()) {
+                        file->NoteMissing({.set = shader_hash, .before = file_key}, false, ms());
+                    }
+                    static_cast<void>(file->Save(file_key, fresh));
+                }
+            } else {
+                pipeline = device.GetLogical().CreateComputePipeline(compute_ci, *pipeline_cache);
+            }
             DriverBuildReport::Record(DriverBuildReport::Kind::Compute,
                                       std::chrono::steady_clock::now() - build_begin);
         } catch (const vk::Exception& exception) {
@@ -191,11 +239,15 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     }
     if (thread_worker) {
         build_task_done = false;
-        thread_worker->QueueWork([this] {
-            RunBuild();
-            // The last access to this pipeline from the worker.
-            build_task_done.store(true, std::memory_order::release);
-        });
+        const u32 cost = g_build_cost;
+        thread_worker->QueueWork(
+            [this, cost] {
+                g_build_cost = cost;
+                RunBuild();
+                // The last access to this pipeline from the worker.
+                build_task_done.store(true, std::memory_order::release);
+            },
+            cost);
     } else {
         RunBuild();
     }
@@ -225,6 +277,9 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         sampled_images.clear();
     }
     guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    if (VideoCommon::Nx2Hazard::Enabled()) [[unlikely]] {
+        VideoCommon::Nx2Hazard::g_program = ShaderHash();
+    }
 
     buffer_cache.SetComputeUniformBufferState(info.constant_buffer_mask, &uniform_buffer_sizes);
     buffer_cache.UnbindComputeStorageBuffers();
@@ -280,9 +335,21 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             }
             return TexturePair(gpu_memory.Read<u32>(addr), via_header_index);
         }};
+        std::vector<VideoCommon::Nx2FrameSignature::WatchedTexture> watched;
+        const bool watch = VideoCommon::Nx2FrameSignature::Enabled() &&
+                           VideoCommon::Nx2FrameSignature::Watched();
+        const auto note_texture = [&](const auto& desc, u32 handle) {
+            const auto header = kepler_compute.GetTICEntry(handle);
+            auto& noted = watched.emplace_back(handle, static_cast<u32>(desc.cbuf_index),
+                                               static_cast<u32>(desc.cbuf_offset));
+            std::memcpy(noted.header.data(), &header, sizeof(noted.header));
+        };
         const auto add_image{[&](const auto& desc, bool blacklist) {
             for (u32 index = 0; index < desc.count; ++index) {
                 const auto handle{read_handle(desc, index)};
+                if (watch) [[unlikely]] {
+                    note_texture(desc, handle.first);
+                }
                 views.push_back({
                     .index = handle.first,
                     .blacklist = blacklist,
@@ -301,6 +368,12 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         for (const auto& desc : info.texture_descriptors) {
             for (u32 index = 0; index < desc.count; ++index) {
                 const auto handle{read_handle(desc, index)};
+                if (VideoCommon::Nx2FrameSignature::Enabled()) [[unlikely]] {
+                    VideoCommon::Nx2FrameSignature::Handle(handle.first);
+                    if (watch) {
+                        note_texture(desc, handle.first);
+                    }
+                }
                 views.push_back({handle.first});
 
                 if (handle.second != last_sampler_handle) {
@@ -312,6 +385,10 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         }
         for (const auto& desc : info.image_descriptors) {
             add_image(desc, desc.is_written);
+        }
+        if (watch) [[unlikely]] {
+            VideoCommon::Nx2FrameSignature::NoteTextures(
+                watched, Core::g_nx2_present_count.load(std::memory_order_relaxed));
         }
         if (!views.empty()) {
             texture_cache.FillImageViews(std::span(views.data(), views.size()), true);

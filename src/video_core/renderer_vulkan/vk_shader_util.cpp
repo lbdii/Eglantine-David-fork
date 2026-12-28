@@ -1,16 +1,67 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstdlib>
+#include <vector>
+
 #include <cstring>
 
 #include "common/common_types.h"
+#include "video_core/renderer_vulkan/vk_driver_build_report.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
 
+namespace {
+/// EDEN_NX2_SPIRV_SALT=<n> (tests): an unused constant in every module makes them new to the
+/// driver's cache, to time compiles again without touching its files.
+u32 SpirvSalt() {
+    static const u32 salt = [] {
+        const char* const value = std::getenv("EDEN_NX2_SPIRV_SALT");
+        return value == nullptr ? 0U : static_cast<u32>(std::strtoul(value, nullptr, 10));
+    }();
+    return salt;
+}
+
+std::vector<u32> Salted(std::span<const u32> code, u32 salt) {
+    constexpr u32 OpTypeInt = 21, OpConstant = 43, OpFunction = 54;
+    std::vector<u32> result(code.begin(), code.end());
+    u32 uint_type = 0;
+    for (size_t at = 5; at < code.size();) {
+        const u32 op = code[at] & 0xffff;
+        const u32 count = code[at] >> 16;
+        if (count == 0) {
+            break;
+        }
+        if (op == OpTypeInt && code[at + 2] == 32 && uint_type == 0) {
+            uint_type = code[at + 1];
+        }
+        if (op == OpFunction) {
+            if (uint_type != 0) {
+                const std::array<u32, 4> constant{(4U << 16) | OpConstant, uint_type, code[3],
+                                                  0x53A17000U + salt};
+                result.insert(result.begin() + static_cast<std::ptrdiff_t>(at), constant.begin(),
+                              constant.end());
+                ++result[3];
+            }
+            break;
+        }
+        at += count;
+    }
+    return result;
+}
+} // Anonymous namespace
+
 VkResult BuildShader(const Device& device, std::span<const u32> code, vk::ShaderModule& module) {
+    std::vector<u32> salted;
+    const u32 probe_salt = DriverBuildReport::CurrentProbe().salt;
+    if (const u32 salt = probe_salt != 0 ? probe_salt : SpirvSalt(); salt != 0) {
+        salted = Salted(code, salt);
+        code = salted;
+    }
     return device.GetLogical().CreateShaderModule({
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .pNext = nullptr,

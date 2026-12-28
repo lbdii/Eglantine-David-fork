@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <mutex>
 #include <bit>
 #include <cstdlib>
 #include <limits>
@@ -19,7 +21,7 @@
 #include <vector>
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/common_types.h"
 #include "common/literals.h"
 #include "common/logging.h"
@@ -27,6 +29,7 @@
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/unbacked_image_policy.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+#include "video_core/vulkan_common/nx2_vram_plan.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -303,6 +306,111 @@ MemoryAllocator::MemoryAllocator(const Device &device_, VmaAllocator allocator_)
 
 MemoryAllocator::~MemoryAllocator() = default;
 
+namespace {
+/// vkBindImageMemory, timed: it was 10 % of the longest frame when arriving in an area (v492).
+/// One line per second in which it took over 10 ms, naming the slowest image.
+VkResult TimedBindImage(VmaAllocator allocator, VmaAllocation allocation, VkImage handle,
+                        const VkImageCreateInfo& ci) {
+    using Clock = std::chrono::steady_clock;
+    const auto begin = Clock::now();
+    const VkResult result = vmaBindImageMemory(allocator, allocation, handle);
+    const auto end = Clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(end - begin).count();
+    static std::mutex mutex;
+    static Clock::time_point window{};
+    static u32 binds{}, slow{};
+    static double total{}, slowest{}, targets{};
+    static VkImageCreateInfo worst{};
+    std::scoped_lock lock{mutex};
+    if (end - window > std::chrono::seconds{1}) {
+        if (total > 10.0) {
+            LOG_INFO(Render_Vulkan,
+                     "Image binds (1 s): {} in {:.1f} ms ({} over 1 ms, render targets {:.1f} ms); "
+                     "slowest {:.1f} ms: {}x{}x{} levels {} format {} usage {:#x} flags {:#x}",
+                     binds, total, slow, targets, slowest, worst.extent.width, worst.extent.height,
+                     worst.arrayLayers, worst.mipLevels, static_cast<u32>(worst.format),
+                     worst.usage, worst.flags);
+        }
+        window = end;
+        binds = slow = 0;
+        total = slowest = targets = 0;
+    }
+    ++binds;
+    slow += ms > 1.0 ? 1 : 0;
+    total += ms;
+    if (ci.usage &
+        (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        targets += ms;
+    }
+    if (ms > slowest) {
+        slowest = ms;
+        worst = ci;
+    }
+    return result;
+}
+} // Anonymous namespace
+
+bool MemoryAllocator::CreateImageInReservePool(const VkImageCreateInfo& ci,
+                                               const VmaAllocationCreateInfo& alloc_ci,
+                                               VkImage& handle, VmaAllocation& allocation,
+                                               VmaAllocationInfo& info) const {
+    // Only device-local images (the reserve's blocks are device-local).
+    if ((alloc_ci.requiredFlags | alloc_ci.preferredFlags) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        return false;
+    }
+    const auto& dld = device.GetDispatchLoader();
+    const auto logical = *device.GetLogical();
+    const auto get_requirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(
+        dld.vkGetDeviceProcAddr(logical, "vkGetImageMemoryRequirements2"));
+    if (get_requirements == nullptr ||
+        dld.vkCreateImage(logical, &ci, nullptr, &handle) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryDedicatedRequirements dedicated{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+    };
+    VkMemoryRequirements2 requirements{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = &dedicated,
+    };
+    const VkImageMemoryRequirementsInfo2 image_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = handle,
+    };
+    get_requirements(logical, &image_info, &requirements);
+    const auto& memory = requirements.memoryRequirements;
+    VmaAllocationCreateInfo pool_ci = alloc_ci;
+    pool_ci.usage = VMA_MEMORY_USAGE_UNKNOWN;
+    pool_ci.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    pool_ci.preferredFlags = 0;
+    pool_ci.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    u32 memory_type{};
+    // Render targets "prefer" dedicated memory on AMD: they come here anyway, the point being to
+    // reuse memory as the game creates them by the hundred (resolution changes, JoinImages).
+    if (!dedicated.requiresDedicatedAllocation &&
+        memory.size <= (VkDeviceSize{VramPlan::Get().target_block_mib} << 20) / 2 &&
+        vmaFindMemoryTypeIndex(allocator, memory.memoryTypeBits, &pool_ci, &memory_type) ==
+            VK_SUCCESS) {
+        // v295: over half a block, in the render targets' larger blocks: each such texture (42 MiB
+        // in Ocarina of Time) took its own memory from the driver, 20-25 ms of the back thread.
+        const auto pool_kind = memory.size <= (VkDeviceSize{VramPlan::Get().image_block_mib} << 20) / 2
+                                   ? Device::SeparatePool::ReservedImages
+                                   : Device::SeparatePool::TransientImages;
+        pool_ci.pool = device.GetSeparatePool(pool_kind, memory_type, allocator);
+        if (pool_ci.pool != VK_NULL_HANDLE &&
+            vmaAllocateMemoryForImage(allocator, handle, &pool_ci, &allocation, &info) ==
+                VK_SUCCESS) {
+            if (TimedBindImage(allocator, allocation, handle, ci) == VK_SUCCESS) {
+                return true;
+            }
+        }
+    }
+    vmaDestroyImage(allocator, handle, allocation);
+    handle = VK_NULL_HANDLE;
+    allocation = VK_NULL_HANDLE;
+    return false;
+}
+
 bool MemoryAllocator::CreateImageInSeparatePool(const VkImageCreateInfo& ci,
                                                 const VmaAllocationCreateInfo& alloc_ci,
                                                 VkImage& handle, VmaAllocation& allocation,
@@ -338,13 +446,13 @@ bool MemoryAllocator::CreateImageInSeparatePool(const VkImageCreateInfo& ci,
     u32 memory_type{};
     // Keep the default small blocks and all required dedicated allocations.
     if (!dedicated.requiresDedicatedAllocation && memory.size > Device::SeparatePoolBlockSize / 2 &&
-        memory.size <= Device::TransientImageBlockSize / 2 &&
+        memory.size <= (VkDeviceSize{VramPlan::Get().target_block_mib} << 20) / 2 &&
         vmaFindMemoryTypeIndex(allocator, memory.memoryTypeBits, &pool_ci, &memory_type) == VK_SUCCESS) {
         pool_ci.pool = device.GetSeparatePool(Device::SeparatePool::TransientImages, memory_type,
                                               allocator);
         if (pool_ci.pool != VK_NULL_HANDLE &&
             vmaAllocateMemoryForImage(allocator, handle, &pool_ci, &allocation, &info) == VK_SUCCESS) {
-            if (vmaBindImageMemory(allocator, allocation, handle) == VK_SUCCESS) {
+            if (TimedBindImage(allocator, allocation, handle, ci) == VK_SUCCESS) {
                 return true;
             }
         }
@@ -376,6 +484,23 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
             .priority = 0.f,
     };
 
+    // EDEN_NX2_IMAGE_RECYCLE: an image released with the same create info, memory and all.
+    const bool recyclable = vk::ImageRecycler::Enabled() && !transient &&
+                            allocator == device.GetAllocator();
+    const u64 recycle_key = recyclable ? vk::ImageRecycler::Key(ci) : 0;
+    if (recycle_key != 0) {
+        VkImage reused{};
+        VmaAllocation reused_allocation{};
+        u64 reused_bytes = 0;
+        if (vk::ImageRecycler::Take(allocator, recycle_key, reused, reused_allocation,
+                                    reused_bytes)) {
+            vk::Image image(reused, ci.usage, *device.GetLogical(), allocator, reused_allocation,
+                            device.GetDispatchLoader());
+            image.SetRecycle(recycle_key, reused_bytes);
+            return image;
+        }
+    }
+
     VkImage handle{};
     VmaAllocation allocation{};
     VmaAllocationInfo alloc_info{};
@@ -400,6 +525,9 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
     if (!huge) {
         if (transient && !dedicated &&
             CreateImageInSeparatePool(ci, alloc_ci, handle, allocation, alloc_info)) {
+            result = VK_SUCCESS;
+        } else if (!dedicated && Device::ReservedImageBlocks() != 0 &&
+                   CreateImageInReservePool(ci, alloc_ci, handle, allocation, alloc_info)) {
             result = VK_SUCCESS;
         } else {
             result = vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
@@ -506,8 +634,18 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
         );
     }
 
-    return vk::Image(handle, ci.usage, *device.GetLogical(), allocator, allocation,
-                        device.GetDispatchLoader());
+    vk::Image image(handle, ci.usage, *device.GetLogical(), allocator, allocation,
+                    device.GetDispatchLoader());
+    if (recycle_key != 0 && allocation != nullptr) {
+        VkMemoryPropertyFlags recycle_flags{};
+        vmaGetAllocationMemoryProperties(allocator, allocation, &recycle_flags);
+        // Only images in device-local memory: one placed in host memory under pressure is
+        // destroyed as before, so the next one gets a chance at VRAM.
+        if ((recycle_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            image.SetRecycle(recycle_key, alloc_info.size);
+        }
+    }
+    return image;
 }
 
 vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci, bool aliased) const {
@@ -582,13 +720,22 @@ bool MemoryAllocator::CreateBufferInSeparatePool(const VkBufferCreateInfo& ci, M
                                                  VmaAllocationInfo& alloc_info) const {
     // The buffer cache's buffers, churned by its collector: in a pool of their own (see
     // Device::SeparatePool). Anything over half a block takes the default blocks (dedicated).
-    if (usage != MemoryUsage::DeviceLocal || ci.size > Device::SeparatePoolBlockSize / 2) {
+    if ((usage != MemoryUsage::DeviceLocal && usage != MemoryUsage::Upload) ||
+        ci.size > (usage == MemoryUsage::DeviceLocal
+                       ? VkDeviceSize{VramPlan::Get().buffer_in_block_mib} << 20
+                       : Device::BufferBlockSize / 2)) {
+        return false;
+    }
+    // v392: larger ones take memory of their own size: in 64 MiB blocks they left 1 GB of holes
+    // (670 MiB used of 1.7 GiB in Ocarina of Time), as the game's buffers grow and merge.
+    if (usage == MemoryUsage::DeviceLocal && ci.size > VkDeviceSize{VramPlan::Get().buffer_in_block_mib} << 20) {
         return false;
     }
     u32 memory_type{};
     {
         std::scoped_lock lk{buffer_type_mutex};
-        const auto key = (u64{ci.usage} << 32) | ci.flags;
+        const auto key = (u64{ci.usage} << 32) | (usage == MemoryUsage::Upload ? u64{1} << 31 : 0) |
+                         ci.flags;
         if (const auto it = buffer_memory_types.find(key); it != buffer_memory_types.end()) {
             memory_type = it->second;
         } else if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &ci, &alloc_ci, &memory_type) ==
@@ -599,7 +746,9 @@ bool MemoryAllocator::CreateBufferInSeparatePool(const VkBufferCreateInfo& ci, M
         }
     }
     const VmaPool pool =
-        device.GetSeparatePool(Device::SeparatePool::DeviceBuffers, memory_type, allocator);
+        device.GetSeparatePool(usage == MemoryUsage::Upload ? Device::SeparatePool::Uploads
+                                                            : Device::SeparatePool::DeviceBuffers,
+                               memory_type, allocator);
     if (pool == VK_NULL_HANDLE) {
         return false;
     }

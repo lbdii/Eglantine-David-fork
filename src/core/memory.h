@@ -379,6 +379,13 @@ public:
      */
     bool ReadBlockUnsafe(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size);
 
+    /// The host bytes of [addr, addr + size) when they are contiguous there, or null. `cached` is
+    /// set when the device caches or a tracker watch some page of it (write with WriteBlock then).
+    u8* GetHostSpan(u64 addr, std::size_t size, bool& cached);
+    /// After a raw write to a span that was not cached when it began: tells the caches about the
+    /// pages that are now.
+    void NoteHostSpanWrite(u64 addr, std::size_t size);
+
     const u8* GetSpan(const VAddr src_addr, const std::size_t size) const;
     u8* GetSpan(const VAddr src_addr, const std::size_t size);
 

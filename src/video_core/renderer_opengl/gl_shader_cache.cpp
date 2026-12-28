@@ -15,7 +15,7 @@
 #include <thread>
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"

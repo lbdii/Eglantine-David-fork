@@ -6219,13 +6219,13 @@ Veuillez aller dans Configurer -&gt; Système -&gt; Réseau puis en choisir une.
     </message>
     <message>
         <location filename="../../src/yuzu/game/game_list.cpp" line="469"/>
-        <source>Remove Vulkan Pipeline Cache</source>
-        <translation>Supprimer le cache de pipelines Vulkan</translation>
+        <source>Remove Shaders Compiled While Playing</source>
+        <translation>Supprimer les shaders compilés en jouant</translation>
     </message>
     <message>
         <location filename="../../src/yuzu/game/game_list.cpp" line="471"/>
-        <source>Remove All Pipeline Caches</source>
-        <translation>Supprimer tous les caches de pipelines</translation>
+        <source>Remove All Shaders (Pre-compiled Ones Too)</source>
+        <translation>Supprimer tous les shaders (précompilés compris)</translation>
     </message>
     <message>
         <location filename="../../src/yuzu/game/game_list.cpp" line="472"/>
@@ -6760,6 +6760,10 @@ Message de débogage :</translation>
 <context>
     <name>LoadingScreen</name>
     <message>
+        <source>Loading the shaders already used in this game</source>
+        <translation>Chargement des shaders déjà utilisés dans ce jeu</translation>
+    </message>
+    <message>
         <location filename="../../src/yuzu/loading_screen.ui" line="84"/>
         <source>Loading Shaders 387 / 1628</source>
         <translation>Chargement des shaders 387 / 1628</translation>
@@ -6793,6 +6797,26 @@ Message de débogage :</translation>
         <location filename="../../src/yuzu/loading_screen.cpp" line="173"/>
         <source>Estimated Time %1</source>
         <translation>Temps Estimé %1</translation>
+    </message>
+    <message>
+        <source>Stop (resumes later)</source>
+        <translation>Arrêter (reprise possible)</translation>
+    </message>
+    <message>
+        <source>Finishing the shaders in progress…</source>
+        <translation>Fin des shaders en cours…</translation>
+    </message>
+    <message>
+        <source>Step 1 of 2: pre-compiling compute shaders</source>
+        <translation>Étape 1 sur 2 : précompilation des shaders de calcul</translation>
+    </message>
+    <message>
+        <source>Step 2 of 2: pre-compiling the game's shaders</source>
+        <translation>Étape 2 sur 2 : précompilation des shaders du jeu</translation>
+    </message>
+    <message>
+        <source>%1 / %2</source>
+        <translation>%1 / %2</translation>
     </message>
 </context>
 <context>
@@ -7529,38 +7553,8 @@ Message de débogage :</translation>
     </message>
     <message>
         <location filename="../../src/yuzu/main_window.cpp" line="2448"/>
-        <source>Delete Vulkan Transferable Shader Cache?</source>
-        <translation type="unfinished"/>
-    </message>
-    <message>
-        <location filename="../../src/yuzu/main_window.cpp" line="2450"/>
-        <source>Delete All Transferable Shader Caches?</source>
-        <translation type="unfinished"/>
-    </message>
-    <message>
-        <location filename="../../src/yuzu/main_window.cpp" line="2452"/>
-        <source>Remove Custom Game Configuration?</source>
-        <translation type="unfinished"/>
-    </message>
-    <message>
-        <location filename="../../src/yuzu/main_window.cpp" line="2454"/>
-        <source>Remove Cache Storage?</source>
-        <translation type="unfinished"/>
-    </message>
-    <message>
-        <location filename="../../src/yuzu/main_window.cpp" line="2460"/>
-        <source>Remove File</source>
-        <translation type="unfinished"/>
-    </message>
-    <message>
-        <location filename="../../src/yuzu/main_window.cpp" line="2497"/>
-        <source>Remove Play Time Data</source>
-        <translation type="unfinished"/>
-    </message>
-    <message>
-        <location filename="../../src/yuzu/main_window.cpp" line="2497"/>
-        <source>Reset play time?</source>
-        <translation>Réinitialiser le temps de jeu ?</translation>
+        <source>Delete the shaders compiled while playing? The pre-compiled ones stay.</source>
+        <translation>Supprimer les shaders compilés en jouant ? Les précompilés sont conservés.</translation>
     </message>
     <message>
         <location filename="../../src/yuzu/main_window.cpp" line="2510"/>
@@ -8242,6 +8236,18 @@ Would you like to bypass this and exit anyway?</source>
         <location filename="../../src/qt_common/config/shared_translation.h" line="78"/>
         <source>Null</source>
         <translation type="unfinished"/>
+    </message>
+    <message>
+        <source>Nothing was left to compile.</source>
+        <translation>Il ne restait rien à compiler.</translation>
+    </message>
+    <message>
+        <source>All %1 combinations are compiled. The game can use them now.</source>
+        <translation>Les %1 combinaisons sont compilées. Le jeu peut maintenant s'en servir.</translation>
+    </message>
+    <message>
+        <source>%1 of %2 combinations are compiled and kept. Start it again to continue from there.</source>
+        <translation>%1 combinaisons sur %2 sont compilées et gardées. Relance la précompilation pour continuer.</translation>
     </message>
 </context>
 <context>
@@ -10713,6 +10719,216 @@ Error code: %3</source>
         <location filename="../../src/yuzu/updater/update_dialog.cpp" line="173"/>
         <source>Successfully downloaded %1. Would you like to open it?</source>
         <translation type="unfinished"/>
+    </message>
+</context>
+<context>
+    <name>ShaderWarmDialog</name>
+    <message>
+        <source>Pre-compile Shaders</source>
+        <translation>Précompiler les shaders</translation>
+    </message>
+    <message>
+        <source>Reading shader archive %1 of %2 · %3 shaders found</source>
+        <translation>Lecture de l'archive %1 sur %2 · %3 shaders trouvés</translation>
+    </message>
+    <message>
+        <source>Converting shaders: %1 of %2</source>
+        <translation>Conversion des shaders : %1 sur %2</translation>
+    </message>
+    <message>
+        <source>Saving…</source>
+        <translation>Enregistrement…</translation>
+    </message>
+    <message>
+        <source>Opening the game files…</source>
+        <translation>Ouverture des fichiers du jeu…</translation>
+    </message>
+    <message>
+        <source>%1 h %2 min</source>
+        <translation>%1 h %2 min</translation>
+    </message>
+    <message>
+        <source>%1 min %2 s</source>
+        <translation>%1 min %2 s</translation>
+    </message>
+    <message>
+        <source>%1 s</source>
+        <translation>%1 s</translation>
+    </message>
+    <message>
+        <source>Estimating time left…</source>
+        <translation>Estimation du temps restant…</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Annuler</translation>
+    </message>
+    <message>
+        <source>Cancelling…</source>
+        <translation>Annulation…</translation>
+    </message>
+    <message>
+        <source>Estimating time left…  ·  %1 elapsed</source>
+        <translation>Estimation du temps restant…  ·  %1 écoulées</translation>
+    </message>
+    <message>
+        <source>A few seconds left</source>
+        <translation>Encore quelques secondes</translation>
+    </message>
+    <message>
+        <source>About %1 left</source>
+        <translation>Environ %1 restantes</translation>
+    </message>
+    <message>
+        <source>%1  ·  %2 elapsed</source>
+        <translation>%1  ·  %2 écoulées</translation>
+    </message>
+    <message>
+        <source>Close</source>
+        <translation>Fermer</translation>
+    </message>
+    <message>
+        <source>Took %1</source>
+        <translation>Durée : %1</translation>
+    </message>
+    <message>
+        <source>Pre-compiling failed.</source>
+        <translation>La précompilation a échoué.</translation>
+    </message>
+    <message>
+        <source>Done.</source>
+        <translation>Terminé.</translation>
+    </message>
+    <message>
+        <source>No shaders this emulator can compile ahead of time were found in this game's files. They are compiled while you play, as before.</source>
+        <translation>Aucun shader compilable à l'avance n'a été trouvé dans les fichiers de ce jeu. Ils seront compilés pendant la partie, comme avant.</translation>
+    </message>
+    <message>
+        <source>%1 shaders found in the game files.</source>
+        <translation>%1 shaders trouvés dans les fichiers du jeu.</translation>
+    </message>
+    <message>
+        <source>Choose what to compile now. Each finished shader is kept: if you stop, or the power goes out, it continues from there next time.</source>
+        <translation>Choisis ce qu'il faut compiler maintenant. Chaque shader terminé est gardé : après un arrêt ou une coupure de courant, la compilation reprend où elle en était.</translation>
+    </message>
+    <message>
+        <source>%1 combinations, all compiled</source>
+        <translation>%1 combinaisons, toutes compilées</translation>
+    </message>
+    <message>
+        <source>%1 combinations · about %2 on this computer</source>
+        <translation>%1 combinaisons · environ %2 sur cet ordinateur</translation>
+    </message>
+    <message>
+        <source> (%1 already compiled)</source>
+        <translation> (%1 déjà compilées)</translation>
+    </message>
+    <message>
+        <source>Heavy shaders only</source>
+        <translation>Shaders lourds seulement</translation>
+    </message>
+    <message>
+        <source>The largest ones, which cause the worst stutter.</source>
+        <translation>Les plus gros, ceux qui causent les plus grosses saccades.</translation>
+    </message>
+    <message>
+        <source>All shaders</source>
+        <translation>Tous les shaders</translation>
+    </message>
+    <message>
+        <source>Everything found in the game files. Takes longer and more disk space, and leaves the least to compile while playing.</source>
+        <translation>Tout ce qui a été trouvé dans les fichiers du jeu. Plus long, prend plus de place, et laisse le moins de compilation pendant la partie.</translation>
+    </message>
+    <message>
+        <source>Continue Compiling</source>
+        <translation>Continuer la compilation</translation>
+    </message>
+    <message>
+        <source>Compile Now</source>
+        <translation>Compiler maintenant</translation>
+    </message>
+</context>
+<context>
+    <name>GameDetailsPanel</name>
+    <message>
+        <source>All shaders</source>
+        <translation>Tous les shaders</translation>
+    </message>
+    <message>
+        <source>Heavy shaders</source>
+        <translation>Shaders lourds</translation>
+    </message>
+    <message>
+        <source>Partly</source>
+        <translation>En partie</translation>
+    </message>
+    <message>
+        <source>Pre-compile heavy shaders</source>
+        <translation>Précompiler les shaders lourds</translation>
+    </message>
+    <message>
+        <source>Pre-compile all shaders</source>
+        <translation>Précompiler tous les shaders</translation>
+    </message>
+    <message>
+        <source>Compile Now</source>
+        <translation>Compiler maintenant</translation>
+    </message>
+    <message>
+        <source>Continue Compiling</source>
+        <translation>Continuer la compilation</translation>
+    </message>
+    <message>
+        <source>Check Again</source>
+        <translation>Vérifier à nouveau</translation>
+    </message>
+    <message>
+        <source>None in this game</source>
+        <translation>Aucun dans ce jeu</translation>
+    </message>
+    <message>
+        <source>The scan of the game files says how long it takes.</source>
+        <translation>Le scan des fichiers du jeu donnera la durée.</translation>
+    </message>
+    <message>
+        <source>%1 compiled</source>
+        <translation>%1 compilés</translation>
+    </message>
+    <message>
+        <source>%1 of %2 compiled · about %3 left</source>
+        <translation>%1 sur %2 compilés · encore environ %3</translation>
+    </message>
+    <message>
+        <source>The largest ones, which cause the worst stutter.</source>
+        <translation>Les plus gros, ceux qui causent les plus grosses saccades.</translation>
+    </message>
+    <message>
+        <source>Everything found in the game files. Takes longer.</source>
+        <translation>Tout ce qui a été trouvé dans les fichiers du jeu. Plus long.</translation>
+    </message>
+    <message>
+        <source>Shaders</source>
+        <translation>Shaders</translation>
+    </message>
+    <message>
+        <source>Pre-compiled</source>
+        <translation>Précompilés</translation>
+    </message>
+    <message>
+        <source>Pre-compile Shaders</source>
+        <translation>Précompiler les shaders</translation>
+    </message>
+    <message>
+        <source>Pre-compile Again</source>
+        <translation>Précompiler à nouveau</translation>
+    </message>
+    <message>
+        <source>Yes</source>
+        <translation>Oui</translation>
+    </message>
+    <message>
+        <source>No</source>
+        <translation>Non</translation>
     </message>
 </context>
 </TS>

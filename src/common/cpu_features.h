@@ -190,6 +190,7 @@ struct CPUCaps {
     bool popcnt : 1;
     bool sha : 1;
     bool waitpkg : 1;
+    bool rdpru : 1; ///< AMD: the clock counters APERF and MPERF, read by any program
 };
 #else
 struct CPUCaps {

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <optional>
 #include <string>
+#include <tuple>
 
 #include <boost/algorithm/string/replace.hpp>
 
@@ -26,6 +27,7 @@
 #include "core/loader/loader.h"
 
 #include "discord_impl.h"
+#include "yuzu/home/fork_version.h"
 
 #include "common/net/ca_store.h"
 
@@ -45,12 +47,19 @@ constexpr char COVERS_PATH[] = "/mushymeow/eglantine-covers/main/";
 constexpr char BOXART_HOST[] = "raw.githubusercontent.com";
 constexpr char BOXART_PATH[] = "/eden-emulator/boxart/refs/heads/master/img/";
 
-constexpr char DEFAULT_DISCORD_TEXT[] = "Eglantine is an emulator for the Nintendo Switch";
 constexpr char DEFAULT_DISCORD_IMAGE[] =
     "https://raw.githubusercontent.com/Djihads80/Eglantine/refs/heads/nx2/dist/Eglantine.png";
 
-constexpr char DOWNLOAD_BUTTON_TEXT[] = "Download Eglantine";
-constexpr char DOWNLOAD_BUTTON_URL[] = "https://eglantine-emu.org";
+/// The name of this fork, with the version of this very build: nothing to change from one to the next.
+std::string OwnName() {
+    return fmt::format("{} {}", ForkName, ForkVersion);
+}
+
+s64 Now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 std::optional<std::string> FetchFromCovers(const std::string& file_name, bool want_body) {
     httplib::SSLClient client(COVERS_HOST);
@@ -82,12 +91,25 @@ bool RemoteImageExists(const std::string& host, const std::string& path) {
 
 } // namespace
 
-DiscordImpl::DiscordImpl(Core::System& system_) : system{system_}, ipc{APPLICATION_ID} {}
+DiscordImpl::DiscordImpl(Core::System& system_)
+    : system{system_}, since{Now()}, ipc{APPLICATION_ID} {}
 
 DiscordImpl::~DiscordImpl() = default;
 
 void DiscordImpl::Pause() {
+    std::scoped_lock lock{mutex};
+    game_id = 0;
+    away = false;
+    since = Now();
     ipc.ClearActivity();
+}
+
+void DiscordImpl::SetAway(bool away_) {
+    std::scoped_lock lock{mutex};
+    if (away != away_) {
+        away = away_;
+        Publish();
+    }
 }
 
 std::string DiscordImpl::GetGameString(const std::string& title) {
@@ -116,71 +138,101 @@ std::string DiscordImpl::GetGameString(const std::string& title) {
     return icon_name;
 }
 
-void DiscordImpl::UpdateGameStatus(std::string_view game_url, bool has_boxart) {
-    const std::string url = std::string{has_boxart ? game_url : DEFAULT_DISCORD_IMAGE};
-    const s64 start_time = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
+void DiscordImpl::Publish() {
     Ipc::Activity activity;
-    activity.state = game_title;
-    activity.details =
-        game_version.empty() ? "Currently in game" : fmt::format("Version {}", game_version);
-    activity.large_image = url;
+    activity.name = OwnName();
+    activity.start_timestamp = since;
+    activity.small_text = OwnName();
+    if (game_id == 0) {
+        activity.details = "Choisit un jeu";
+        activity.large_image = DEFAULT_DISCORD_IMAGE;
+        activity.large_text = OwnName();
+        activity.status_display_type = Ipc::StatusDisplayType::Name;
+        ipc.SetActivity(activity);
+        return;
+    }
+    // In the list of friends: the game. On the card: this emulator, the game, and how it is going.
+    activity.details = game_title;
+    activity.state = away ? "En pause" : "En jeu";
+    if (!game_version.empty()) {
+        activity.state += fmt::format(" · version {}", game_version);
+    }
+    activity.large_image = cover.empty() ? DEFAULT_DISCORD_IMAGE : cover;
     activity.large_text = game_title;
-    activity.small_image = DEFAULT_DISCORD_IMAGE;
-    activity.small_text = DEFAULT_DISCORD_TEXT;
-    activity.start_timestamp = start_time;
-    activity.status_display_type = Ipc::StatusDisplayType::State;
-    activity.buttons.push_back({DOWNLOAD_BUTTON_TEXT, DOWNLOAD_BUTTON_URL});
+    activity.small_image = cover.empty() ? "" : DEFAULT_DISCORD_IMAGE;
+    activity.status_display_type = Ipc::StatusDisplayType::Details;
     ipc.SetActivity(activity);
 }
 
-void DiscordImpl::Update() {
-    if (system.IsPoweredOn()) {
-        game_title.clear();
-        system.GetAppLoader().ReadTitle(game_title);
-
-        // Read the version from the patched metadata so installed updates are reflected
-        const FileSys::PatchManager pm(system.GetApplicationProcessProgramID(),
-                                       system.GetFileSystemController(),
-                                       system.GetContentProvider());
-        const auto metadata = pm.GetControlMetadata();
-        game_version = metadata.first != nullptr ? metadata.first->GetVersionString() : "";
-        if (game_version.empty()) {
-            // Loose dumps without control data can still report a version from their RomFS
-            system.GetAppLoader().ReadDisplayVersion(game_version);
-        }
-
-        const auto title_id = fmt::format("{:016X}", system.GetApplicationProcessProgramID());
-        if (const auto name = FetchFromCovers(title_id + ".txt", true)) {
-            if (auto stripped = Common::StripSpaces(*name); !stripped.empty()) {
-                game_title = std::move(stripped);
+void DiscordImpl::LookUp(u64 id, std::string title) {
+    if (!looked_up.insert(id).second) {
+        return;
+    }
+    searches.emplace_back([this, id, title] {
+        const auto title_id = fmt::format("{:016X}", id);
+        std::string name = title, image;
+        if (const auto known = FetchFromCovers(title_id + ".txt", true)) {
+            if (auto stripped = Common::StripSpaces(*known); !stripped.empty()) {
+                name = std::move(stripped);
             }
         }
         if (FetchFromCovers(title_id + ".png", false)) {
-            UpdateGameStatus(fmt::format("https://{}{}{}.png", COVERS_HOST, COVERS_PATH, title_id),
-                             true);
-            return;
+            image = fmt::format("https://{}{}{}.png", COVERS_HOST, COVERS_PATH, title_id);
+        } else {
+            // The boxart used by the game compatibility page
+            const std::string path = fmt::format("{}{}.png", BOXART_PATH, GetGameString(name));
+            if (RemoteImageExists(BOXART_HOST, path)) {
+                image = fmt::format("https://{}{}", BOXART_HOST, path);
+            }
         }
+        std::scoped_lock lock{mutex};
+        found[id] = {name, image};
+        if (game_id == id) {
+            game_title = name;
+            cover = image;
+            Publish();
+        }
+    });
+}
 
-        // Fall back to the boxart used by the game compatibility page
-        const std::string icon_name = GetGameString(game_title);
-        const std::string boxart_path = fmt::format("{}{}.png", BOXART_PATH, icon_name);
-        UpdateGameStatus(fmt::format("https://{}{}", BOXART_HOST, boxart_path),
-                         RemoteImageExists(BOXART_HOST, boxart_path));
+void DiscordImpl::Update() {
+    if (!system.IsPoweredOn()) {
+        std::scoped_lock lock{mutex};
+        since = game_id != 0 ? Now() : since;
+        game_id = 0;
+        away = false;
+        Publish();
         return;
     }
-
-    const s64 start_time = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
-    Ipc::Activity activity;
-    activity.details = "Currently not in game";
-    activity.large_image = DEFAULT_DISCORD_IMAGE;
-    activity.large_text = DEFAULT_DISCORD_TEXT;
-    activity.start_timestamp = start_time;
-    activity.status_display_type = Ipc::StatusDisplayType::Name;
-    activity.buttons.push_back({DOWNLOAD_BUTTON_TEXT, DOWNLOAD_BUTTON_URL});
-    ipc.SetActivity(activity);
+    const u64 id = system.GetApplicationProcessProgramID();
+    {
+        std::scoped_lock lock{mutex};
+        if (id == game_id && id != 0) { // Going on after a pause: the time goes on too
+            Publish();
+            return;
+        }
+    }
+    std::string title, version;
+    system.GetAppLoader().ReadTitle(title);
+    // The version of the update in use
+    const FileSys::PatchManager pm(id, system.GetFileSystemController(), system.GetContentProvider());
+    if (const auto metadata = pm.GetControlMetadata(); metadata.first != nullptr) {
+        version = metadata.first->GetVersionString();
+    }
+    if (version.empty()) {
+        system.GetAppLoader().ReadDisplayVersion(version);
+    }
+    std::scoped_lock lock{mutex};
+    game_id = id;
+    game_title = title.empty() ? fmt::format("{:016X}", id) : title;
+    game_version = version;
+    cover.clear();
+    away = false;
+    since = Now();
+    if (const auto it = found.find(id); it != found.end()) {
+        std::tie(game_title, cover) = it->second;
+    }
+    Publish();
+    LookUp(id, title);
 }
 } // namespace DiscordRPC

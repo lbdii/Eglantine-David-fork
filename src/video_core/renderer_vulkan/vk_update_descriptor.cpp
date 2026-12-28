@@ -10,8 +10,9 @@
 #include <variant>
 #include <boost/container/static_vector.hpp>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
+#include "common/nx2_regions.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -32,6 +33,7 @@ void UpdateDescriptorQueue::EnsureAllocated() {
     }
     payload = std::make_unique_for_overwrite<DescriptorUpdateEntry[]>(frame_payload_size *
                                                                     FRAMES_IN_FLIGHT);
+    Common::Nx2Regions::Name(payload.get(), frame_payload_size * FRAMES_IN_FLIGHT * sizeof(DescriptorUpdateEntry), "descriptor payloads");
     payload_start = payload.get() + frame_index * frame_payload_size;
     payload_cursor = payload_start;
 }

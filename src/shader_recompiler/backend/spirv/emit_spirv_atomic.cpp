@@ -114,7 +114,8 @@ Id StorageAtomicU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Valu
 /// VTX-HLE raw global memory: the atomic DefineRawGlobalMemoryFunctions defined for `opcode`.
 Id RawGlobalAtomic(EmitContext& ctx, IR::Opcode opcode, Id type, Id address, Id value) {
     if (!ctx.raw_global_memory) {
-        throw NotImplementedException("SPIR-V Instruction");
+        LOG_WARNING(Shader_SPIRV, "Z-A build: global atomic {} outside raw global memory dropped", opcode);
+        return ctx.ConstantNull(type);
     }
     const size_t index{static_cast<size_t>(opcode) -
                        static_cast<size_t>(IR::Opcode::GlobalAtomicIAdd32)};
@@ -138,7 +139,8 @@ Id GlobalAtomic(EmitContext& ctx, EmitContext::GlobalAtomic kind, Id type, Id ad
     }
     const Id func{ctx.global_atomic_funcs[static_cast<size_t>(kind)]};
     if (!Sirit::ValidId(func)) {
-        throw NotImplementedException("SPIR-V Instruction");
+        LOG_WARNING(Shader_SPIRV, "Z-A build: global atomic without a helper dropped");
+        return ctx.ConstantNull(type);
     }
     return ctx.OpFunctionCall(type, func, address, value);
 }
@@ -538,11 +540,11 @@ Id EmitGlobalAtomicUMax64(EmitContext& ctx, Id address, Id value) {
 }
 
 Id EmitGlobalAtomicInc64(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U64);
 }
 
 Id EmitGlobalAtomicDec64(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U64);
 }
 
 Id EmitGlobalAtomicAnd64(EmitContext& ctx, Id address, Id value) {
@@ -582,11 +584,11 @@ Id EmitGlobalAtomicUMax32x2(EmitContext& ctx, Id address, Id value) {
 }
 
 Id EmitGlobalAtomicInc32x2(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[2]);
 }
 
 Id EmitGlobalAtomicDec32x2(EmitContext& ctx) {
-    return ctx.RejectUnsupportedInstruction();
+    return ctx.ConstantNull(ctx.U32[2]);
 }
 
 Id EmitGlobalAtomicAnd32x2(EmitContext& ctx, Id address, Id value) {

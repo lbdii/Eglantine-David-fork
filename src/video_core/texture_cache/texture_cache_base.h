@@ -21,6 +21,8 @@
 // TODO: find out which don't require stable iters
 #include <unordered_map>
 #include "video_core/page_filter.h"
+#include "common/nx2_like_ocarina.h"
+#include "common/late_protect.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <vector>
@@ -29,6 +31,7 @@
 #include <queue>
 
 #include "common/common_types.h"
+#include "common/game_ids.h"
 #include "common/spin_recursive_mutex.h"
 #include "common/hash.h"
 #include "common/literals.h"
@@ -65,6 +68,12 @@ enum class DepthFeedback { None, Capture, Reuse };
 /// Set around a 2D blit to read its source as this format instead of the surface's (for formats the
 /// 2D engine has no surface format for, e.g. E5B9G9R9 by the NX2 upscale stand-in). GPU thread only.
 inline thread_local std::optional<VideoCore::Surface::PixelFormat> g_blit_source_format;
+/// Pokemon Z-A: the temporal upscale reads only the top-left input_w x input_h of its input and
+/// writes only the top-left output_w x output_h of its output.
+struct TemporalRect {
+    u32 input_w, input_h, output_w, output_h;
+};
+inline thread_local std::optional<TemporalRect> g_temporal_rect;
 
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
@@ -202,7 +211,6 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     u64 slack_margin{};           ///< Extra room for allocator block space the driver counts as used
     u64 astc_opaque_images{};
     u64 astc_alpha_images{};
-    std::vector<u8> astc_scan_buffer;
     u64 images_deleted{};
     std::map<u64, std::pair<u32, GPUVAddr>> created_shapes;
     std::unordered_map<GPUVAddr, u32> created_addresses;
@@ -314,11 +322,15 @@ public:
     /// entry is a depth format of a 2D, 2D array, cube or cube array texture, read from the
     /// bound pool as it is in guest memory (nothing is created). `keys` gets a hash of each one's
     /// header.
-    void FindBindlessDepthTextures(u32 max_id, std::vector<u32>& ids, std::vector<u64>& keys);
+    /// `addresses`: where each header points. Returns whether the lists changed since the last call
+    /// (they are left alone if not).
+    bool FindBindlessDepthTextures(u32 max_id, std::vector<u32>& ids, std::vector<u64>& keys,
+                                   std::vector<GPUVAddr>& addresses);
 
     /// Emulated bindless table: the graphics sampler ids in [0, max_id] whose entry enables the
     /// depth comparison. Nothing when samplers are bound through the texture header.
-    void FindBindlessCompareSamplers(u32 max_id, std::vector<u32>& ids);
+    /// Returns whether `ids` changed.
+    bool FindBindlessCompareSamplers(u32 max_id, std::vector<u32>& ids);
 
     /// Emulated bindless table: the view of graphics texture header `id`, prepared as for a bound
     /// texture, when the cache holds its image; NULL_IMAGE_VIEW_ID otherwise (no image is made),
@@ -340,6 +352,79 @@ public:
     /// Emulated bindless table: changes with every frame.
     [[nodiscard]] u64 FrameTick() const noexcept {
         return frame_tick;
+    }
+
+    /// v307, emulated bindless table: moves with every image view erased, until then every view
+    /// found alive still is.
+    [[nodiscard]] u64 ErasedViews() const noexcept {
+        return erased_views;
+    }
+
+    /// v309, emulated bindless table: the views erased since ClearErasedViewIds(). Past a limit the
+    /// list stops, and any view may be one of them: nullopt.
+    [[nodiscard]] std::optional<std::span<const ImageViewId>> ErasedViewIds() const noexcept {
+        if (erased_view_ids.size() >= MaxErasedViewIds) {
+            return std::nullopt;
+        }
+        return std::span<const ImageViewId>{erased_view_ids};
+    }
+    void ClearErasedViewIds() noexcept {
+        erased_view_ids.clear();
+    }
+
+    /// v308: moves when views found before may be gone (erased, or their image was detached).
+    [[nodiscard]] u64 LostViews() const noexcept {
+        return erased_views + detached_images;
+    }
+
+    /// v308: a graphics texture header's view. `mark` is SampledMarks()[mark_index]: it stays there
+    /// until the end of the frame, or until a flag gives PrepareImage work for the image, one of
+    /// its views is erased or it is deleted. While it is there, visiting the header again with the
+    /// same bytes would return the same view and do nothing. 0: visit it every time.
+    struct SampledView {
+        ImageViewId id{};
+        u32 mark_index{};
+        u32 mark{};
+        GPUVAddr image_addr{}; ///< of a view with an image, else 0
+    };
+    [[nodiscard]] SampledView VisitSampledView(u32 index);
+
+    [[nodiscard]] const u32* SampledMarks() const noexcept {
+        return sampled_marks.data();
+    }
+
+    /// Clears every mark (the mapping of guest memory changed).
+    void ForgetSampledViews() noexcept {
+        std::fill_n(sampled_marks.begin(), sampled_marks_end, 0U);
+        sampled_marks_end = 0;
+    }
+
+    /// The bound graphics texture header and sampler tables (after SynchronizeDescriptors).
+    struct SampledTables {
+        GPUVAddr tic_addr{};
+        GPUVAddr tsc_addr{};
+        u32 tic_limit{};
+        u32 tsc_limit{};
+
+        bool operator==(const SampledTables&) const noexcept = default;
+    };
+    [[nodiscard]] SampledTables GraphicsTables() const noexcept {
+        const auto& images = channel_state->graphics_image_table;
+        const auto& samplers = channel_state->graphics_sampler_table;
+        return {images.current_gpu_addr, samplers.current_gpu_addr, images.current_limit,
+                samplers.current_limit};
+    }
+
+    /// CheckFeedbackLoop's early ways out, which don't look at the views: whether that was enough.
+    [[nodiscard]] bool FeedbackLoopKnown();
+
+    /// v307, emulated bindless table: the GPU addresses (begin, end) of the images registered
+    /// since ClearNewImages(); a header without an image may have one now.
+    [[nodiscard]] std::span<const std::pair<GPUVAddr, GPUVAddr>> NewImages() const noexcept {
+        return new_images;
+    }
+    void ClearNewImages() noexcept {
+        new_images.clear();
     }
 
     /// Emulated bindless table: changes when a pool is rebound or an image is deleted (the views
@@ -384,6 +469,10 @@ public:
                                  std::span<const ImageViewInOut> views,
                                  std::span<const SamplerId> samplers);
     void FinishReusedSampledBindings(std::span<ImageViewInOut> views);
+    /// v155: the same for shaders with handle programs: `views` hold this draw's handles
+    /// (index); on success their ids are the memo's.
+    bool ReuseProgramViews(const SampledBindingMemo& memo, std::span<ImageViewInOut> views);
+    void RememberProgramViews(SampledBindingMemo& memo, std::span<const ImageViewInOut> views);
 
     /// Points sampled attachment views at copies. Depth feedback can share a copy across draws.
     void ReplaceAttachmentFeedbackViews(std::span<ImageViewInOut> views,
@@ -586,6 +675,10 @@ private:
 
     void RefreshContents(Image& image, ImageId image_id);
 
+    /// Queues the copy of an image's guest memory into staging memory (unswizzled or as it is),
+    /// done before the next submit. False when it must be copied now.
+    bool DeferUpload(const Image& image, std::span<u8> output, bool unswizzle);
+
     /// Upload data from guest to an image
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
@@ -653,13 +746,64 @@ private:
     void UnregisterImage(ImageId image);
 
     /// Track CPU reads and writes for image
-    void TrackImage(ImageBase& image, ImageId image_id);
+    /// `late`: a large image's pages may be protected by another thread. Until SettleTracking,
+    /// nothing may read its guest memory (DeferUpload's copies do that themselves).
+    void TrackImage(ImageBase& image, ImageId image_id, bool late = false);
+    void SettleTracking();
+    std::shared_ptr<Common::LateProtect::Ticket> late_tracking;
 
     /// Stop tracking CPU reads and writes for image
     void UntrackImage(ImageBase& image, ImageId image_id);
 
     /// Delete image from the cache
     void DeleteImage(ImageId image, bool immediate_delete = false);
+
+    /// v260 (EDEN_NX2_TC_PARK=1): Ocarina of Time's transient render targets keep their shapes but
+    /// move to another address every frame while the camera moves: ~25 images a frame were
+    /// created and deleted, with their views and framebuffers. The collector parks such an image
+    /// instead: out of every lookup, as if deleted, but its host objects stay, and the next
+    /// image of the same shape takes them (TakeParkedImage).
+    void DetachImage(ImageId image_id);
+    void DestroyDetachedImage(ImageId image_id, bool immediate_delete, u64 freed_bytes,
+                              bool remove_framebuffers = true);
+    [[nodiscard]] bool CanParkImage(ImageId image_id);
+    void ParkImage(ImageId image_id);
+    [[nodiscard]] ImageId TakeParkedImage(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr);
+    void TrimParkedImages();
+    struct ParkedImage {
+        ImageId id;
+        u64 shape;
+        u64 frame;
+        u64 tick;
+        u64 bytes;
+    };
+    std::deque<ParkedImage> parked_images; ///< oldest first
+    /// v281: the registered images that may be parked, looked at a few per frame
+    /// (CollectTransientImages): the game leaves ~25 of them behind a frame when it moves, and the
+    /// collector's 10 a frame let them grow by 4 GiB in 20 seconds.
+    std::vector<ImageId> nx2_transients;
+    size_t nx2_transient_cursor{};
+    u64 nx2_transient_parked{};
+    /// Frames between two uses of a transient render target (EDEN_NX2_TC_CHURN): read, written.
+    std::array<std::array<u32, 7>, 2> transient_gaps{};
+    u64 join_overlaps{}, joins{};
+    bool resolving_bindless{}; ///< BindlessTextureView looks at every depth header of the pool
+    void NoteTransientGap(const ImageBase& image, bool write);
+    u64 target_uploads_skipped{};
+    u64 targets_unwatched{};
+    u64 target_cpu_writes{};
+    /// Ocarina of Time's transient render targets: GPU memory of their own, never the CPU's.
+    static bool IsOotTarget(const ImageBase& image) {
+        return image.nx2_parkable && image.gpu_addr >= 0x8100000000ULL &&
+               image.gpu_addr + image.guest_size_bytes <= 0x8200000000ULL &&
+               Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::ParkTargets);
+    }
+    /// A new large image that guest memory holds nothing for: zeroes, or a depth format.
+    bool StartsEmpty(const Image& image);
+    u64 started_empty{};
+    void CollectTransientImages();
+    u64 parked_bytes{};
+    std::array<u64, 4> parked_stats{}; ///< parked, taken, dropped, not found
 
     /// Remove image views references from the cache
     void RemoveImageViewReferences(std::span<const ImageViewId> removed_views);
@@ -810,6 +954,19 @@ private:
         Image image;
     };
     std::deque<GpuSentencedImage> gpu_sentenced_images;
+
+    /// v415: images the collector deletes once their copy to the game's memory is done.
+    struct GcInFlight {
+        ImageId image_id; ///< None once the image is gone by other means
+        u64 tick;
+        u64 modification_tick;
+        u64 lru_tick;
+        Tegra::MemoryManager* memory;
+        AsyncBuffer map;
+        boost::container::small_vector<BufferImageCopy, 16> copies;
+        bool scale_tick_recent;
+    };
+    std::deque<GcInFlight> gc_in_flight;
     u64 gpu_sentenced_bytes{};
 
     /// Bytes of images per device memory block, for the collector (refreshed every 60 frames).
@@ -826,11 +983,76 @@ private:
     u64 modification_tick = 0;
     u64 frame_start_modification_tick = 0;
     u64 frame_tick = 0;
-    /// FindBindlessDepthTextures: the pool as read by the last two scans and which ids are depth.
+    u64 erased_views = 0; ///< Image views erased so far (ErasedViews)
+    u64 alias_joins = 0;     ///< Images that were given aliases so far
+    u64 detached_images = 0; ///< Images deleted or parked so far (LostViews)
+
+    /// v311: the view a color or depth buffer's registers resolved to, as long as no image came or
+    /// went. A frame changes its render targets some 150 times, to the same forty or so.
+    struct TargetMemo {
+        std::array<u32, 18> words{}; ///< The registers, the sample mode, 1 for the depth buffer
+        u64 images_serial{};
+        u64 lost_views{};
+        u64 map_serial{};
+        size_t memory_id{~size_t{0}};
+        ImageId image{};
+        ImageViewId view{}; ///< Not known yet: none
+    };
+    std::array<TargetMemo, 256> target_memos{};
+    u64 images_serial = 1;    ///< Moves when an image is registered or unregistered
+    bool find_unique = false; ///< The last FindImage had one image to choose from
+    /// The entry of `key` with its view when known, else holding `key` (its state filled in here).
+    [[nodiscard]] TargetMemo& KnownTarget(TargetMemo& key) noexcept;
+    /// Returns `view`, kept in `known` when the next lookup is sure to find the same.
+    ImageViewId KeepTarget(TargetMemo& known, ImageViewId view) noexcept;
+    /// EDEN_NX2_TARGET_MEMOS=0 turns them off.
+    [[nodiscard]] static bool TargetMemosEnabled();
+
+    /// One word per image slot, see SampledView. Never moves: images keep pointers to theirs.
+    std::vector<u32> sampled_marks = std::vector<u32>(size_t{1} << 16);
+    size_t sampled_marks_end = 0; ///< Marks from here on are clear
+    u32 last_sampled_mark = 0;
+
+    /// v308: the draw before prepared the same render targets (UpdateRenderTargets) and nothing
+    /// that matters to that happened since: no image was modified, none of theirs lost its mark.
+    [[nodiscard]] bool TargetsStillPrepared() const noexcept;
+    void NoteTargetsPrepared(bool is_clear) noexcept;
+    [[nodiscard]] u32 MarkSampled(size_t slot) noexcept;
+    u64 rt_prepared_tick = ~u64{0};
+    std::array<u32, NUM_RT + 1> rt_prepared_marks{};
+
+    static constexpr size_t MaxErasedViewIds = 1024;
+    std::vector<ImageViewId> erased_view_ids; ///< ErasedViewIds()
+    void NoteErasedView(ImageViewId id) {
+        ++erased_views;
+        if (erased_view_ids.size() < MaxErasedViewIds) {
+            erased_view_ids.push_back(id);
+        }
+    }
+
+    void LinkSampledMark(ImageId image_id) noexcept {
+        if (image_id.Value() < sampled_marks.size()) {
+            slot_images[image_id].flags.LinkMark(&sampled_marks[image_id.Value()]);
+        }
+    }
+    void ClearSampledMark(ImageId image_id) noexcept {
+        if (image_id.Value() < sampled_marks.size()) {
+            sampled_marks[image_id.Value()] = 0;
+        }
+    }
+    static constexpr size_t MaxNewImages = 512;
+    std::vector<std::pair<GPUVAddr, GPUVAddr>> new_images; ///< NewImages(), the last MaxNewImages
+    /// FindBindlessDepthTextures: the pool as last read, which ids are depth, and for how many
+    /// scans each block of ids has read the same.
     struct BindlessDepthScan {
+        static constexpr u32 BlockEntries = 128;
         std::vector<TICEntry> entries;
-        std::vector<TICEntry> previous;
-        std::vector<bool> is_depth;
+        std::vector<u8> is_depth;
+        std::vector<u32> unchanged;
+        GPUVAddr gpu_addr{};
+        size_t memory_id{};
+        u32 turn{};
+        u32 warm_scans{};
     } bindless_depth_scan;
     u64 sparse_tiles_refreshed = 0; ///< SparseTilesUnmapped images brought up to date
 
@@ -849,6 +1071,7 @@ private:
         ImageId source{};
         u64 source_tick{};
         std::optional<ImageCopy> dirty_region{};
+        u64 release_tick{}; ///< v258: idle; freed once the GPU is past this tick (0: in use)
     };
     std::vector<FeedbackShadow> feedback_shadows;
     std::optional<Region2D> feedback_draw_region;

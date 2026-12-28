@@ -105,7 +105,8 @@ public:
                          std::array<f32, 2> jitter,
                          std::array<f32, 2> motion_scale, f32 current_weight,
                          f32 kernel_scale, f32 clip_width, f32 clip_motion,
-                         f32 kernel_motion);
+                         f32 kernel_motion,
+                         std::array<f32, 2> input_extent = {});
 
     /// RCAS (temporal_sharpen.frag) of source into dst_framebuffer; sharpness in stops as
     /// FsrRcasCon takes it (0 is the strongest).
@@ -262,6 +263,7 @@ private:
     vk::ShaderModule temporal_sharpen_frag;
     vk::ShaderModule blit_color_srgb_to_linear_frag;
     vk::ShaderModule blit_color_square_frag;
+    vk::ShaderModule blit_color_scale_frag;
     vk::ShaderModule blit_color_msaa_frag;
     vk::ShaderModule blit_depth_stencil_frag;
     vk::ShaderModule blit_depth_frag;

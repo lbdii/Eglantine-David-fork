@@ -18,7 +18,7 @@
 #include "common/container/unordered_map.h"
 #include <utility>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "video_core/control/channel_state_cache.h"

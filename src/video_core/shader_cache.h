@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -145,7 +146,9 @@ protected:
     void GetGraphicsEnvironments(GraphicsEnvironments& result,
                                  const std::array<u64, NUM_PROGRAMS>& unique_hashes);
 
-    std::array<std::shared_ptr<const ShaderInfo>, NUM_PROGRAMS> shader_infos{};
+    /// v311: plain pointers, a reference count per program change was 0.8% of the GPU thread.
+    /// The lookup cache holds the programs, `retired_infos` those it dropped lately.
+    std::array<const ShaderInfo*, NUM_PROGRAMS> shader_infos{};
     bool last_shaders_valid = false;
     /// Nx2Perf MacroReadWriterSet: Tegra::g_nx2_code_epoch read before shader_infos were last
     /// resolved (0: they are not valid), and the device code range of each program (size 0: none).
@@ -162,6 +165,8 @@ private:
     /// @return Pointer to a valid shader, nullptr when nothing is found
     std::shared_ptr<const ShaderInfo> TryGet(VAddr addr) const;
 
+    [[nodiscard]] const std::shared_ptr<const ShaderInfo>* PeekResolved(
+        GPUVAddr shader_addr, size_t memory_id, u64 map_serial, u64 inv_serial) const noexcept;
     std::shared_ptr<const ShaderInfo> TryGetResolved(GPUVAddr shader_addr, size_t memory_id,
                                                     u64 map_serial, u64 inv_serial,
                                                     std::optional<VAddr>& out_cpu_addr);
@@ -210,6 +215,10 @@ private:
     /// Hash of the state task and mesh programs are translated with.
     u64 MeshStateHash() const;
 
+    /// Programs dropped from the lookup cache, which a draw being prepared may still name.
+    std::deque<std::shared_ptr<const ShaderInfo>> retired_infos;
+    static constexpr size_t MAX_RETIRED_INFOS = 1024;
+
     mutable std::mutex lookup_mutex;
     std::mutex invalidation_mutex;
 
@@ -230,7 +239,14 @@ private:
     mutable std::mutex legacy_vertex_mutex;
     std::unordered_set<u64> legacy_vertex_hashes;
 
-    static constexpr size_t ResolvedShaderCacheSize = 512;
+    static constexpr size_t ResolvedShaderCacheBits = 11;
+    static constexpr size_t ResolvedShaderCacheSize = size_t{1} << ResolvedShaderCacheBits;
+    /// v308: programs are aligned to 256 bytes or more; the shifted address used before put them
+    /// all in a few dozen slots, and most lookups went to the locked map.
+    [[nodiscard]] static size_t ResolvedSlot(GPUVAddr shader_addr, size_t memory_id) noexcept {
+        return static_cast<size_t>(((shader_addr ^ (u64{memory_id} << 48)) * 0x9e3779b97f4a7c15ULL) >>
+                                   (64 - ResolvedShaderCacheBits));
+    }
     struct ResolvedShaderCacheEntry {
         GPUVAddr shader_addr{~GPUVAddr{0}};
         size_t memory_id{~size_t{0}};

@@ -71,6 +71,7 @@
 #include "yuzu/game/menu_icons.h"
 #include "yuzu/game/search_field.h"
 #include "yuzu/main_window.h"
+#include "video_core/shader_warm/shader_warm_builder.h"
 #include "yuzu/shader_warm_dialog.h"
 #include "yuzu/util/controller_navigation.h"
 
@@ -331,7 +332,7 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
                 if (system.IsPoweredOn()) {
                     return;
                 }
-                if (!this->isActiveWindow()) {
+                if (!this->isActiveWindow() || !this->isVisible()) { // The console home has its own
                     return;
                 }
                 if (!controller_used) {
@@ -1193,6 +1194,15 @@ void GameList::LoadGameDetailsExtras(u64 program_id, const QString& path) {
             }
         }
         extras.shaders_precompiled = ShaderWarmFilesExist(program_id);
+        if (const auto summary = VideoCommon::ShaderWarm::ReadPrecompileSummary(program_id)) {
+            const auto fill = [](const auto& from) {
+                return GameDetailsExtras::Precompile{
+                    from.sets, from.done,
+                    VideoCommon::ShaderWarm::EstimatePrecompileSeconds(from.weight_left)};
+            };
+            extras.precompile_heavy = fill(summary->heavy);
+            extras.precompile_all = fill(summary->all);
+        }
         extras.custom_config = Common::FS::Exists(
             Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "custom" /
             fmt::format("{:016X}.ini", program_id));
@@ -1583,7 +1593,7 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
         MenuIcons::Make(MenuIcons::Glyph::PipelineCache), tr("Open Transferable Pipeline Cache"));
     QAction* prepare_shaders = context_menu.addAction(
         MenuIcons::Make(MenuIcons::Glyph::Sparkles),
-        has_shader_warm ? tr("Pre-compile Shaders Again") : tr("Pre-compile Shaders"));
+        tr("Pre-compile Shaders"));
     context_menu.addSeparator();
 
     QMenu* remove_menu =
@@ -1594,8 +1604,8 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     QAction* remove_cache_storage = remove_menu->addAction(tr("Remove Cache Storage"));
     remove_menu->addSeparator();
     QAction* remove_gl_shader_cache = remove_menu->addAction(tr("Remove OpenGL Pipeline Cache"));
-    QAction* remove_vk_shader_cache = remove_menu->addAction(tr("Remove Vulkan Pipeline Cache"));
-    QAction* remove_shader_cache = remove_menu->addAction(tr("Remove All Pipeline Caches"));
+    QAction* remove_vk_shader_cache = remove_menu->addAction(tr("Remove Shaders Compiled While Playing"));
+    QAction* remove_shader_cache = remove_menu->addAction(tr("Remove All Shaders (Pre-compiled Ones Too)"));
     QAction* delete_shader_warm = nullptr;
     if (has_shader_warm) {
         delete_shader_warm = remove_menu->addAction(tr("Remove Pre-compiled Shaders"));

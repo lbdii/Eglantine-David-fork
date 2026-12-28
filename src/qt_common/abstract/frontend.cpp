@@ -5,8 +5,13 @@
 
 namespace QtCommon::Frontend {
 
+std::function<bool(const QString&, const QString&, const QString&, bool, QString&)> g_picker;
+
 const QString GetOpenFileName(const QString& title, const QString& dir, const QString& filter,
                               QString* selectedFilter) {
+    if (QString chosen; g_picker && g_picker(title, dir, filter, false, chosen)) {
+        return chosen;
+    }
     return QFileDialog::getOpenFileName(rootObject, title, dir, filter, selectedFilter);
 }
 
@@ -21,6 +26,9 @@ const QString GetSaveFileName(const QString& title, const QString& dir, const QS
 }
 
 const QString GetExistingDirectory(const QString& caption, const QString& dir) {
+    if (QString chosen; g_picker && g_picker(caption, dir, {}, true, chosen)) {
+        return chosen;
+    }
     return QFileDialog::getExistingDirectory(rootObject, caption, dir);
 }
 

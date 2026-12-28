@@ -20,6 +20,7 @@
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/common/spin_lock_x64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/interface/nx2_jit_options.h"
 #include "dynarmic/ir/acc_type.h"
 
 namespace Dynarmic::Backend::X64 {
@@ -212,7 +213,7 @@ template<>
 [[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
     auto const unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
     if (unused_top_bits == 0) {
-        return r13 + vaddr;
+        return vaddr + r13; // (r13 as the base always takes a displacement byte.)
     } else if (ctx.conf.silently_mirror_fastmem) {
         if (!tmp) {
             tmp = ctx.reg_alloc.ScratchGpr(code);

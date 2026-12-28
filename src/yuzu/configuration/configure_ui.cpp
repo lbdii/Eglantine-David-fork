@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "qt_common/abstract/frontend.h"
 #include "yuzu/configuration/configure_ui.h"
 
 #include <algorithm>
@@ -403,7 +404,7 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
     // Set screenshot path to user specification.
     connect(ui->screenshot_path_button, &QToolButton::pressed, this, [this] {
         auto dir =
-            QFileDialog::getExistingDirectory(this, tr("Select Screenshots Path..."),
+            QtCommon::Frontend::GetExistingDirectory(tr("Select Screenshots Path..."),
                                               QString::fromStdString(Common::FS::GetEdenPathString(
                                                   Common::FS::EdenPath::ScreenshotsDir)));
         if (!dir.isEmpty()) {

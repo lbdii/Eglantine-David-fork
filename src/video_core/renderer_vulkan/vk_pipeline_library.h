@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -11,6 +12,7 @@
 
 #include "common/common_types.h"
 #include "common/thread_worker.h"
+#include "video_core/renderer_vulkan/vk_part_cache.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -68,7 +70,21 @@ public:
                                     VkPipelineCache pipeline_cache,
                                     const std::shared_ptr<const void>& shaders,
                                     bool cached_parts_only,
-                                    Common::ThreadWorker* part_workers = nullptr);
+                                    Common::ThreadWorker* part_workers = nullptr,
+                                    const ShaderKeys& shaders_key = {});
+
+    /// Compiles the two shader parts of `ci` without keeping them in memory: the driver's own cache
+    /// has them for Link, and so has our PartCacheFile under `shaders_key` (where there is one).
+    /// False when the pipeline can't be made from parts.
+    bool SaveParts(const VkGraphicsPipelineCreateInfo& ci, const ShaderKeys& shaders_key);
+
+    /// Set when the running title's shader parts were compiled ahead of time (SaveParts): new
+    /// pipelines are then linked from parts even where these aren't in memory yet.
+    static inline std::atomic_bool parts_compiled_ahead{false};
+
+    /// EDEN_NX2_PART_BINARIES=1 (tests): the parts through the store of pipeline binaries. AMD's
+    /// driver (2.0.424) crashed making one from its binaries, after about 150 that worked.
+    [[nodiscard]] static bool PartBinaries();
 
 private:
     /// Everything the driver reads from the create info of one part, as 32-bit words.
@@ -84,13 +100,19 @@ private:
     };
     struct Library;
 
-    /// Returns the part `part_ci` creates, compiling it if it is not cached.
+    /// Returns the part `part_ci` creates, compiling it if it is not cached. With `file_keys`, from
+    /// our PartCacheFile, or into it when it hasn't the part.
     VkPipeline GetLibrary(Key key, const VkGraphicsPipelineCreateInfo& part_ci,
                           VkPipelineCache pipeline_cache,
-                          const std::shared_ptr<const void>& shaders);
+                          const std::shared_ptr<const void>& shaders,
+                          const ShaderKeys* file_keys = nullptr, bool fragment = false);
 
     /// Returns the part if it is compiled already, else a null handle.
     VkPipeline FindLibrary(const Key& key);
+
+    /// Returns the part if the store of pipeline binaries has it, else a null handle.
+    VkPipeline LoadLibrary(const Key& key, const VkGraphicsPipelineCreateInfo& part_ci,
+                           const std::shared_ptr<const void>& shaders);
 
     const Device& device;
     std::mutex mutex;

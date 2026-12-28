@@ -11,7 +11,7 @@
 #include <glad/glad.h>
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_util.h"
 #include "video_core/renderer_opengl/gl_staging_buffer_pool.h"
 

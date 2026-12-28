@@ -169,6 +169,15 @@ add_executable(yuzu
     debugger/controller.h
 
     game/game_list.cpp game/game_list.h
+    home/fork_version.h
+    home/dialog_pages.cpp home/dialog_pages.h
+    home/french.cpp
+    home/french.h
+    home/game_bar.cpp home/game_bar.h
+    home/home_sounds.cpp home/home_sounds.h
+    home/home_menus.cpp home/home_menus.h
+    home/home_view.cpp home/home_view.h
+    home/home.qrc
     game/game_grid.cpp game/game_grid.h
 
     game/game_tree.h game/game_tree.cpp
@@ -569,3 +578,7 @@ if (TARGET nxformat::static_nozstd)
     target_compile_definitions(yuzu PRIVATE EGLANTINE_NX_TOOLS)
 endif()
 create_target_directory_groups(yuzu)
+
+if (WIN32)
+    target_link_libraries(yuzu PRIVATE winmm) # The sounds of the home screen
+endif()

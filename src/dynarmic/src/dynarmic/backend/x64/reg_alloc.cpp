@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -236,6 +237,14 @@ Xbyak::Xmm RegAlloc::UseScratchXmm(BlockOfCode& code, Argument& arg) {
     return HostLocToXmm(UseScratchImpl(code, arg.value, xmm_order));
 }
 
+bool RegAlloc::Nx2XmmDiesHere(const Argument& arg) const noexcept {
+    if (arg.value.IsImmediate()) {
+        return true;
+    }
+    const HostLoc location = *ValueLocation(arg.value.GetInst());
+    return !HostLocIsXMM(location) || LocInfo(location).IsLastUse();
+}
+
 void RegAlloc::UseScratch(BlockOfCode& code, Argument& arg, HostLoc host_loc) {
     ASSERT(!arg.allocated);
     arg.allocated = true;
@@ -291,6 +300,65 @@ HostLoc RegAlloc::UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32
     return destination_location;
 }
 
+// Eglantine v237: EDEN_JIT_REG_MOVES=1 moves a value that must leave its register (a scratch
+// copy of a value with later uses, a register an instruction needs) into a free register of the
+// same kind instead of the stack. Every scratch use of a value with later uses (a base address
+// used by several loads, an FP operand used twice) cost a store and a reload: ~11% of the host
+// instructions of Ocarina of Time's hot blocks were these stack spills and reloads.
+static bool RegMovesEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_JIT_REG_MOVES");
+        return value != nullptr && (value[0] == '1' || value[0] == '3');
+    }();
+    return enabled;
+}
+
+// v249 EDEN_JIT_REG_MOVES=3: also, when an instruction needs one fixed register (rax for lahf,
+// rcx for a shift count...) that holds a value with later uses, move that value to a free
+// register of the same kind instead of the stack. Not inside HostCall (v237 moved values there
+// too, and crashed).
+static bool FixedRegMovesEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_JIT_REG_MOVES");
+        return value != nullptr && value[0] == '3';
+    }();
+    return enabled;
+}
+
+// v237's variant (moving the value itself to another register when it must leave one) crashed
+// Ocarina of Time after its save loaded: some emitter relies on registers it did not allocate.
+// It stays behind EDEN_JIT_REG_MOVES=2 for investigation.
+static bool RegMovesToRegisterEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_JIT_REG_MOVES");
+        return value != nullptr && value[0] == '2';
+    }();
+    return enabled;
+}
+
+HostLoc RegAlloc::SelectEmptyRegister(std::bitset<32> desired_locations, HostLoc except) const noexcept {
+    HostLoc rex_choice = HostLoc::FirstSpill;
+    for (size_t i = 0; i < desired_locations.size(); ++i) {
+        const auto candidate = HostLoc(i);
+        if (!desired_locations.test(i) || candidate == except || candidate == HostLoc::RBP ||
+            (candidate >= HostLoc::R13 && candidate <= HostLoc::R15)) {
+            continue;
+        }
+        const auto& info = LocInfo(candidate);
+        if (!info.IsEmpty() || info.IsLocked()) {
+            continue;
+        }
+        if (HostLocIsGPR(candidate) && candidate >= HostLoc::R8) {
+            if (rex_choice == HostLoc::FirstSpill) {
+                rex_choice = candidate;
+            }
+            continue;
+        }
+        return candidate;
+    }
+    return rex_choice;
+}
+
 HostLoc RegAlloc::UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(code, use_value, ScratchImpl(code, desired_locations));
@@ -303,6 +371,17 @@ HostLoc RegAlloc::UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bi
         if (LocInfo(current_location).IsLastUse()) {
             LocInfo(current_location).is_set_last_use = true;
         } else {
+            // v238 EDEN_JIT_REG_MOVES=1: the value has later uses. Leave it where it is and give
+            // the caller a copy in a free register (as when the value is not in a desired
+            // register) instead of spilling it to the stack and reloading it at the next use.
+            if (RegMovesEnabled()) {
+                const HostLoc free_location = SelectEmptyRegister(desired_locations, current_location);
+                if (free_location != HostLoc::FirstSpill) {
+                    CopyToScratch(code, bit_width, free_location, current_location);
+                    LocInfo(free_location).WriteLock();
+                    return free_location;
+                }
+            }
             MoveOutOfTheWay(code, current_location);
         }
         LocInfo(current_location).WriteLock();
@@ -318,6 +397,15 @@ HostLoc RegAlloc::UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bi
 
 HostLoc RegAlloc::ScratchImpl(BlockOfCode& code, std::bitset<32> desired_locations) {
     const HostLoc location = SelectARegister(desired_locations);
+    if (FixedRegMovesEnabled() && !nx2_in_host_call && desired_locations.count() == 1 &&
+        !LocInfo(location).IsEmpty() && !LocInfo(location).IsLocked()) {
+        const auto& order = HostLocIsXMM(location) ? xmm_order : gpr_order;
+        const HostLoc free_location = SelectEmptyRegister(order, location);
+        if (free_location != HostLoc::FirstSpill &&
+            HostLocIsXMM(free_location) == HostLocIsXMM(location)) {
+            Move(code, free_location, location);
+        }
+    }
     MoveOutOfTheWay(code, location);
     LocInfo(location).WriteLock();
     return location;
@@ -331,6 +419,11 @@ void RegAlloc::HostCall(
     const std::optional<Argument::copyable_reference> arg2,
     const std::optional<Argument::copyable_reference> arg3
 ) {
+    nx2_in_host_call = true;
+    struct ResetFlag {
+        bool& flag;
+        ~ResetFlag() { flag = false; }
+    } nx2_reset_flag{nx2_in_host_call};
     constexpr size_t args_count = 4;
     constexpr std::array<HostLoc, args_count> args_hostloc = {ABI_PARAM1, ABI_PARAM2, ABI_PARAM3, ABI_PARAM4};
     const std::array<std::optional<Argument::copyable_reference>, args_count> args = {arg0, arg1, arg2, arg3};
@@ -529,6 +622,34 @@ void RegAlloc::SpillRegister(BlockOfCode& code, HostLoc loc) {
     ASSERT(HostLocIsRegister(loc) && "Only registers can be spilled");
     ASSERT(!LocInfo(loc).IsEmpty() && "There is no need to spill unoccupied registers");
     ASSERT(!LocInfo(loc).IsLocked() && "Registers that have been allocated must not be spilt");
+    if (RegMovesToRegisterEnabled()) {
+        const bool is_xmm = HostLocIsXMM(loc);
+        const std::bitset<32>& order = is_xmm ? xmm_order : gpr_order;
+        HostLoc rex_choice = HostLoc::FirstSpill;
+        for (size_t i = 0; i < order.size(); ++i) {
+            const auto candidate = HostLoc(i);
+            if (!order.test(i) || candidate == loc || candidate == HostLoc::RBP ||
+                (candidate >= HostLoc::R13 && candidate <= HostLoc::R15)) {
+                continue;
+            }
+            const auto& info = LocInfo(candidate);
+            if (!info.IsEmpty() || info.IsLocked()) {
+                continue;
+            }
+            if (!is_xmm && candidate >= HostLoc::R8) {
+                if (rex_choice == HostLoc::FirstSpill) {
+                    rex_choice = candidate;
+                }
+                continue;
+            }
+            Move(code, candidate, loc);
+            return;
+        }
+        if (rex_choice != HostLoc::FirstSpill) {
+            Move(code, rex_choice, loc);
+            return;
+        }
+    }
     auto const new_loc = FindFreeSpill(HostLocIsXMM(loc));
     Move(code, new_loc, loc);
 }
@@ -598,7 +719,7 @@ void RegAlloc::EmitMove(BlockOfCode& code, const size_t bit_width, const HostLoc
         return Xbyak::util::xword[spill_to_op_arg_helper(loc, reserved_stack_space)];
     };
     if (HostLocIsXMM(to) && HostLocIsXMM(from)) {
-        MAYBE_AVX(movaps, HostLocToXmm(to), HostLocToXmm(from));
+        code.movaps(HostLocToXmm(to), HostLocToXmm(from)); // (A byte less than vmovaps.)
     } else if (HostLocIsGPR(to) && HostLocIsGPR(from)) {
         ASSERT(bit_width != 128);
         if (bit_width == 64) {
@@ -625,7 +746,7 @@ void RegAlloc::EmitMove(BlockOfCode& code, const size_t bit_width, const HostLoc
         ASSERT(spill_addr.getBit() >= bit_width);
         switch (bit_width) {
         case 128:
-            MAYBE_AVX(movaps, HostLocToXmm(to), spill_addr);
+            code.movaps(HostLocToXmm(to), spill_addr);
             break;
         case 64:
             MAYBE_AVX(movsd, HostLocToXmm(to), spill_addr);
@@ -643,7 +764,7 @@ void RegAlloc::EmitMove(BlockOfCode& code, const size_t bit_width, const HostLoc
         ASSERT(spill_addr.getBit() >= bit_width);
         switch (bit_width) {
         case 128:
-            MAYBE_AVX(movaps, spill_addr, HostLocToXmm(from));
+            code.movaps(spill_addr, HostLocToXmm(from));
             break;
         case 64:
             MAYBE_AVX(movsd, spill_addr, HostLocToXmm(from));

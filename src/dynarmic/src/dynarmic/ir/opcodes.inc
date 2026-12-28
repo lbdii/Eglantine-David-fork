@@ -723,6 +723,18 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
 A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
 A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
 A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
+// Eglantine: native LSE atomics (one host locked instruction, the block continues)
+A64OPC(AtomicCAS32,                                         U32,            U64,            U64,            U32,            U32             )
+A64OPC(AtomicCAS64,                                         U64,            U64,            U64,            U64,            U64             )
+A64OPC(AtomicRMW32,                                         U32,            U64,            U64,            U32,            U8              )
+A64OPC(AtomicRMW64,                                         U64,            U64,            U64,            U64,            U8              )
+// Eglantine v304 (ir/nx2_late_passes.cpp, x64 only): a compare and what reads its flags in one
+// instruction. Select: value if true, value if false, compared values. Compare: for the terminal.
+// Step: a compare before it that settles the branch when its condition fails (ccmp).
+A64OPC(Nx2Select32,                                         U32,            U32,            U32,            Opaque,         Opaque          )
+A64OPC(Nx2Select64,                                         U64,            U64,            U64,            Opaque,         Opaque          )
+A64OPC(Nx2Compare,                                          Void,           Opaque,         Opaque                                          )
+A64OPC(Nx2Step,                                             Void,           Opaque,         Opaque                                          )
 
 // Remember to update:
 // - a32_emit_x64.cpp

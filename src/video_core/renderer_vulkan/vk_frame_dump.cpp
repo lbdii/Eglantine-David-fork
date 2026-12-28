@@ -251,6 +251,7 @@ FrameDump::FrameDump(const Device& device_, MemoryAllocator& memory_allocator_,
     }
     const char* const sampled_value = std::getenv("EDEN_NX2_FRAME_DUMP_SAMPLED");
     directory = dir;
+    base_directory = directory;
     start = std::chrono::steady_clock::now();
     const char* const at = std::getenv("EDEN_NX2_FRAME_DUMP_AT");
     const std::string_view value = at ? at : "60";
@@ -288,7 +289,12 @@ void FrameDump::Arm(std::filesystem::path directory_, bool sampled, bool buffers
     directory = std::move(directory_);
     sampled_max_bytes = sampled_max_bytes_;
     sampled_tics = std::move(sampled_tics_);
+    ResetCaptureState();
+}
+
+void FrameDump::ResetCaptureState() {
     truncated = false;
+    frame_in_capture = 0;
     recorded_bytes = 0;
     written_bytes = 0;
     sequence = 0;
@@ -832,6 +838,16 @@ bool FrameDump::Record(const Target& target, std::string name, std::string tags)
                                            target.height, target.depth, target.gpu_addr)
                              : fmt::format("_{}_{}x{}_{:x}", target.format, target.width,
                                            target.height, target.gpu_addr);
+    if (VideoCore::Nx2Debug::g_capture_frames > 1) {
+        const auto& only = VideoCore::Nx2Debug::g_capture_only;
+        if (!only.empty() && std::ranges::none_of(only, [&](const std::string& part) {
+                return name.find(part) != std::string::npos;
+            })) {
+            return false;
+        }
+        name = fmt::format("f{:03}_{}", frame_in_capture, name);
+        tags += fmt::format(R"(,"in_capture":{})", frame_in_capture);
+    }
     if (target.msaa) {
         Enqueue({.tags = fmt::format(R"({{"name":"{}",{},"skipped":"msaa"}})", name, tags)});
         return false;
@@ -938,7 +954,8 @@ bool FrameDump::RecordBuffer(VkBuffer source, u32 offset, u32 size, std::string 
 }
 
 void FrameDump::DrainIfFull() {
-    if (pending_bytes >= STAGING_BUDGET) {
+    if (pending_bytes >=
+        STAGING_BUDGET * (VideoCore::Nx2Debug::g_capture_frames > 1 ? 8 : 1)) {
         Drain();
     }
 }
@@ -1121,6 +1138,17 @@ void FrameDump::WriteFile(const std::string& name, std::span<const u8> data) {
 void FrameDump::TickFrame() {
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (schedule.Capturing() &&
+        ++frame_in_capture < VideoCore::Nx2Debug::g_capture_frames.load()) {
+        EndPass();
+        DrainIfFull();
+        pass_index = draws = dispatches = sequence = 0;
+        dispatch_sampled.clear();
+        seen_buffers.clear();
+        seen_host_buffers.clear();
+        seen_vertex_inputs.clear();
+        return;
+    }
     switch (schedule.Tick(elapsed)) {
     case FrameDumpSchedule::Step::None:
         return;
@@ -1131,9 +1159,20 @@ void FrameDump::TickFrame() {
                                      dispatches),
                  .summary = true,
                  .truncated = truncated});
+        if (schedule.FileTriggered() && schedule.CaptureId() == 0) {
+            // Pokemon Z-A debugging: capture again each time capture.now is created.
+            schedule.Rearm();
+        }
         return;
     case FrameDumpSchedule::Step::Start:
         break;
+    }
+    if (schedule.FileTriggered() && schedule.CaptureId() == 0 && !base_directory.empty()) {
+        StopWriter();
+        ResetCaptureState();
+        std::error_code remove_error;
+        std::filesystem::remove(base_directory / "capture.now", remove_error);
+        directory = base_directory / fmt::format("cap_{}", schedule.Frame());
     }
     std::error_code error;
     std::filesystem::create_directories(directory, error);

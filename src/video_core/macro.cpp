@@ -24,7 +24,7 @@
 #include "video_core/macro_turing_jit.h"
 #endif
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/scope_exit.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -38,7 +38,7 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/macro.h"
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_field.h"
 #include "common/logging.h"
 #include "video_core/engines/maxwell_3d.h"

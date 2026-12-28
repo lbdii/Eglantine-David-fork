@@ -7,6 +7,12 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_like_ocarina.h"
+#include "common/nx2_fast_titles.h"
+#include <cstring>
+#include <chrono>
+#include <unordered_map>
+#include <map>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -15,10 +21,12 @@
 #include <vector>
 
 #include "common/game_ids.h"
+#include "common/nx2_sched_trace.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/memory.h"
+#include "video_core/nx2_list_budget.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/control/channel_state.h"
@@ -29,6 +37,7 @@
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_list_miss.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -83,7 +92,7 @@ void DmaPusher::DispatchCalls() {
                 gpu->FlushCommands();
                 gpu->OnCommandListEnd();
             },
-            VideoCommon::GpuSplit::Effect::None);
+            VideoCommon::GpuSplit::Effect::None, VideoCommon::GpuSplit::ThunkRender);
         split.Publish();
         return;
     }
@@ -108,14 +117,19 @@ bool DmaPusher::Step() {
     // are written and the memory not yet reused: copy them here. EDEN_NX2_RESNAPSHOT=0: off.
     if (ResnapshotEnabled() && suspensions.load(std::memory_order_relaxed) != suspensions_before) {
         const u64 now = suspensions.load(std::memory_order_acquire);
+        // The entries parsed already are not read again (the words of the first list were copied
+        // whole at every resume, while the back ran dry).
+        size_t parsed = dma_pushbuffer_subindex;
         for (CommandList& list : dma_pushbuffer) {
             if (!list.submitted_offsets.empty()) {
-                RefreshSnapshot(list, now);
+                RefreshSnapshot(list, now, parsed);
             }
+            parsed = 0;
         }
     }
 
     CommandList& command_list = dma_pushbuffer.front();
+    parsed_guest_frame = command_list.guest_frame;
 
     const size_t prefetch_size = command_list.prefetch_command_list.size();
     const size_t command_list_size = command_list.command_lists.size();
@@ -166,6 +180,14 @@ bool DmaPusher::Step() {
             const auto engine = subchannel_type[dma_state.subchannel];
             const bool kepler_payload = engine == Engines::EngineTypes::KeplerCompute && dma_state.method == ComputeInline && dma_state.non_incrementing;
             const bool macro_payload = engine == Engines::EngineTypes::Maxwell3D && dma_state.method >= MacroRegistersStart;
+            if (engine == Engines::EngineTypes::KeplerCompute &&
+                dma_state.method >= MacroRegistersStart && header.size == 3 &&
+                dma_state.method_count == 3 && command_resume_offset == 0 &&
+                !dma_state.non_incrementing && VideoCommon::GpuSplit::Get().Active() &&
+                static_cast<Engines::KeplerCompute*>(subchannels[dma_state.subchannel])
+                    ->FrontTakeIndirectGrid(dma_state.method, dma_state.dma_get)) {
+                skip_record_read = true;
+            }
             if (kepler_payload || macro_payload) {
                 const size_t words = std::min<size_t>(dma_state.method_count, header.size);
                 auto* const engine_state = subchannels[dma_state.subchannel];
@@ -176,13 +198,27 @@ bool DmaPusher::Step() {
                         ->FrontTakeIndirectRecord(dma_state.method, dma_state.dma_get)) {
                     skip_record_read = true;
                 }
+                // This build: OoT's DrawArrays(count, first) macro, both words GPU-written.
+                if (macro_payload && words == 2 && header.size == 2 &&
+                    dma_state.method_count == 2 && command_resume_offset == 0 &&
+                    !dma_state.non_incrementing && VideoCommon::GpuSplit::Get().Active() &&
+                    IsGpuWrittenCommands(dma_state.dma_get, 2 * sizeof(u32)) &&
+                    static_cast<Engines::Maxwell3D*>(engine_state)
+                        ->FrontTakeIndirectArrays(dma_state.method, dma_state.dma_get)) {
+                    skip_record_read = true;
+                }
                 if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
                     const bool front_3d_macro =
                         macro_payload && split.FrontMacros() &&
                         static_cast<Engines::Maxwell3D*>(engine_state)
                             ->GetNativeMacroEngine()
                             .native_turing;
-                    if (!front_3d_macro) {
+                    // Native compute launches from QMDs and never asks where its inline data came
+                    // from (current_dirty): v324, 1.5% of the back for OoT's uploads.
+                    const bool native_compute =
+                        kepler_payload &&
+                        static_cast<Engines::KeplerCompute*>(engine_state)->IsNativeMode();
+                    if (!front_3d_macro && !native_compute) {
                         // The caches behind IsMemoryDirty belong to the split's back thread.
                         split.Defer(
                             [engine_state, memory = &memory_manager,
@@ -349,7 +385,28 @@ bool DmaPusher::Step() {
                 }
             }
         }
-        if (submitted) {
+        // v322: an entry within one page no GPU work wrote is parsed where it is: the lists of a
+        // suspended channel, and every list of Ocarina of Time (thousands of short entries a frame).
+        const CommandHeader* in_place = nullptr;
+        if (front_lean && !submitted && !use_safe && !skip_record_read && !gpu_written &&
+            g_nx2_ampere.load(std::memory_order_relaxed)) {
+            const GPUVAddr page = dma_state.dma_get & ~GPUVAddr{0xfff};
+            if (page == written_gpu_page && written_host_page != nullptr &&
+                dma_state.dma_get + size_t{header.size} * sizeof(u32) <= page + 0x1000) {
+                in_place = reinterpret_cast<const CommandHeader*>(written_host_page +
+                                                                  (dma_state.dma_get & 0xfff));
+            }
+        }
+        if (in_place != nullptr) {
+            const std::span<const CommandHeader> commands{in_place, header.size};
+            if (command_resume_offset == 0) {
+                RecordParsedEntry(header, commands);
+            }
+            command_resume_offset +=
+                ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset,
+                                dispatch_program_id == Common::GameIds::OcarinaOfTimeProgramId ||
+                                    Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::ListsInPlace));
+        } else if (submitted) {
             const std::span<const CommandHeader> commands{
                 command_list.submitted_words.data() +
                     command_list.submitted_offsets[dma_pushbuffer_subindex],
@@ -371,8 +428,22 @@ bool DmaPusher::Step() {
             RecordParsedEntry(header, commands);
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
-        } else if (ReadGpuWrittenCommands(dma_state.dma_get, static_cast<u32>(header.size))) {
+        } else if (Nx2SpeculateList(dma_state.dma_get, static_cast<u32>(header.size))) {
             const std::span<const CommandHeader> commands{command_headers.data(), header.size};
+            RecordParsedEntry(header, commands);
+            command_resume_offset +=
+                ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
+        } else if (ReadGpuWrittenCommands(dma_state.dma_get, static_cast<u32>(header.size))) {
+            if (subchannels[dma_state.subchannel] && dma_state.method_count &&
+                subchannel_type[dma_state.subchannel] == Engines::EngineTypes::KeplerCompute &&
+                dma_state.method >= 0xe00) {
+                Engines::g_cmacro_gpu_list.store(true, std::memory_order_relaxed);
+            }
+            const std::span<const CommandHeader> commands{command_headers.data(), header.size};
+            if (!list_words_late) {
+                Nx2NoteSpeculatedList(dma_state.dma_get, commands);
+            }
+            Nx2NoteGpuWrittenList(dma_state.dma_get, commands);
             RecordParsedEntry(header, commands);
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
@@ -985,10 +1056,28 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
     }
 }
 
-void DmaPusher::RefreshSnapshot(CommandList& list, u64 now) {
+bool DmaPusher::ResnapshotEnabled() {
+    static const char* const value = std::getenv("EDEN_NX2_RESNAPSHOT");
+    if (value != nullptr) {
+        return value[0] != '0';
+    }
+    return !Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::NoResnapshot);
+}
+
+void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first) {
     list.snapshot_suspensions = now;
-    for (size_t i = 0; i < list.command_lists.size() && i < list.submitted_offsets.size(); ++i) {
+    const u64 start = Common::Nx2SchedTrace::On() ? Common::Nx2SchedTrace::Now() : 0;
+    u64 copied = 0;
+    SCOPE_EXIT {
+        if (start != 0) [[unlikely]] {
+            Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::Refresh, copied,
+                                           Common::Nx2SchedTrace::Now() - start);
+        }
+    };
+    for (size_t i = first; i < list.command_lists.size() && i < list.submitted_offsets.size();
+         ++i) {
         const CommandListHeader& entry = list.command_lists[i];
+        copied += entry.size;
         const u32 offset = list.submitted_offsets[i];
         if (offset + entry.size > list.submitted_words.size()) {
             continue;
@@ -1027,6 +1116,7 @@ bool DmaPusher::IsGpuWrittenCommandsFront(GPUVAddr address, size_t size) {
     for (GPUVAddr page = address & ~GPUVAddr{0xfff}; page < address + size; page += 0x1000) {
         if (page != written_gpu_page || serial != written_map_serial) {
             written_device_page = memory_manager.GpuToCpuAddress(page);
+            written_host_page = std::as_const(memory_manager).GetSpan(page, 0x1000);
             written_gpu_page = page;
             written_map_serial = serial;
         }
@@ -1049,6 +1139,256 @@ bool DmaPusher::IsGpuWrittenCommands(GPUVAddr address, size_t size) {
         }
     }
     return false;
+}
+
+// EDEN_NX2_LIST_SPECULATE=<n> (Mario Kart World, experimental): a command list GPU work writes
+// is parsed from the copy read the last time at its address, without waiting for that work, n-1
+// times out of n; the n-th read waits and refreshes the copy. 99.4% of these lists read the same
+// words as the time before; the refreshes count how often the copy had gone stale.
+namespace {
+struct ListSpeculation {
+    struct Entry {
+        std::vector<u32> words;
+        u32 uses{};
+        u32 stable{}; ///< Refreshes in a row that found the same words.
+        std::chrono::steady_clock::time_point read{}; ///< When `words` was read.
+    };
+    std::unordered_map<GPUVAddr, Entry> lists;
+    u64 speculated{}, refreshed{}, stale{};
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    static u32 Every() {
+        static const u32 every = [] {
+            const char* value = std::getenv("EDEN_NX2_LIST_SPECULATE");
+            return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
+        }();
+        return every;
+    }
+    void Report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::seconds(10)) {
+            return;
+        }
+        last = now;
+        LOG_INFO(HW_GPU,
+                 "List speculation: {} lists parsed without waiting, {} refreshed, {} of those "
+                 "had changed",
+                 speculated, refreshed, stale);
+    }
+};
+ListSpeculation g_list_speculation;
+} // Anonymous namespace
+
+namespace {
+// This build, Ocarina of Time: its lists change about one time in ten, and a stale one flickers.
+// A list is parsed from its copy only after EDEN_NX2_OOT_LIST_STABLE (default 3) refreshes in a
+// row found the same words, and refreshed every EDEN_NX2_OOT_LIST_EVERY (default 4) reads.
+bool OcarinaLists() {
+    return Settings::GetCurrentProgramID() == Common::GameIds::OcarinaOfTimeProgramId;
+}
+u32 OcarinaListEnv(const char* name, u32 fallback) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : fallback;
+}
+} // Anonymous namespace
+
+bool DmaPusher::Nx2SpeculateList(GPUVAddr address, u32 count) {
+    static const u32 oot_every = OcarinaListEnv("EDEN_NX2_OOT_LIST_EVERY", 4);
+    static const u32 oot_stable = OcarinaListEnv("EDEN_NX2_OOT_LIST_STABLE", 3);
+    const bool ocarina = OcarinaLists();
+    const u32 every = ocarina ? oot_every : ListSpeculation::Every();
+    const u32 min_stable = ocarina ? oot_stable : 0;
+    if (every <= 1 || count == 0 ||
+        !Common::Nx2Fast::ForTitle(Common::Nx2Fast::ListSpeculate)) {
+        return false;
+    }
+    auto& spec = g_list_speculation;
+    const auto it = spec.lists.find(address);
+    if (it == spec.lists.end() || it->second.words.size() != count ||
+        it->second.stable < min_stable) {
+        return false;
+    }
+    // Debug knob 2 (debug_knobs 4): every list waits, to tell what a former one draws.
+    if (Settings::GetDebugKnobAt(2)) {
+        return false;
+    }
+    // v532: Mario Kart World draws its grass twice from one count: its depth, then its colour.
+    // Refreshed every 8th read, a count that had changed was a former one for the depth and the new
+    // one for the colour, every 4th frame: the blades in between stayed black. All the reads of a
+    // frame agree now: every one of them waits, or none does; and a list seen to change waits in
+    // every frame until it has settled. v533: Ocarina of Time too.
+    // EDEN_NX2_LIST_PHASE=0: every n-th read, as before.
+    static const bool by_frame = [] {
+        const char* value = std::getenv("EDEN_NX2_LIST_PHASE");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (by_frame) {
+        static const u32 settled = OcarinaListEnv("EDEN_NX2_LIST_STABLE", 2);
+        const u64 period = ocarina ? every : (std::max)(every / 2, 2U);
+        if (it->second.stable < (ocarina ? min_stable : settled) ||
+            (parsed_guest_frame + (address >> 16)) % period == 0) {
+            return false;
+        }
+    } else if (++it->second.uses >= every) {
+        return false;
+    }
+    // Only lists on pages GPU work wrote come here (the caller checked the others).
+    bool gpu_written = false;
+    for (GPUVAddr page = address & ~GPUVAddr{0xfff}; page < address + u64{count} * 4;
+         page += 0x1000) {
+        if (const auto device = memory_manager.GpuToCpuAddress(page);
+            device && Tegra::Nx2IsGpuWritten(*device)) {
+            gpu_written = true;
+        }
+    }
+    if (!gpu_written) {
+        return false;
+    }
+    command_headers.resize_destructive(count);
+    std::memcpy(command_headers.data(), it->second.words.data(), size_t{count} * sizeof(u32));
+    ++spec.speculated;
+    spec.Report();
+    return true;
+}
+
+void DmaPusher::Nx2NoteSpeculatedList(GPUVAddr address, std::span<const CommandHeader> words) {
+    if (ListSpeculation::Every() <= 1 && !OcarinaLists()) {
+        return;
+    }
+    auto& spec = g_list_speculation;
+    if (spec.lists.size() > 4096) {
+        spec.lists.clear();
+    }
+    auto& entry = spec.lists[address];
+    bool same = false;
+    if (entry.words.size() == words.size()) {
+        ++spec.refreshed;
+        same = true;
+        for (size_t i = 0; i < words.size(); ++i) {
+            if (entry.words[i] != words[i].argument) {
+                ++spec.stale;
+                same = false;
+                break;
+            }
+        }
+    }
+    entry.stable = same ? entry.stable + 1 : 0;
+    entry.words.resize(words.size());
+    for (size_t i = 0; i < words.size(); ++i) {
+        entry.words[i] = words[i].argument;
+    }
+    entry.uses = 0;
+    entry.read = std::chrono::steady_clock::now();
+    spec.Report();
+}
+
+// EDEN_NX2_LIST_DIFF=1 (Mario Kart World): what changes in the command lists GPU work writes,
+// word by word against the previous contents at the same address, by the method each word feeds.
+void DmaPusher::Nx2NoteGpuWrittenList(GPUVAddr address, std::span<const CommandHeader> words) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_LIST_DIFF");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    struct Stats {
+        std::unordered_map<GPUVAddr, std::vector<u32>> previous;
+        std::map<u32, u64> changed;   // (subchannel << 16 | method) or 0xffffffff for headers
+        std::map<u32, u64> present;   // the same, every word
+        std::map<u32, u64> sizes;
+        u64 lists{}, same_lists{}, header_changes{}, dumped{};
+        std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    };
+    static Stats stats;
+    ++stats.lists;
+    ++stats.sizes[static_cast<u32>(words.size())];
+    std::vector<u32> keys(words.size(), 0xffffffffU);
+    for (size_t i = 0; i < words.size();) {
+        const u32 h = words[i].argument;
+        const u32 mode = h >> 29;
+        const u32 method = h & 0x1fff;
+        const u32 subchannel = (h >> 13) & 7;
+        if (mode == 4) { // immediate: the header carries the data
+            keys[i] = (subchannel << 16) | method | 0x8000;
+            ++i;
+            continue;
+        }
+        const u32 count = (h >> 16) & 0x1fff;
+        ++i;
+        for (u32 k = 0; k < count && i < words.size(); ++k, ++i) {
+            const u32 m = mode == 1 ? method + k : mode == 5 ? method + (k == 0 ? 0 : 1) : method;
+            keys[i] = (subchannel << 16) | (m & 0x1fff);
+        }
+    }
+    auto& previous = stats.previous[address];
+    const bool comparable = previous.size() == words.size();
+    bool any = false;
+    for (size_t i = 0; i < words.size(); ++i) {
+        ++stats.present[keys[i]];
+        if (comparable && previous[i] != words[i].argument) {
+            any = true;
+            ++stats.changed[keys[i]];
+            if (keys[i] == 0xffffffffU) {
+                ++stats.header_changes;
+            }
+        }
+    }
+    if (comparable && !any) {
+        ++stats.same_lists;
+    }
+    static std::map<size_t, u32> dumped_sizes;
+    static std::map<size_t, u32> dumped_changed;
+    if (dumped_sizes[words.size()]++ < 3 || (any && dumped_changed[words.size()]++ < 3)) {
+        std::string text;
+        for (size_t i = 0; i < words.size() && i < 40; ++i) {
+            text += fmt::format(" {:08x}", words[i].argument);
+        }
+        const auto engine = subchannel_type[dma_state.subchannel];
+        LOG_INFO(HW_GPU,
+                 "GPU-written list {:#x} ({} words), pending method {:#x} x{} sc{} engine {} "
+                 "non-incr {} changed vs last {}:{}",
+                 address, words.size(), dma_state.method, dma_state.method_count,
+                 dma_state.subchannel, static_cast<u32>(engine), dma_state.non_incrementing,
+                 comparable && !(comparable && std::equal(previous.begin(), previous.end(),
+                                                          words.begin(), [](u32 a, const CommandHeader& b) {
+                                                              return a == b.argument;
+                                                          })),
+                 text);
+    }
+    previous.assign(words.size(), 0);
+    for (size_t i = 0; i < words.size(); ++i) {
+        previous[i] = words[i].argument;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - stats.last < std::chrono::seconds(10)) {
+        return;
+    }
+    stats.last = now;
+    std::vector<std::pair<u32, u64>> top(stats.changed.begin(), stats.changed.end());
+    std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    std::string changed;
+    for (size_t i = 0; i < top.size() && i < 16; ++i) {
+        changed += top[i].first == 0xffffffffU
+                       ? fmt::format(" header x{} (of {})", top[i].second,
+                                     stats.present[top[i].first])
+                       : fmt::format(" sc{} {:#x}{} x{} (of {})", (top[i].first >> 16) & 7,
+                                     top[i].first & 0x1fff,
+                                     (top[i].first & 0x8000) ? "i" : "", top[i].second,
+                                     stats.present[top[i].first]);
+    }
+    std::vector<std::pair<u32, u64>> sizes(stats.sizes.begin(), stats.sizes.end());
+    std::sort(sizes.begin(), sizes.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    std::string size_text;
+    for (size_t i = 0; i < sizes.size() && i < 8; ++i) {
+        size_text += fmt::format(" {}w x{}", sizes[i].first, sizes[i].second);
+    }
+    LOG_INFO(HW_GPU,
+             "GPU-written lists: {} read, {} identical to the last at their address, {} addresses; "
+             "sizes:{} | changed words by method:{}",
+             stats.lists, stats.same_lists, stats.previous.size(), size_text, changed);
+    if (stats.previous.size() > 4096) {
+        stats.previous.clear();
+    }
 }
 
 bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count) {
@@ -1077,11 +1417,23 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count) {
     }
     auto& split = VideoCommon::GpuSplit::Get();
     if (split.Active()) {
+        VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::ListWriters};
         split.WaitForWriters();
     }
     bool past_sync = !split.Active();
     using GpuWrittenList = VideoCore::RasterizerInterface::GpuWrittenList;
     command_headers.resize_destructive(count);
+    // The words read here a moment ago, in case the GPU is late (nx2_list_budget.h).
+    const std::vector<u32>* last_words = nullptr;
+    if (VideoCommon::Nx2ListBudget::BudgetNs() != 0 && OcarinaLists()) {
+        const auto it = g_list_speculation.lists.find(address);
+        if (it != g_list_speculation.lists.end() && it->second.words.size() == count &&
+            std::chrono::steady_clock::now() - it->second.read < std::chrono::milliseconds{250}) {
+            last_words = &it->second.words;
+        }
+    }
+    VideoCommon::Nx2ListBudget::g_state.allowed = last_words != nullptr;
+    list_words_late = false;
     u8* const out = reinterpret_cast<u8*>(command_headers.data());
     for (GPUVAddr chunk = address; chunk < end;) {
         const GPUVAddr chunk_end = (std::min)(end, (chunk & ~GPUVAddr{0xfff}) + 0x1000);
@@ -1094,12 +1446,31 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count) {
         if (Tegra::Nx2IsGpuWritten(*device)) {
             where = rasterizer->ReadGpuWrittenCommandList(*device, part, past_sync);
             if (where == GpuWrittenList::NeedsSync) {
-                split.WaitForSync();
+                {
+                    VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::ListSync};
+                    split.WaitForSync();
+                }
                 past_sync = true;
                 where = rasterizer->ReadGpuWrittenCommandList(*device, part, true);
             }
         }
-        if (where == GpuWrittenList::Unknown) {
+        if (where == GpuWrittenList::Late && last_words != nullptr) {
+            std::memcpy(out, last_words->data(), size_t{count} * sizeof(u32));
+            list_words_late = true;
+            // Better than former counts: the host GPU reads this one when it draws. Not for every
+            // such draw (EDEN_NX2_INDIRECT_TASK): most are empty, and the CPU skips those.
+            auto* const engine = subchannels[dma_state.subchannel];
+            if (count == 2 && dma_state.method_count == 2 && command_resume_offset == 0 &&
+                !dma_state.non_incrementing && split.Active() && engine != nullptr &&
+                subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D &&
+                dma_state.method >= MacroRegistersStart &&
+                static_cast<Engines::Maxwell3D*>(engine)->FrontTakeIndirectArrays(
+                    dma_state.method, dma_state.dma_get, true)) {
+                ++VideoCommon::Nx2ListBudget::g_state.indirect;
+            }
+            return true;
+        }
+        if (where == GpuWrittenList::Unknown || where == GpuWrittenList::Late) {
             return false;
         }
         if (where == GpuWrittenList::Synced) {
@@ -1122,11 +1493,38 @@ void DmaPusher::FlushGpuWrittenCommands(GPUVAddr address, size_t size) {
     // The caches belong to the split's back: it first runs what the front queued (the dispatch
     // that writes these words among it). The whole pages are flushed: their next lists read
     // guest memory until GPU work writes them again.
+    static const bool miss_log = [] {
+        const char* value = std::getenv("EDEN_NX2_LIST_MISS_LOG");
+        return value != nullptr && value[0] == '1';
+    }();
+    const auto flush_begin = std::chrono::steady_clock::now();
+    bool flushed = false;
+    SCOPE_EXIT {
+        if (!miss_log) {
+            return;
+        }
+        static u64 calls{}, flushes{}, ns{};
+        static auto last = std::chrono::steady_clock::now();
+        ++calls;
+        flushes += flushed;
+        ns += static_cast<u64>((std::chrono::steady_clock::now() - flush_begin).count());
+        if (std::chrono::steady_clock::now() - last > std::chrono::seconds{10}) {
+            last = std::chrono::steady_clock::now();
+            auto& miss = VideoCommon::g_nx2_list_miss;
+            LOG_INFO(HW_GPU,
+                     "GPU-written list flushes (10 s): {} lists, {} flushed, {:.1f} ms; copy "
+                     "misses: {} unseen pages, {} no copy, {} stale copy, {} outside the copy",
+                     calls, flushes, ns / 1e6, miss[0].exchange(0), miss[1].exchange(0),
+                     miss[2].exchange(0), miss[3].exchange(0));
+            calls = flushes = ns = 0;
+        }
+    };
     VideoCommon::GpuSplit::Get().Drain(VideoCommon::DrainSite::ListFlush);
     const GPUVAddr first_page = address & ~GPUVAddr{0xfff};
     const GPUVAddr end_page = (address + size + 0xfff) & ~GPUVAddr{0xfff};
     if (memory_manager.IsMemoryDirty(first_page, end_page - first_page,
                                      VideoCommon::CacheType::BufferCache)) {
+        flushed = true;
         // The download records into the Vulkan scheduler, which the split's back owns: a drained
         // back still submits from its idle hook, so the front must not flush these pages itself.
         VideoCommon::GpuSplit::Get().Run(

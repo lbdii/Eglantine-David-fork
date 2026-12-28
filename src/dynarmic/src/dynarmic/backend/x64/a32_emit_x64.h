@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -60,6 +61,10 @@ public:
 
     void ClearCache() override;
 
+    CodePtr Nx2ExitStub(const IR::LocationDescriptor&) override {
+        return nullptr; // (Compact links: A64 only.)
+    }
+
     [[nodiscard]] int InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges);
 
 //protected:
@@ -102,6 +107,8 @@ public:
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
     void AddFastmemPatch(CodePtr location, CodePtr resume_location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
     FakeCall FastmemCallback(u64 rip);
+    void Nx2EmitFoldedFault(A32EmitContext& ctx, IR::Inst* inst, CodePtr location, void (*callback)(), Xbyak::Reg64 vaddr, s32 disp, const DoNotFastmemMarker& marker, Xbyak::Label* end, const std::function<void()>& after = {});
+    void Nx2EmitXmmFault(A32EmitContext& ctx, IR::Inst* inst, bool is_write, size_t bitsize, Xbyak::Xmm value, Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const std::optional<DoNotFastmemMarker>& marker, Xbyak::Label* abort, Xbyak::Label* end);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

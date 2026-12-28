@@ -6,7 +6,7 @@
 
 #include <list>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include <ranges>
 
 #include "video_core/renderer_vulkan/present/smaa.h"

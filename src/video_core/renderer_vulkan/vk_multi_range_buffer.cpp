@@ -153,21 +153,10 @@ SparseBuffer MultiRangeBufferCache::CreateSparse(const Device& device, Scheduler
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
-    const VkFenceCreateInfo fence_ci{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-    };
-    vk::Fence fence = device.GetLogical().CreateFence(fence_ci);
-    VkResult bind_result = VK_ERROR_UNKNOWN;
-    {
-        std::scoped_lock lock{scheduler.submit_mutex};
-        bind_result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
-    }
+    const VkResult bind_result = scheduler.BindSparse(bind_info);
     if (bind_result != VK_SUCCESS) {
         return SparseBuffer{};
     }
-    fence.Wait();
     return handle;
 }
 

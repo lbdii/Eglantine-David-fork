@@ -63,13 +63,16 @@ public:
     }
     template <typename Read, typename Release, typename Dispatch>
     std::string_view Signal(Address address, Word argument, Read read, Release release, Dispatch dispatch) {
-        struct Pending { Address address; Word action; Word count; };
         std::string_view error;
-        std::array<Pending, 256> pending;
+        // 6 KiB: in the table, not on the stack of a call per dispatch (its pages were probed each
+        // time). Nothing Signal calls signals again.
+        auto& pending = table->pending;
         if (!nx2_perf || VideoCommon::Nx2Perf::Verify()) pending = {};
         std::size_t count = 1;
         pending[0] = {address, argument & 15, ((argument >> 14) & 0x3ff) + 1};
         static constexpr bool cache_states = true;
+        auto& states = table->states;
+        auto& state_cache = table->state_cache;
         for (std::size_t i = 0; i < count; ++i) {
             const auto request = pending[i];
             auto& cached = state_cache[(request.address >> 8) % state_cache.size()];
@@ -169,13 +172,31 @@ private:
     // One table for every channel: a QMD's dependency counter is state of the QMD itself, and
     // title 1 schedules a QMD on one channel while another decrements it (a decrement that
     // arrived first was kept by the other channel's scheduler and the QMD never launched).
-    static inline std::unordered_map<Address, State> states;
+
     // No default member initializers: clang rejects using them (fill({})) inside the class.
     // Value-initialization ({}) zeroes both members.
     struct CachedState {
         Address address;
         State* state;
     };
-    static inline std::array<CachedState, 64> state_cache{};
+    struct Pending { Address address; Word action; Word count; };
+    struct Table {
+        std::array<Pending, 256> pending{};
+        std::unordered_map<Address, State> states;
+        std::array<CachedState, 64> state_cache{};
+    };
+    static Table& SharedTable() {
+        static Table table;
+        return table;
+    }
+    static Table& ShadowTable() {
+        static Table table;
+        return table;
+    }
+    Table* table = &SharedTable();
+public:
+    // The split front's prediction runs its own copy of the dependency state: sharing the back's
+    // table would complete QMDs (and drop their releases) before the back runs them.
+    void UseShadowTable() { table = &ShadowTable(); }
 };
 } // namespace Tegra

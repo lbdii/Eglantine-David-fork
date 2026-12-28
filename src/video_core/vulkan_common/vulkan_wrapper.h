@@ -22,6 +22,7 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "video_core/vulkan_common/nx2_gpu_events.h"
 #include "video_core/vulkan_common/vulkan.h"
 
 #ifdef _MSC_VER
@@ -361,8 +362,14 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkGetMemoryWin32HandleKHR vkGetMemoryWin32HandleKHR{};
 #endif
     PFN_vkGetPipelineExecutablePropertiesKHR vkGetPipelineExecutablePropertiesKHR{};
+    PFN_vkGetPipelineKeyKHR vkGetPipelineKeyKHR{};
+    PFN_vkCreatePipelineBinariesKHR vkCreatePipelineBinariesKHR{};
+    PFN_vkDestroyPipelineBinaryKHR vkDestroyPipelineBinaryKHR{};
+    PFN_vkGetPipelineBinaryDataKHR vkGetPipelineBinaryDataKHR{};
+    PFN_vkReleaseCapturedPipelineDataKHR vkReleaseCapturedPipelineDataKHR{};
     PFN_vkGetPipelineExecutableStatisticsKHR vkGetPipelineExecutableStatisticsKHR{};
     PFN_vkGetQueryPoolResults vkGetQueryPoolResults{};
+    PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT{};
     PFN_vkGetSemaphoreCounterValue vkGetSemaphoreCounterValue{};
     PFN_vkMapMemory vkMapMemory{};
     PFN_vkQueueBindSparse vkQueueBindSparse{};
@@ -719,7 +726,8 @@ public:
 
     Image(Image&& rhs) noexcept
         : handle{std::exchange(rhs.handle, VkImage{})}, usage{rhs.usage}, owner{rhs.owner},
-          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld} {}
+          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld},
+          recycle_key{rhs.recycle_key}, recycle_bytes{rhs.recycle_bytes} {}
 
     Image& operator=(Image&& rhs) noexcept {
         Release();
@@ -729,7 +737,16 @@ public:
         allocator = rhs.allocator;
         allocation = rhs.allocation;
         dld = rhs.dld;
+        recycle_key = rhs.recycle_key;
+        recycle_bytes = rhs.recycle_bytes;
         return *this;
+    }
+
+    /// EDEN_NX2_IMAGE_RECYCLE: on release, the image and its memory go to a pool that hands them
+    /// to the next image created with the same create info (key 0: destroyed as before).
+    void SetRecycle(u64 key, u64 bytes) noexcept {
+        recycle_key = key;
+        recycle_bytes = bytes;
     }
 
     ~Image() noexcept {
@@ -773,7 +790,23 @@ private:
     VmaAllocator allocator = nullptr;
     VmaAllocation allocation = nullptr;
     const DeviceDispatch* dld = nullptr;
+    u64 recycle_key = 0;
+    u64 recycle_bytes = 0;
 };
+
+/// Image recycling (EDEN_NX2_IMAGE_RECYCLE, on unless =0): released images of the device's
+/// allocator wait in a bounded pool; CreateImage takes one back for the same create info, so
+/// render targets made and freed every few frames skip vkCreateImage and vkAllocateMemory.
+namespace ImageRecycler {
+[[nodiscard]] bool Enabled();
+/// Key of a create info, 0 when its pNext chain holds anything but a format list.
+[[nodiscard]] u64 Key(const VkImageCreateInfo& ci);
+[[nodiscard]] bool Take(VmaAllocator allocator, u64 key, VkImage& handle, VmaAllocation& allocation,
+                        u64& bytes);
+/// Bytes of the released images kept for reuse.
+[[nodiscard]] u64 WaitingBytes();
+void Flush(VmaAllocator allocator);
+} // namespace ImageRecycler
 
 struct MemoryLocation {
     VkDeviceMemory memory{};
@@ -838,6 +871,14 @@ public:
         return mapped;
     }
 
+    /// The device memory block the buffer sits in (0: memory of its own) and its bytes in it.
+    struct MemoryBlock {
+        u64 id{};
+        u64 block_bytes{};
+        u64 bytes{};
+    };
+    [[nodiscard]] MemoryBlock GetMemoryBlock() const noexcept;
+
     /// Returns true if the buffer is mapped to the host.
     bool IsHostVisible() const noexcept {
         return !mapped.empty();
@@ -893,10 +934,12 @@ public:
 
     VkResult BindSparse(Span<VkBindSparseInfo> bind_infos,
                         VkFence fence = VK_NULL_HANDLE) const noexcept {
+        Vulkan::g_nx2_gpu_events.sparse.fetch_add(1, std::memory_order_relaxed);
         return dld->vkQueueBindSparse(queue, bind_infos.size(), bind_infos.data(), fence);
     }
 
     VkResult Present(const VkPresentInfoKHR& present_info) const noexcept {
+        Vulkan::g_nx2_gpu_events.presents.fetch_add(1, std::memory_order_relaxed);
         return dld->vkQueuePresentKHR(queue, &present_info);
     }
 

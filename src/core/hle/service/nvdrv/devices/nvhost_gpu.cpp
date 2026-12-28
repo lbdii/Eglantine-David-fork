@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "common/game_ids.h"
 #include "common/assert.h"
 #include "common/logging.h"
 #include "core/core.h"
@@ -450,7 +451,18 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             const char* value = std::getenv("EDEN_NX2_PB_SNAPSHOT");
             return value == nullptr || value[0] != '0';
         }();
-        if (snapshot && channel_state->memory_manager && channel_state->payload) {
+        // v245, v322: not for Ocarina of Time, which waits for a fence before it reuses command
+        // memory: the copy took this service thread 0.6 ms a frame on emulated core 3, ahead of the
+        // game's threads there, and the graphics channel, suspended several times a frame, read
+        // memory instead of most of it. EDEN_NX2_OOT_PB_SNAPSHOT=1: copy.
+        static const bool oot_snapshot = [] {
+            const char* value = std::getenv("EDEN_NX2_OOT_PB_SNAPSHOT");
+            return value != nullptr && value[0] != '0';
+        }();
+        const bool take_snapshot =
+            snapshot && (oot_snapshot || channel_state->program_id !=
+                                             Common::GameIds::OcarinaOfTimeProgramId);
+        if (take_snapshot && channel_state->memory_manager && channel_state->payload) {
             // Before the copy: a suspension during it must count as one after it.
             entries.snapshot_suspensions =
                 channel_state->payload->dma_pusher.suspensions.load(std::memory_order_acquire);

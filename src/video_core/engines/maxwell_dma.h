@@ -241,6 +241,7 @@ public:
 
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
+
     explicit MaxwellDMA(MemoryManager& memory_manager_);
     ~MaxwellDMA() override;
 
@@ -307,6 +308,16 @@ private:
             std::array<u32, NUM_REGS> reg_array;
         };
     } regs{};
+    /// v190 (EDEN_NX2_RENDER_THREAD=3): the copy engine the render thread runs launches on (the
+    /// back posts each launch with its registers, in order with the draws).
+public:
+    MaxwellDMA* nx2_render_twin = nullptr;
+    void Nx2LaunchWith(const Regs& launch_regs) {
+        regs = launch_regs;
+        Launch();
+    }
+
+private:
     static_assert(sizeof(Regs) == NUM_REGS * 4);
 
 #define ASSERT_REG_POSITION(field_name, position)                                                  \

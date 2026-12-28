@@ -1371,6 +1371,13 @@ if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITE
     target_sources(core PRIVATE
         arm/dynarmic/arm_dynarmic.h
         arm/dynarmic/arm_dynarmic_64.cpp
+        arm/dynarmic/nx2_guest_code.h
+        arm/dynarmic/nx2_oot_native.cpp
+        arm/dynarmic/nx2_oot_native.h
+        arm/dynarmic/nx2_oot_zstd.cpp
+        arm/dynarmic/nx2_oot_zstd.h
+        arm/dynarmic/zstd143/nx2_zstd143.c
+        arm/dynarmic/zstd143/nx2_zstd143.h
         arm/dynarmic/arm_dynarmic_64.h
         arm/dynarmic/arm_dynarmic_32.cpp
         arm/dynarmic/arm_dynarmic_32.h
@@ -1385,6 +1392,8 @@ if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITE
         hle/service/jit/jit.cpp
         hle/service/jit/jit.h)
     target_link_libraries(core PRIVATE dynarmic::dynarmic)
+    set_source_files_properties(arm/dynarmic/zstd143/nx2_zstd143.c PROPERTIES
+        COMPILE_OPTIONS "-O3;-w" SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 if (TARGET OpenSSL::SSL)

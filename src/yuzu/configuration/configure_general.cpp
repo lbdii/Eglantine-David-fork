@@ -16,6 +16,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QVBoxLayout>
+#include "qt_common/abstract/frontend.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -244,8 +245,7 @@ void ConfigureGeneral::UpdateExternalContentList() {
 }
 
 void ConfigureGeneral::AddExternalContentDirectory() {
-    const QString dir_path = QFileDialog::getExistingDirectory(
-        this, tr("Select External Content Directory..."), QString());
+    const QString dir_path = QtCommon::Frontend::GetExistingDirectory(tr("Select External Content Directory..."), QString());
 
     if (dir_path.isEmpty()) {
         return;

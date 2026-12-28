@@ -20,21 +20,52 @@
 #include <unistd.h>
 #endif
 
+#include <cstdlib>
+#include <exception>
+#include <vector>
+
 #include <fmt/core.h>
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_library.h"
 #include "yuzu/startup_checks.h"
 
+namespace {
+// The parent only reads the exit code: a crash dialog would keep it waiting for a click.
+[[noreturn]] void FailCheck() {
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 1);
+#endif
+    std::_Exit(1);
+}
+
+#ifdef _WIN32
+LONG WINAPI FailCheckOnFault(EXCEPTION_POINTERS*) {
+    FailCheck();
+}
+#endif
+} // Anonymous namespace
+
 void CheckVulkan() {
     // Probe the Vulkan loader from the startup child process.
+    std::set_terminate([] { FailCheck(); });
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    SetUnhandledExceptionFilter(FailCheckOnFault);
+#endif
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    std::vector<VkPhysicalDevice> devices;
     Vulkan::vk::InstanceDispatch dld;
     const auto library = Vulkan::OpenLibrary();
     Vulkan::vk::Instance instance;
-    const VkResult result = Vulkan::TryCreateInstance(*library, dld, VK_API_VERSION_1_1, instance);
-    if (result != VK_SUCCESS) {
-        fmt::print(stderr, "Failed to initialize Vulkan: {}\n",
-                   string_VkResult(result));
+    result = Vulkan::TryCreateInstance(*library, dld, VK_API_VERSION_1_1, instance);
+    if (result == VK_SUCCESS) {
+        result = instance.EnumeratePhysicalDevices(devices);
+    }
+    if (result != VK_SUCCESS || devices.empty()) {
+        fmt::print(stderr, "Failed to initialize Vulkan: {}, {} devices\n",
+                   string_VkResult(result), devices.size());
+        FailCheck();
     }
 }
 

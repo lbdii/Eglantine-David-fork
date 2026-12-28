@@ -11,20 +11,87 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <cstdlib>
+#include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/alignment.h"
 #include "common/common_types.h"
 #include "common/div_ceil.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "core/memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace VideoCommon {
+
+/// A vector of zeros whose memory is only touched where it is used: a table holds 16 MiB of
+/// descriptors, of which a game reads a few thousand. Clearing it all took 7 ms of a frame.
+template <typename T>
+class LazyZeros {
+    static_assert(std::is_trivially_copyable_v<T>);
+
+public:
+    LazyZeros() = default;
+    ~LazyZeros() {
+        std::free(data);
+    }
+    LazyZeros(const LazyZeros&) = delete;
+    LazyZeros& operator=(const LazyZeros&) = delete;
+    LazyZeros(LazyZeros&& other) noexcept
+        : data{std::exchange(other.data, nullptr)}, count{std::exchange(other.count, 0)},
+          room{std::exchange(other.room, 0)} {}
+    LazyZeros& operator=(LazyZeros&& other) noexcept {
+        std::swap(data, other.data);
+        std::swap(count, other.count);
+        std::swap(room, other.room);
+        return *this;
+    }
+
+    /// As std::vector's: what is kept keeps its value, what is new is zero.
+    void resize(size_t wanted) {
+        if (wanted > room) {
+            // Fresh pages from the system are zero already, calloc knows it.
+            T* const fresh = static_cast<T*>(std::calloc(wanted, sizeof(T)));
+            if (fresh == nullptr) {
+                throw std::bad_alloc{};
+            }
+            if (count != 0) {
+                std::memcpy(static_cast<void*>(fresh), data, count * sizeof(T));
+            }
+            std::free(data);
+            data = fresh;
+            room = wanted;
+        } else if (wanted > count) {
+            std::memset(static_cast<void*>(data + count), 0, (wanted - count) * sizeof(T));
+        }
+        count = wanted;
+    }
+    [[nodiscard]] size_t size() const noexcept {
+        return count;
+    }
+    [[nodiscard]] T* begin() noexcept {
+        return data;
+    }
+    [[nodiscard]] T* end() noexcept {
+        return data + count;
+    }
+    [[nodiscard]] T& operator[](size_t index) noexcept {
+        return data[index];
+    }
+    [[nodiscard]] const T& operator[](size_t index) const noexcept {
+        return data[index];
+    }
+
+private:
+    T* data = nullptr;
+    size_t count = 0;
+    size_t room = 0;
+};
 
 template <typename T, typename Id = u32>
 class DescriptorTable {
@@ -188,12 +255,12 @@ public:
         invalidated = false;
         //
         descriptors.resize(num_descriptors);
-        bound_ids.resize(num_descriptors, Id{0});
+        bound_ids.resize(num_descriptors);
     }
 
     std::vector<u64> read_descriptors;
-    std::vector<T> descriptors;
-    std::vector<Id> bound_ids;
+    LazyZeros<T> descriptors;
+    LazyZeros<Id> bound_ids;
     GPUVAddr current_gpu_addr{};
     u32 current_limit{};
     u64 binding_generation{};
@@ -213,9 +280,16 @@ private:
         page_cache = {};
         // Reserved capacity is not addressable. A later limit increase clears its new range.
         const size_t words = (std::min)(read_descriptors.size(), size_t{current_limit} / 64 + 1);
-        std::fill_n(read_descriptors.begin(), words, u64{0});
-        const size_t ids = (std::min)(bound_ids.size(), size_t{current_limit} + 1);
-        std::fill_n(bound_ids.begin(), ids, Id{0});
+        // An id is only set for a descriptor that was read: the others are zero already. Clearing
+        // them all wrote megabytes each time an image was deleted.
+        for (size_t word = 0; word < words; ++word) {
+            for (u64 seen = std::exchange(read_descriptors[word], 0); seen != 0; seen &= seen - 1) {
+                const size_t index = word * 64 + static_cast<size_t>(std::countr_zero(seen));
+                if (index < bound_ids.size()) {
+                    bound_ids[index] = Id{0};
+                }
+            }
+        }
     }
 };
 

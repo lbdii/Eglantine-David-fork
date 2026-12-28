@@ -12,6 +12,9 @@
 #include "common/settings.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/gpu_split.h"
+#include "video_core/nx2_render_thread.h"
+#include "video_core/nx2_view_rasterizer.h"
 #include "video_core/nx2_diag.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -110,7 +113,12 @@ void Maxwell3D::DrawManager::ProcessMethodCall(Maxwell3D& maxwell3d, u32 method,
 
 void Maxwell3D::DrawManager::Clear(Maxwell3D& maxwell3d, u32 layer_count) {
     if (maxwell3d.ShouldExecute()) {
-        maxwell3d.rasterizer->Clear(layer_count);
+        if (VideoCommon::Nx2Render::Mode() == 1 && VideoCommon::GpuSplit::OnBackThread()) {
+            VideoCommon::Nx2Render::RenderThread::Get().RunSync(
+                [&] { maxwell3d.rasterizer->Clear(layer_count); });
+        } else {
+            maxwell3d.rasterizer->Clear(layer_count);
+        }
     }
 }
 
@@ -330,7 +338,12 @@ void Maxwell3D::DrawManager::DrawTexture(Maxwell3D& maxwell3d) {
     draw_texture_state.src_y1 = (f32(maxwell3d.regs.draw_texture.dy_dv) / 4294967296.f) * dst_height + draw_texture_state.src_y0;
     draw_texture_state.src_sampler = maxwell3d.regs.draw_texture.src_sampler;
     draw_texture_state.src_texture = maxwell3d.regs.draw_texture.src_texture;
-    maxwell3d.rasterizer->DrawTexture();
+    if (VideoCommon::Nx2Render::Mode() == 1 && VideoCommon::GpuSplit::OnBackThread()) {
+        VideoCommon::Nx2Render::RenderThread::Get().RunSync(
+            [&] { maxwell3d.rasterizer->DrawTexture(); });
+    } else {
+        maxwell3d.rasterizer->DrawTexture();
+    }
 }
 
 void Maxwell3D::DrawManager::UpdateTopology(Maxwell3D& maxwell3d) {
@@ -388,7 +401,21 @@ void Maxwell3D::DrawManager::ProcessDraw(Maxwell3D& maxwell3d, bool draw_indexed
         }
     }
     if (execute) {
-        maxwell3d.rasterizer->Draw(draw_indexed, instance_count);
+        if (VideoCommon::Nx2Render::Mode() == 1 && VideoCommon::GpuSplit::OnBackThread()) {
+            VideoCommon::Nx2Render::RenderThread::Get().RunSync(
+                [&] { maxwell3d.rasterizer->Draw(draw_indexed, instance_count); });
+        } else {
+            if (VideoCommon::Nx2Render::Mode() == 3 && VideoCommon::GpuSplit::OnBackThread()) {
+                static std::atomic<u32> checked{};
+                if (checked.fetch_add(1) % 50000 == 0) {
+                    LOG_INFO(HW_GPU, "nx2 render: draw on engine {} rasterizer {} proxy {}",
+                             static_cast<const void*>(&maxwell3d),
+                             static_cast<const void*>(maxwell3d.rasterizer),
+                             maxwell3d.rasterizer == VideoCommon::Nx2ViewRasterizer::last_created);
+                }
+            }
+            maxwell3d.rasterizer->Draw(draw_indexed, instance_count);
+        }
     }
 }
 
@@ -399,7 +426,12 @@ void Maxwell3D::DrawManager::ProcessDrawIndirect(Maxwell3D& maxwell3d) {
     const bool execute = maxwell3d.ShouldExecute();
     TraceDrawIntake(maxwell3d, indirect_state.is_indexed, 0, execute, &indirect_state);
     if (execute) {
-        maxwell3d.rasterizer->DrawIndirect();
+        if (VideoCommon::Nx2Render::Mode() == 1 && VideoCommon::GpuSplit::OnBackThread()) {
+            VideoCommon::Nx2Render::RenderThread::Get().RunSync(
+                [&] { maxwell3d.rasterizer->DrawIndirect(); });
+        } else {
+            maxwell3d.rasterizer->DrawIndirect();
+        }
     }
 }
 } // namespace Tegra::Engines

@@ -80,6 +80,8 @@ class GameList : public QWidget {
     Q_OBJECT
 
 public:
+    /// Shows the icon the player chose for a game, or its own when there is none.
+    void UpdateGameIcon(u64 program_id);
     explicit GameList(std::shared_ptr<FileSys::VfsFilesystem> vfs_,
                       FileSys::ManualContentProvider* provider_,
                       PlayTime::PlayTimeManager& play_time_manager_, Core::System& system_,
@@ -192,7 +194,6 @@ private:
     void SetupPanelResize(HomeSidePanel* panel, QPropertyAnimation* animation,
                           Settings::Setting<u32, true>& setting);
     void OnItemClicked(const QModelIndex& index);
-    void UpdateGameIcon(u64 program_id);
     QModelIndex FindGame(const QString& path) const;
     bool RevealPendingGame();
     void SetHomeBackground(const QString& path);

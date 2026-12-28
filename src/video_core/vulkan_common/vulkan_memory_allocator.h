@@ -214,6 +214,10 @@ namespace Vulkan {
         MemoryCommit Commit(const vk::Buffer &buffer, MemoryUsage usage);
 
     private:
+    /// An ordinary device-local image of at most half a block, from the reserve pool.
+    bool CreateImageInReservePool(const VkImageCreateInfo& ci,
+                                  const VmaAllocationCreateInfo& alloc_ci, VkImage& handle,
+                                  VmaAllocation& allocation, VmaAllocationInfo& info) const;
         bool CreateImageInSeparatePool(const VkImageCreateInfo& ci,
                                        const VmaAllocationCreateInfo& alloc_ci, VkImage& handle,
                                        VmaAllocation& allocation, VmaAllocationInfo& info) const;

@@ -10,6 +10,8 @@
  */
 
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/interface/nx2_jit_options.h"
+#include <cstring>
 
 #include <iterator>
 
@@ -59,6 +61,11 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
     return iter->second;
 }
 
+EmitX64::BlockDescriptor* EmitX64::Nx2FindBlock(IR::LocationDescriptor descriptor) {
+    const auto iter = block_descriptors.find(descriptor);
+    return iter != block_descriptors.end() ? &iter->second : nullptr;
+}
+
 void EmitX64::EmitInvalid(EmitContext&, IR::Inst*) {
     UNREACHABLE();
 }
@@ -105,8 +112,20 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.mov(index_reg.cvt32(), dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr]);
     code.mov(loc_desc_reg, target.Value());
-    AddPatchLocation(target, PatchKind::MovRcx);
-    EmitPatchMovRcx(target_code_ptr);
+    if (nx2_compact) {
+        // lea rcx, [rip + rel32]
+        Nx2AlignRel32(3);
+        code.db(0x48);
+        code.db(0x8D);
+        code.db(0x0D);
+        AddPatchLocation(target, PatchKind::MovRcx);
+        const size_t offset = code.getCurr<const u8*>() - code.getCode();
+        code.dd(0);
+        Nx2WriteRel32(offset, target_code_ptr);
+    } else {
+        AddPatchLocation(target, PatchKind::MovRcx);
+        EmitPatchMovRcx(target_code_ptr);
+    }
     code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
     code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
     // Byte size hack
@@ -150,6 +169,10 @@ void EmitX64::EmitVerboseDebuggingOutput(RegAlloc& reg_alloc) {
 #endif
 
 void EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
+    PushReturn(ctx, inst);
+}
+
+void EmitX64::PushReturn(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[0].IsImmediate());
     const u64 unique_hash_of_target = args[0].GetImmediateU64();
@@ -298,7 +321,14 @@ void EmitX64::EmitAddCycles(size_t cycles) {
 Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
     Xbyak::Label pass;
 
-    code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    if (code.Nx2NzcvReuseEnabled() && code.nx2_nzcv_store_end == code.getCurr() &&
+        code.nx2_nzcv_store_reg >= 0) {
+        if (code.nx2_nzcv_store_reg != 0) {
+            code.mov(eax, Xbyak::Reg32(code.nx2_nzcv_store_reg));
+        }
+    } else {
+        code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    }
 
     code.LoadRequiredFlagsForCondFromRax(cond);
 
@@ -357,8 +387,8 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
     }
     Patch(descriptor, entrypoint);
 
-    BlockDescriptor block_desc{entrypoint, size};
-    block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
+    const BlockDescriptor block_desc{.entrypoint = entrypoint, .size = static_cast<u32>(size), .ahead = nx2_ahead};
+    block_descriptors.insert_or_assign(IR::LocationDescriptor{descriptor.Value()}, block_desc);
     return block_desc;
 }
 
@@ -382,6 +412,28 @@ void EmitX64::AddPatchLocation(const IR::LocationDescriptor& target_desc, PatchK
 void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     const auto it = patch_information.find(target_desc);
     if (it == patch_information.end()) {
+        return;
+    }
+    if (nx2_compact) {
+        const auto write = [&](u32 entry) {
+            CodePtr target = target_code_ptr;
+            if (target == nullptr) {
+                target = PatchKind(entry & 3) == PatchKind::MovRcx
+                             ? code.GetReturnFromRunCodeAddress()
+                             : Nx2ExitStub(target_desc);
+            }
+            Nx2WriteRel32(entry >> 2, target);
+        };
+        for (const u32 entry : it->second.first) {
+            if (entry != 0) {
+                write(entry);
+            }
+        }
+        if (it->second.rest) {
+            for (const u32 entry : *it->second.rest) {
+                write(entry);
+            }
+        }
         return;
     }
     const CodePtr save_code_ptr = code.getCurr();
@@ -415,6 +467,64 @@ void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_co
     code.SetCodePtr(save_code_ptr);
 }
 
+void EmitX64::Nx2WriteRel32(size_t offset, CodePtr target) {
+    u8* const place = const_cast<u8*>(code.getCode()) + offset;
+    const s64 distance = static_cast<const u8*>(target) - (place + 4);
+    const s32 rel32 = static_cast<s32>(distance);
+    ASSERT(rel32 == distance);
+    // (One store: the code may be running.)
+    *reinterpret_cast<volatile s32*>(place) = rel32;
+}
+
+void EmitX64::Nx2AlignRel32(size_t opcode_size) {
+    const size_t place = (code.getCurr<const u8*>() - code.getCode() + opcode_size) % 64;
+    if (place > 60) {
+        code.nop(64 - place);
+    }
+}
+
+void EmitX64::Nx2EmitLink(int cc, const IR::LocationDescriptor& target_desc) {
+    Nx2AlignRel32(cc < 0 ? 1 : 2);
+    if (cc < 0) {
+        code.db(0xE9);
+    } else {
+        code.db(0x0F);
+        code.db(0x80 | cc);
+    }
+    AddPatchLocation(target_desc, PatchKind::Jmp);
+    if (const auto block = GetBasicBlock(target_desc)) {
+        const size_t offset = code.getCurr<const u8*>() - code.getCode();
+        code.dd(0);
+        Nx2WriteRel32(offset, block->entrypoint);
+    } else {
+        Nx2EmitExitRel32(target_desc);
+    }
+}
+
+void EmitX64::Nx2EmitExit(const IR::LocationDescriptor& target_desc) {
+    code.db(0xE9);
+    Nx2EmitExitRel32(target_desc);
+}
+
+void EmitX64::Nx2EmitExitRel32(const IR::LocationDescriptor& target_desc) {
+    const size_t offset = code.getCurr<const u8*>() - code.getCode();
+    if (code.Nx2InCold() && patch_information[target_desc].exit_stub == 0) {
+        nx2_missing_exits.emplace_back(offset, target_desc);
+        code.dd(0);
+        return;
+    }
+    const CodePtr stub = Nx2ExitStub(target_desc);
+    code.dd(0);
+    Nx2WriteRel32(offset, stub);
+}
+
+void EmitX64::Nx2EmitMissingExits() {
+    for (const auto& [offset, target_desc] : nx2_missing_exits) {
+        Nx2WriteRel32(offset, Nx2ExitStub(target_desc));
+    }
+    nx2_missing_exits.clear();
+}
+
 void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
     Patch(target_desc, nullptr);
 }
@@ -422,6 +532,8 @@ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
 void EmitX64::ClearCache() {
     block_descriptors.clear();
     patch_information.clear();
+    // Only while the code space is empty: patched places depend on it.
+    nx2_compact = Nx2SupportsCompact() && Nx2Has(Nx2CompactLinks) && code.Nx2HasCold();
 
     PerfMapClear();
 }

@@ -22,12 +22,14 @@
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_dlss_network_probe.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
+#include "video_core/renderer_vulkan/vk_ffx_upscaler.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #endif
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image_view_base.h"
+#include "video_core/renderer_vulkan/vk_target_ahead.h"
 #include "video_core/texture_cache/image_allocation_pool.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -136,6 +138,8 @@ public:
 
     /// True while TemporalUpscale would use NVIDIA DLSS (on, Streamline running, not failed).
     [[nodiscard]] bool UsesNvidiaDlss() const;
+    /// Ocarina of Time's anti-aliasing can be replaced by the AMD FSR SDK (FSR 4.1).
+    [[nodiscard]] bool UsesFfxCameraMotion() const;
 
     /// NVIDIA DLSS (DLAA or Super Resolution) on input_color (tonemapped, render_size on the host)
     /// into dst, for a game that renders no jitter and no motion vectors (Ocarina of Time): the
@@ -158,6 +162,9 @@ public:
 
     void CopyImageMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
     bool PreserveDepthClear(Image& dst, const Image& src);
+
+    /// Fills a new image with zeroes on the GPU.
+    void ClearToZero(Image& image);
 
     bool ShouldReinterpret(Image& dst, Image& src);
 
@@ -255,13 +262,16 @@ public:
                          std::array<f32, 2> motion_scale);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
+    std::unique_ptr<FfxUpscaler> ffx_upscaler;
+    bool ffx_tried{};
     /// The game DLSS network's health check (ProbeGameDlssOutput), created on first use.
     std::unique_ptr<DlssNetworkProbe> dlss_network_probe;
     std::optional<std::chrono::steady_clock::time_point> fsr3_last_evaluation;
 
     /// Draws an upscaler's RGBA16F output into the DLSS output and returns it to GENERAL.
     void DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkImageView view, VkImage image,
-                            VkSampler sampler);
+                            VkSampler sampler,
+                            std::optional<VkExtent2D> area = std::nullopt);
 #ifdef EGLANTINE_STREAMLINE
     /// NVIDIA's DLSS (through NVIDIA Streamline) in place of the game's,
     /// before FSR 3.1, when the setting is on. Returns false to fall back to FSR 3.1.
@@ -273,9 +283,16 @@ public:
     StreamlineDlssUpscaler* DlssUpscaler();
     std::unique_ptr<StreamlineDlssUpscaler> dlss_upscaler;
     bool dlss_unsupported{};
+#endif
     /// UpscaleWithCameraMotion's motion vectors, created on first use.
     std::unique_ptr<CameraMotionPass> camera_motion_pass;
-#endif
+    /// Ocarina of Time through the AMD FSR SDK failed once: the game's own anti-aliasing runs.
+    bool ffx_camera_failed{};
+    std::optional<std::chrono::steady_clock::time_point> ffx_camera_last;
+    bool UpscaleCameraMotionFfx(Framebuffer* dst_framebuffer, ImageView& input_color,
+                                ImageView& depth, std::array<u32, 2> render_size,
+                                const std::array<f32, 16>& reprojection,
+                                std::array<f32, 2> jitter, bool reset);
 
     /// TemporalUpscale's history: its previous result (images[current]) and the image the next
     /// result is stored to.
@@ -362,6 +379,7 @@ public:
     u32 allocation_pool_pressure_frames{};
     ::Common::unordered_map<VkImage, ResolveShadow> resolve_shadows;
     std::vector<std::pair<u64, ResolveShadow>> pending_resolve_shadows;
+    std::unique_ptr<TargetAheadThread> target_ahead; // Last: it stops first
 };
 
 class Framebuffer {
@@ -588,6 +606,11 @@ public:
         last_depth_clear = {modification_tick, extent, value};
     }
 
+    /// v260: forgets what the image held (a parked render target taken for another address).
+    void ResetForReuse() noexcept {
+        last_depth_clear = {};
+    }
+
     u64 allocation_tick;
 
     friend class BlockLinearUnswizzle3DPass;
@@ -636,6 +659,7 @@ private:
             zero_block = std::exchange(other.zero_block, VK_NULL_HANDLE);
             zero_memory = other.zero_memory;
             zero_offset = other.zero_offset;
+            zero_bytes = other.zero_bytes;
             tail_memory = std::exchange(other.tail_memory, VK_NULL_HANDLE);
             layer_tails = std::move(other.layer_tails);
             other.layer_tails.clear();
@@ -655,7 +679,7 @@ private:
             }
             for (const auto& tiles : level_tiles) {
                 for (const VmaAllocation allocation : tiles) {
-                    allocator->FreeSparseMemory(allocation);
+                    FreeTile(allocation);
                 }
             }
             for (const VmaAllocation allocation : layer_tails) {
@@ -668,6 +692,16 @@ private:
             layer_memory.clear();
             level_tiles.clear();
             tail_memory = VK_NULL_HANDLE;
+        }
+
+        /// A block in the memory of the first one of its rectangle (BindTiles).
+        static VmaAllocation SharedTile() noexcept {
+            return reinterpret_cast<VmaAllocation>(uintptr_t{1});
+        }
+        void FreeTile(VmaAllocation allocation) const noexcept {
+            if (allocation != SharedTile()) {
+                allocator->FreeSparseMemory(allocation);
+            }
         }
 
         const MemoryAllocator* allocator{};
@@ -688,6 +722,7 @@ private:
         VmaAllocation zero_block{};
         VkDeviceMemory zero_memory{}; ///< zero_block's memory and offset, for ResetTiles
         VkDeviceSize zero_offset{};
+        VkDeviceSize zero_bytes{}; ///< Size of the zeroed run
         VmaAllocation tail_memory{};             ///< The mip tail all layers share, if one
         std::vector<VmaAllocation> layer_tails;   ///< SparseTiles with separate mip tails
         VkDeviceSize bound_bytes{};

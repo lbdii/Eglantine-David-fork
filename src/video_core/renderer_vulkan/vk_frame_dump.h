@@ -51,6 +51,13 @@ public:
     Step Tick(double elapsed_seconds);
     /// The capture Tick started could not begin.
     void Abort();
+    /// After a "file" capture finished: wait for the trigger file again.
+    void Rearm() noexcept {
+        done = false;
+    }
+    [[nodiscard]] bool FileTriggered() const noexcept {
+        return !trigger_file.empty();
+    }
 
     [[nodiscard]] bool Capturing() const noexcept {
         return capturing;
@@ -301,7 +308,11 @@ private:
 
     FrameDumpSchedule schedule;
     bool truncated{};
+    u32 frame_in_capture{};
     std::filesystem::path directory;
+    /// EDEN_NX2_FRAME_DUMP itself: each "file" capture goes to its own cap_<frame> under it.
+    std::filesystem::path base_directory;
+    void ResetCaptureState();
     std::chrono::steady_clock::time_point start;
 
     std::ofstream manifest;

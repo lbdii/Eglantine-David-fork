@@ -158,6 +158,10 @@ private:
     std::vector<u64> resource_ticks;
     std::vector<vk::Semaphore> present_semaphores;
     std::vector<vk::Semaphore> render_semaphores;
+    /// v282: signalled with the acquire semaphore. The present thread waits on it before the copy
+    /// is submitted: the copy goes to the queue the game's work runs on, and one waiting there for
+    /// the display to give the image back held up everything submitted after it.
+    std::vector<vk::Fence> acquire_fences;
     /// Present timeline (see PresentTimeline) and, per present semaphore, its value signalled
     /// by the submission that last waited on it.
     vk::Semaphore present_timeline;

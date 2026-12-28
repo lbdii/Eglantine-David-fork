@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -17,6 +18,37 @@
 #include "common/settings_enums.h"
 
 namespace Common {
+
+/// Whether the host was short of memory in the last minutes: some of the game's may be on the disk.
+[[nodiscard]] bool MemoryWasLow();
+
+/// Collects host ranges about to be read, and has Windows bring them all back at once: page after
+/// page, a reader gets 10 MB/s from the disk (Hyrule Field on 16 GB: 20 MiB in 1.9 s, v431).
+class PageInBatch {
+public:
+    ~PageInBatch() {
+        Flush();
+    }
+    void Add(const u8* pointer, size_t size) {
+        if (count != 0 && ranges[count - 1].pointer + ranges[count - 1].size == pointer) {
+            ranges[count - 1].size += size;
+            return;
+        }
+        if (count == ranges.size()) {
+            Flush();
+        }
+        ranges[count++] = {pointer, size};
+    }
+    void Flush();
+
+private:
+    struct Range {
+        const u8* pointer;
+        size_t size;
+    };
+    std::array<Range, 64> ranges;
+    size_t count{};
+};
 
 enum class MemoryPermission : u32 {
     Read = 1 << 0,
@@ -77,6 +109,8 @@ public:
     void Unmap(size_t virtual_offset, size_t length, bool separate_heap);
 
     void Protect(size_t virtual_offset, size_t length, MemoryPermission perms);
+    /// For LateProtect: Protect calls this, at once or through a ticket.
+    void ProtectNow(size_t virtual_offset, size_t length, MemoryPermission perms);
 
     void EnableDirectMappedAddress();
 

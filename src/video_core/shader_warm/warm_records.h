@@ -27,7 +27,10 @@ constexpr u32 WarmCacheVersion = 46;
 /// an older builder is rebuilt at boot (RefreshWarmFiles). 2: Mario Kart World's .esetb effects.
 /// 3: .ptcl particle effects (Fire Emblem). 4: lowered code with register remaps. 5: native Ampere.
 /// 6: accepts the immediate UPRMT form.
-constexpr u32 WarmBuilderVersion = 6;
+/// 7: the graphics programs too (warm-graphics.bin). 8: with the compiler's
+/// constants. 9: with the task and mesh programs. 10: without files an update replaces.
+/// 14: the compiler's constants of compute programs, behind their code.
+constexpr u32 WarmBuilderVersion = 14;
 
 using ComputeKey = std::array<u8, 24>;
 
@@ -36,12 +39,30 @@ struct LoweredCode {
     std::vector<u8> code;
     /// Constant buffer the program's bound textures read, ~0U when it names none.
     u32 texture_buffer{~0U};
+    /// The compiler's own constants (constant buffer 1): jump tables, which the translation reads.
+    std::vector<u8> constants;
 };
 
 /// Captures and validates one extracted compute program as the runtime does for a dispatch and
 /// packs it with PackNativeAmpereCode (a zero shader header). Matrix multiply programs and
 /// programs that read their GPU address are left for runtime. Returns the reason if skipped.
 std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode& out);
+
+/// The same for a graphics program with its 128-byte native header, as the runtime lays it out for a
+/// draw (GenericEnvironment::LowerNativeCode without tensor forms or legacy vertex lowering): its
+/// StageHash is the one a pipeline key of the disk cache holds.
+std::optional<std::string> LowerGraphicsProgram(std::span<const u8> program, bool task_or_mesh,
+                                                LoweredCode& out);
+
+/// The environment record (FileEnvironment::Deserialize) of a laid out graphics program: no reads
+/// recorded, they are guessed. `stage` is the Shader::Stage value (0 vertex to 4 fragment, 7 task,
+/// 8 mesh). `mesh` (task and mesh): the 23 words of their state.
+std::vector<u8> GraphicsEnvironmentRecord(std::span<const u8> code, u32 stage,
+                                          std::span<const u8> constants,
+                                          std::span<const u32> mesh);
+
+/// The compiler constants inside a program's payload, as its control section places them.
+std::vector<u8> CompilerConstants(std::span<const u8> payload, std::span<const u8> control);
 
 /// The pipeline cache key hash of laid out code (NativeShaderHash).
 u64 StageHash(std::span<const u8> code);

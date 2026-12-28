@@ -7,6 +7,7 @@
 #include <bit>
 
 #include "common/assert.h"
+#include "common/nx2_sched_trace.h"
 #include "common/bit_util.h"
 #include "common/fiber.h"
 #include "common/logging.h"
@@ -19,6 +20,7 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_scoped_scheduler_lock_and_sleep.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/nx2_wake_stats.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
 
@@ -370,6 +372,18 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
     //     KProcess::Switch(cur_process, next_process);
     // }
 
+    if (next_thread->nx2_ready_ns != 0) [[unlikely]] {
+        Nx2NoteWake(next_thread->nx2_ready_ns, m_core_id);
+        next_thread->nx2_ready_ns = 0;
+    }
+    if (Common::Nx2SchedTrace::On()) [[unlikely]] {
+        Common::Nx2SchedTrace::Note(Common::Nx2SchedTrace::Type::Switch, m_core_id,
+                                    next_thread == m_idle_thread
+                                        ? 0
+                                        : static_cast<u32>(next_thread->GetThreadId()),
+                                    0, cur_thread == m_idle_thread ? 0 : cur_thread->GetThreadId(),
+                                    Common::Nx2SchedTrace::ThreadCycles());
+    }
     // Set the new thread.
     SetCurrentThread(kernel, next_thread);
     m_current_thread = next_thread;

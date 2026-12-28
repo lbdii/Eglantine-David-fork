@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <memory>
@@ -76,6 +77,11 @@ private:
     Core::ArmInterface* m_arm_interface{};
     KThread* m_current_thread{};
     std::atomic<bool> m_is_interrupted{};
+    /// v160: Idle's poll with UMONITOR/UMWAIT on m_is_interrupted (WAITPKG CPUs on Windows)
+    void IdleWaitUmwait(std::chrono::microseconds spin);
+    void IdleWaitMwaitx(std::chrono::microseconds spin);
+    std::size_t m_warm_index{}; ///< Next JitWarm block this core compiles ahead
+    u64 m_warm_program{};       ///< The title m_warm_index counts for
     bool m_is_single_core{};
 };
 

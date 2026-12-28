@@ -14,7 +14,7 @@
 #include <span>
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_util.h"
 #include "common/div_ceil.h"
 #include "video_core/gpu.h"

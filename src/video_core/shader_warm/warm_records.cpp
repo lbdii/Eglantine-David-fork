@@ -59,7 +59,13 @@ void PutEnvHeader(std::vector<u8>& out, u64 code_size, u64 cbuf_count, u32 local
 
 } // Anonymous namespace
 
-std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode& out) {
+namespace {
+constexpr size_t NativeHeaderSize = 128;
+
+std::optional<std::string> LowerWithHeader(std::span<const u64> header,
+                                           std::span<const u8> program,
+                                           const Shader::Ampere::LoweringOptions& options,
+                                           LoweredCode& out) {
     using Shader::Ampere::Instruction;
     if (program.empty() || program.size() % sizeof(Instruction) ||
         program.size() / sizeof(Instruction) > 65536) {
@@ -96,7 +102,7 @@ std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode
         return "Native allocation lacks a complete runtime capture";
     }
     // As GenericEnvironment::LowerNativeCode for a compute dispatch, without the tensor forms.
-    auto analysis = Shader::Ampere::AnalyzeProgram(native, {});
+    auto analysis = Shader::Ampere::AnalyzeProgram(native, options);
     if (!analysis) {
         return std::string(analysis.error);
     }
@@ -106,13 +112,37 @@ std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode
     if (Shader::Ampere::UsesNativeCodeAddress(native)) {
         return "Native shader reads its runtime GPU address";
     }
-    constexpr std::array<u64, ComputeHeaderWords> header{};
     const std::vector<u64> words =
-        Shader::Ampere::PackNativeAmpereCode(header, native, {}, analysis.uses_async_copy);
+        Shader::Ampere::PackNativeAmpereCode(header, native, options, analysis.uses_async_copy);
     out.code.resize(words.size() * sizeof(u64));
     std::memcpy(out.code.data(), words.data(), out.code.size());
     out.texture_buffer = analysis.required_texture_buffer;
     return std::nullopt;
+}
+} // Anonymous namespace
+
+std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode& out) {
+    constexpr std::array<u64, ComputeHeaderWords> header{};
+    return LowerWithHeader(header, program, {}, out);
+}
+
+std::optional<std::string> LowerGraphicsProgram(std::span<const u8> program, bool task_or_mesh,
+                                                LoweredCode& out) {
+    using Shader::Ampere::TessellationStage;
+    if (program.size() <= NativeHeaderSize) {
+        return "Native graphics program without code";
+    }
+    std::array<u64, ComputeHeaderWords> header;
+    std::memcpy(header.data(), program.data(), sizeof(header));
+    // A mesh program behind a task program carries the header of an evaluation program.
+    const u32 type = task_or_mesh ? 0 : static_cast<u32>(header[0] >> 10) & 15;
+    const Shader::Ampere::LoweringOptions options{
+        .geometry = type == 4,
+        .tessellation_stage = type == 2   ? TessellationStage::Control
+                              : type == 3 ? TessellationStage::Evaluation
+                                          : TessellationStage::None,
+    };
+    return LowerWithHeader(header, program.subspan(NativeHeaderSize), options, out);
 }
 
 u64 StageHash(std::span<const u8> code) {
@@ -135,6 +165,32 @@ std::optional<ComputeControl> ReadComputeControl(std::span<const u8> control) {
     return result;
 }
 
+std::vector<u8> CompilerConstants(std::span<const u8> payload, std::span<const u8> control) {
+    constexpr size_t SizeOffset = 0x3c;
+    constexpr size_t PlaceOffset = 0x40;
+    constexpr size_t MaxSize = 0x10000; // of a constant buffer
+    if (control.size() < PlaceOffset + 4) {
+        return {};
+    }
+    const size_t size = Get<u32>(control, SizeOffset);
+    const size_t place = Get<u32>(control, PlaceOffset);
+    if (size == 0 || size > MaxSize || place > payload.size() || size > payload.size() - place) {
+        return {};
+    }
+    const auto bytes = payload.subspan(place, size / 4 * 4);
+    return {bytes.begin(), bytes.end()};
+}
+
+namespace {
+/// Recorded constant buffer reads: every word of bank 1.
+void PutConstants(std::vector<u8>& out, std::span<const u8> constants) {
+    for (u32 offset = 0; offset + 4 <= constants.size(); offset += 4) {
+        Put<u64>(out, (u64{1} << 32) | offset);
+        Put<u32>(out, Get<u32>(constants, offset));
+    }
+}
+} // Anonymous namespace
+
 std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& control,
                              ComputeKey& key) {
     std::vector<u8> out;
@@ -142,9 +198,10 @@ std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& c
     Put<u32>(out, 1);
     // Like InitializeNativeCode: the program's own bank when it names one.
     const u32 texture_bound = lowered.texture_buffer != ~0U ? lowered.texture_buffer : 0;
-    PutEnvHeader(out, lowered.code.size(), 0, control.local_memory, texture_bound, 80,
+    PutEnvHeader(out, lowered.code.size(), lowered.constants.size() / 4, control.local_memory, texture_bound, 80,
                  ComputeStage);
     PutBytes(out, lowered.code);
+    PutConstants(out, lowered.constants);
     for (const u32 size : control.workgroup) {
         Put<u32>(out, size);
     }
@@ -157,6 +214,30 @@ std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& c
     }
     std::memcpy(key.data(), key_bytes.data(), key.size());
     PutBytes(out, key_bytes);
+    return out;
+}
+
+std::vector<u8> GraphicsEnvironmentRecord(std::span<const u8> code, u32 stage,
+                                          std::span<const u8> constants,
+                                          std::span<const u32> mesh) {
+    constexpr u32 FragmentStage = 4;
+    constexpr u32 GeometryStage = 3;
+    // The shader program header: its low and high local memory sizes are the low 24 bits of words
+    // 1 and 2, the call stack's those of word 3.
+    const u32 local_memory = (Get<u32>(code, 4) & 0xffffff) + (Get<u32>(code, 8) & 0xffffff) +
+                             (Get<u32>(code, 12) & 0xffffff);
+    std::vector<u8> out;
+    out.reserve(EnvHeaderSize + code.size() + 112);
+    PutEnvHeader(out, code.size(), constants.size() / 4, local_memory, stage == FragmentStage ? 2 : 0, 0, stage);
+    PutBytes(out, code);
+    PutConstants(out, constants);
+    PutBytes(out, code.first(ComputeHeaderWords * sizeof(u64)));
+    if (stage == GeometryStage) {
+        out.insert(out.end(), 32, u8{0}); // passthrough mask
+    }
+    for (const u32 word : mesh) {
+        Put<u32>(out, word);
+    }
     return out;
 }
 

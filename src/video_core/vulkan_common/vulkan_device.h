@@ -97,7 +97,9 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE(EXT, TransformFeedback, TRANSFORM_FEEDBACK, transform_feedback)                        \
     FEATURE(EXT, VertexInputDynamicState, VERTEX_INPUT_DYNAMIC_STATE, vertex_input_dynamic_state)  \
     FEATURE(KHR, CooperativeMatrix, COOPERATIVE_MATRIX, cooperative_matrix)                        \
+    FEATURE(EXT, ShaderFloat8, SHADER_FLOAT8, shader_float8)                                       \
     FEATURE(KHR, Maintenance5, MAINTENANCE_5, maintenance5)                                        \
+    FEATURE(KHR, PipelineBinary, PIPELINE_BINARY, pipeline_binary)                                 \
     FEATURE(KHR, Maintenance6, MAINTENANCE_6, maintenance6)                                        \
     FOR_EACH_VK_MAINTENANCE_8_FEATURE(FEATURE)                                                     \
     FEATURE(KHR, PipelineExecutableProperties, PIPELINE_EXECUTABLE_PROPERTIES,                     \
@@ -277,6 +279,9 @@ public:
     /// Reports a device loss.
     void ReportLoss() const;
 
+    /// Logs what VK_EXT_device_fault reports about a device loss.
+    void ReportDeviceFault() const;
+
     /// Reports a shader to Nsight Aftermath.
     void SaveShader(std::span<const u32> spirv) const;
 
@@ -299,14 +304,29 @@ public:
         SparsePages,
         DeviceBuffers,
         TransientImages,
+        /// Ordinary images up to half a block: a reserve of blocks kept for the whole run
+        /// (EDEN_NX2_VRAM_RESERVE_MIB, default 1536), so bursts of new textures don't each ask
+        /// the driver for memory (1.2 GB in 112 allocations took 100 ms in Ocarina of Time).
+        ReservedImages,
+        /// v350: buffers uploads are written to. Each over 8 MiB asked the driver for memory of its
+        /// own: a tenth of the GPU back thread while Ocarina of Time enters an area.
+        Uploads,
     };
     static constexpr VkDeviceSize SeparatePoolBlockSize = 16ULL << 20;
+    /// Blocks of the DeviceBuffers and Uploads pools (a size VramStash keeps ready).
+    static constexpr VkDeviceSize BufferBlockSize = 64ULL << 20;
+    /// v392: the device-local ones, small buffers only.
+    static constexpr VkDeviceSize DeviceBufferBlockSize = 32ULL << 20;
     static constexpr VkDeviceSize TransientImageBlockSize = 128ULL << 20;
+    /// Blocks of the ReservedImages pool: render targets (8-16 MiB at 1080p) fit two or more.
+    static constexpr VkDeviceSize ReservedImageBlockSize = 64ULL << 20;
 
     /// The pool of that kind for a memory type, created on first use (null if that failed).
     /// Null for any allocator `user` but the device's own (externally synchronized) one: a VmaPool
     /// is used only through the allocator that created it.
     VmaPool GetSeparatePool(SeparatePool kind, u32 memory_type, VmaAllocator user) const;
+    /// Blocks the ReservedImages pool keeps (0: no reserve).
+    static size_t ReservedImageBlocks();
 
     /// Creates another VMA allocator over this device. Unlike GetAllocator(), which is externally
     /// synchronized, it can be used from any thread (VTX-HLE's replay). The caller destroys it with
@@ -355,6 +375,16 @@ public:
     /// Returns main present queue family index.
     u32 GetPresentFamily() const {
         return present_family;
+    }
+
+    /// The swapchain's copies and presents go to GetPresentQueue(), on which nothing else runs.
+    bool HasSeparatePresentQueue() const {
+        return separate_present;
+    }
+
+    /// Guards GetPresentQueue() when it is a queue of its own (else the scheduler's submit mutex).
+    std::mutex& PresentQueueMutex() const {
+        return present_queue_mutex;
     }
 
     /// Returns the current Vulkan API version provided in Vulkan-formatted version numbers.
@@ -788,7 +818,7 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the guest's HMMA.16816.F16 can run on the host's cooperative matrices
     /// (VK_KHR_cooperative_matrix with the same 16x8x16 shape on 16-bit floats, 32-lane subgroups).
     bool IsCooperativeHmmaSupported() const {
-        return extensions.cooperative_matrix;
+        return cooperative_hmma;
     }
 
     /// Returns true if the device supports VK_KHR_shader_quad_control.
@@ -816,6 +846,14 @@ FN_MAX_LIMIT_LIST
         return extensions.mesh_shader && features.mesh_shader.taskShader &&
                features.mesh_shader.meshShader;
     }
+
+    /// v368: with task and mesh shaders there, whether pipelines with a task program still go
+    /// through the compute emulation. AMD runs task shaders on a compute queue ganged with the
+    /// graphics queue, and from the first such draw on that queue never goes idle: the driver
+    /// reports the GPU 100% busy at its highest clock, even with the game paused (loud fans, coil
+    /// whine). Mesh programs alone stay in the graphics pipe and are drawn natively.
+    /// EDEN_NX2_TASK_EMULATION=0/1 (by default on for Ocarina of Time on AMD's driver).
+    bool EmulatesTaskPrograms() const;
 
     /// Returns true if the device supports VK_KHR_image_format_list.
     bool IsKhrImageFormatListSupported() const {
@@ -1302,6 +1340,11 @@ FN_MAX_LIMIT_LIST
         return extensions.maintenance4;
     }
 
+    /// Returns true if VK_KHR_pipeline_binary is enabled (pipeline binaries kept by the emulator).
+    bool IsKhrPipelineBinarySupported() const {
+        return extensions.pipeline_binary && features.pipeline_binary.pipelineBinaries;
+    }
+
     /// Returns true if the device supports VK_KHR_maintenance5.
     bool IsKhrMaintenance5Supported() const {
         return extensions.maintenance5;
@@ -1435,7 +1478,7 @@ private:
     VkInstance instance;         ///< Vulkan instance.
     VmaAllocator allocator{};    ///< VMA allocator.
     mutable std::mutex separate_pools_mutex;
-    mutable std::array<std::array<VmaPool, VK_MAX_MEMORY_TYPES>, 3> separate_pools{};
+    mutable std::array<std::array<VmaPool, VK_MAX_MEMORY_TYPES>, 5> separate_pools{};
     vk::DeviceDispatch dld;      ///< Device function pointers.
     vk::PhysicalDevice physical; ///< Physical device.
     vk::Device logical;          ///< Logical device.
@@ -1446,6 +1489,8 @@ private:
     u32 instance_version{};      ///< Vulkan instance version.
     u32 graphics_family{};       ///< Main graphics queue family index.
     u32 present_family{};        ///< Main present queue family index.
+    mutable std::mutex present_queue_mutex;
+    bool separate_present{}; ///< Present on a queue of its own (SetupFamilies)
     bool graphics_family_sparse_binding{};
 
     struct Extensions {
@@ -1502,10 +1547,12 @@ private:
     };
 
     Extensions extensions{};
+    bool cooperative_hmma{}; ///< The guest's HMMA.16816.F16 maps onto the cooperative matrices.
     Features features{};
     Properties properties{};
 
     VkPhysicalDeviceFeatures2 features2{};
+    VkPhysicalDeviceFaultFeaturesEXT device_fault_features{};
     VkPhysicalDeviceProperties2 properties2{};
 
     // Misc features

@@ -4,7 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include "core/core.h"
 #include "video_core/engines/kepler_memory.h"

@@ -119,6 +119,23 @@ enum class Opt : unsigned {
     /// A translation thread waiting for a stage another thread translates runs other queued
     /// translations meanwhile instead of idling
     HelpWhileInFlight,
+    /// Buffer cache pages the CPU rewrites every frame stay unprotected and are uploaded once a
+    /// frame (word_manager.h): no fault and no two VirtualProtect calls per page and frame
+    VolatilePages,
+    /// The split's write notes skip pages with no GPU mapping instead of recording an unknown
+    /// write that every later acquire waits for
+    UnmappedWrites,
+    /// An early acquire whose word no unknown entry or noted write can change and that memory
+    /// already meets is taken without waiting for draws/dispatches that may write memory
+    AcquireSkipWriter,
+    /// An acquire the front cannot settle at once is waited for by the back, in order, while
+    /// the front keeps parsing (EDEN_NX2_ACQUIRE_BACK_WAIT_MS bounds the wait)
+    AcquireBackWait,
+    /// NVN storage buffer descriptors' resolved bindings are cached like native pointers
+    StorageBindingCache,
+    /// v155: texture views of shaders that compute their handles (handle programs) are reused
+    /// when the handles, their TIC bytes and the images' state match the pipeline's last draw
+    ProgramBindings,
     Count,
 };
 
@@ -135,7 +152,8 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(Opt::Count)> o
     "geometry_consistency", "build_order_priority", "replay_disk_recordings",
     "queue_deferred_translation", "stage_in_flight", "shared_pipeline_layouts",
     "translation_priority", "saved_pipeline_layouts",
-    "help_while_in_flight",
+    "help_while_in_flight", "volatile_pages", "unmapped_writes", "acquire_skip_writer", "acquire_back_wait", "storage_binding_cache",
+    "program_bindings",
 };
 
 static_assert(static_cast<size_t>(Opt::Count) <= 64, "the off-mask is 64 bits");

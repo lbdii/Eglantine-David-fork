@@ -66,6 +66,14 @@ public:
         return ref->second.gpu_memory;
     }
 
+    /// v225 (render thread mode 3): a posted compute dispatch runs against the channel's
+    /// compute twin, which holds the dispatch's snapshot. Returns the previous engine.
+    Tegra::Engines::KeplerCompute* Nx2SwapKeplerCompute(Tegra::Engines::KeplerCompute* engine) {
+        Tegra::Engines::KeplerCompute* const previous = kepler_compute;
+        kepler_compute = engine;
+        return previous;
+    }
+
     std::optional<size_t> getStorageID(size_t id) const {
         std::unique_lock<std::mutex> lk(config_mutex);
         const auto ref = address_spaces.find(id);

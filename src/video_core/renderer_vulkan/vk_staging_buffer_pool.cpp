@@ -7,20 +7,26 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "common/logging.h"
+#include <chrono>
+#include <cstdlib>
 #include <algorithm>
 #include <utility>
 #include <vector>
 
 #include <fmt/ranges.h>
 
+#include "common/nx2_regions.h"
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/literals.h"
+#include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+#include "video_core/vulkan_common/nx2_vram_plan.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -29,7 +35,7 @@ namespace {
 using namespace Common::Literals;
 
 // Maximum potential alignment of a Vulkan buffer
-constexpr VkDeviceSize MAX_ALIGNMENT = 256;
+constexpr VkDeviceSize MAX_ALIGNMENT = StagingBufferPool::MAX_ALIGNMENT;
 
 // Stream buffer size in bytes
 // *NIX drivers are more sensitive to increased buffers for streaming.
@@ -92,7 +98,13 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
                                      Scheduler& scheduler_)
     : device{device_}, memory_allocator{memory_allocator_}, scheduler{scheduler_},
       stream_buffer_size{GetStreamBufferSize(device)}, region_size{stream_buffer_size /
-                                                                   StagingBufferPool::NUM_SYNCS} {}
+                                                                   StagingBufferPool::NUM_SYNCS} {
+    if (const char* value = std::getenv("EDEN_NX2_STAGING_AHEAD"); value && value[0] == '0') {
+        return;
+    }
+    ahead_target = VramPlan::Get().staging_ahead;
+    ahead_worker = std::jthread([this](std::stop_token stop) { AheadLoop(stop); });
+}
 
 StagingBufferPool::~StagingBufferPool() = default;
 
@@ -127,6 +139,7 @@ void StagingBufferPool::EnsureStreamBuffer() {
     }
     stream_pointer = stream_buffer.Mapped();
     ASSERT_MSG(!stream_pointer.empty(), "Stream buffer must be host visible!");
+    Common::Nx2Regions::Name(stream_pointer.data(), stream_pointer.size(), "stream buffer");
 }
 
 StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
@@ -152,7 +165,26 @@ void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
 }
 
 void StagingBufferPool::TickFrame() {
+    ++frame_count;
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
+    if (frame_count % 600 == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Staging buffers: {} created in 600 frames; {} MiB upload, {} download, {} device",
+                 created, cache_bytes_[2] >> 20, cache_bytes_[1] >> 20, cache_bytes_[0] >> 20);
+        created = 0;
+    }
+
+    if (ahead_worker.joinable() && frame_count % 16 == 0 &&
+        !ahead_failed.load(std::memory_order_relaxed)) {
+        {
+            std::scoped_lock lock{ahead.mutex};
+            for (u32 i = 0; i < AHEAD_LEVELS; ++i) {
+                const size_t held = upload_cache[AHEAD_FIRST + i].entries.size();
+                ahead.wanted[i] = held < ahead_target[i] ? ahead_target[i] - u32(held) : 0;
+            }
+        }
+        ahead.condition.notify_one();
+    }
 
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
@@ -161,6 +193,7 @@ void StagingBufferPool::TickFrame() {
 
 StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
     EnsureStreamBuffer();
+    stream_limit = 0;
     if (AreRegionsActive(Region(free_iterator) + 1,
                          (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
         // Avoid waiting for the previous usages to be free
@@ -186,6 +219,9 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
     }
     const size_t offset = iterator;
     iterator = Common::AlignUp(iterator + size, MAX_ALIGNMENT);
+    if (Region(used_iterator) == Region(iterator)) {
+        stream_limit = (std::min)((Region(iterator) + 1) * region_size, stream_buffer_size);
+    }
     return StagingBufferRef{
         .buffer = *stream_buffer,
         .device_address = stream_buffer_address,
@@ -232,14 +268,14 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
     StagingBuffer& entry = cache_level.entries[position];
     cache_level.iterate_index = position + 1;
     entry.tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick();
+    entry.used_frame = frame_count;
     ASSERT(!entry.deferred);
     entry.deferred = deferred;
     *tick_it = entry.tick;
     return entry.Ref();
 }
 
-StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
-    auto const log2_size = Common::Log2Ceil<u32>(u32(size));
+VkBufferCreateInfo StagingBufferPool::StagingBufferInfo(u32 log2_size) const {
     VkBufferCreateInfo buffer_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
@@ -259,7 +295,91 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
     if (device.IsBufferDeviceAddressSupported()) {
         buffer_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
-    vk::Buffer buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
+    return buffer_ci;
+}
+
+void StagingBufferPool::Dispose(std::shared_ptr<void> object) {
+    if (!ahead_worker.joinable()) {
+        return;
+    }
+    {
+        std::scoped_lock lock{ahead.mutex};
+        ahead.garbage.push_back(std::move(object));
+    }
+    ahead.condition.notify_one();
+}
+
+void StagingBufferPool::AheadLoop(std::stop_token stop) {
+    Common::SetCurrentThreadName("StagingAhead");
+    std::unique_lock lock{ahead.mutex};
+    const auto missing = [this] {
+        for (u32 i = 0; i < AHEAD_LEVELS; ++i) {
+            if (ahead.ready[i].size() < ahead.wanted[i]) {
+                return i;
+            }
+        }
+        return AHEAD_LEVELS;
+    };
+    while (!stop.stop_requested()) {
+        ahead.condition.wait(lock, stop, [&] {
+            return !ahead.garbage.empty() || missing() != AHEAD_LEVELS;
+        });
+        if (stop.stop_requested()) {
+            return;
+        }
+        if (!ahead.garbage.empty()) {
+            auto garbage = std::exchange(ahead.garbage, {});
+            lock.unlock();
+            garbage.clear();
+            lock.lock();
+            continue;
+        }
+        const u32 level = missing();
+        lock.unlock();
+        vk::Buffer buffer;
+        try {
+            buffer = memory_allocator.CreateBuffer(StagingBufferInfo(AHEAD_FIRST + level),
+                                                   MemoryUsage::Upload);
+        } catch (const vk::Exception& e) {
+            LOG_WARNING(Render_Vulkan, "No staging buffers ahead: {}", e.what());
+            lock.lock();
+            ahead.wanted = {};
+            ahead_failed.store(true, std::memory_order_relaxed);
+            continue;
+        }
+        lock.lock();
+        ahead.ready[level].push_back(std::move(buffer));
+    }
+}
+
+StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
+    auto const log2_size = Common::Log2Ceil<u32>(u32(size));
+    const auto begin = std::chrono::steady_clock::now();
+    vk::Buffer buffer;
+    bool made_ahead = false;
+    if (usage == MemoryUsage::Upload && log2_size >= AHEAD_FIRST &&
+        log2_size < AHEAD_FIRST + AHEAD_LEVELS) {
+        std::scoped_lock lock{ahead.mutex};
+        if (auto& ready = ahead.ready[log2_size - AHEAD_FIRST]; !ready.empty()) {
+            buffer = std::move(ready.back());
+            ready.pop_back();
+            made_ahead = true;
+            // Not replaced: it stays in the cache. Making another right then held the driver, and
+            // the GPU back thread with it, for 84 ms (Mario Kart World).
+            u32& wanted = ahead.wanted[log2_size - AHEAD_FIRST];
+            wanted -= wanted != 0 ? 1 : 0;
+        }
+    }
+    if (!made_ahead) {
+        buffer = memory_allocator.CreateBuffer(StagingBufferInfo(log2_size), usage);
+    }
+    if (log2_size >= 22) {
+        LOG_INFO(Render_Vulkan, "Staging buffer of {} MiB, usage {}: {} in {:.1f} ms",
+                 (1ULL << log2_size) >> 20, static_cast<u32>(usage),
+                 made_ahead ? "made ahead" : "created",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                     .count());
+    }
     if (device.HasDebuggingToolAttached()) {
         ++buffer_index;
         buffer.SetObjectNameEXT(fmt::format("Staging Buffer {}", buffer_index).c_str());
@@ -278,10 +398,19 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         .log2_level = log2_size,
         .index = unique_ids++,
         .tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick(),
+        .used_frame = frame_count,
         .deferred = deferred,
     });
     level.free_ticks.push_back(entry.tick);
+    CacheBytes(usage) += 1ULL << log2_size;
+    ++created;
     return entry.Ref();
+}
+
+u64& StagingBufferPool::CacheBytes(MemoryUsage usage) {
+    return usage == MemoryUsage::DeviceLocal ? cache_bytes_[0]
+           : usage == MemoryUsage::Download  ? cache_bytes_[1]
+                                             : cache_bytes_[2];
 }
 
 StagingBufferPool::StagingBuffersCache& StagingBufferPool::GetCache(MemoryUsage usage) {
@@ -299,17 +428,40 @@ StagingBufferPool::StagingBuffersCache& StagingBufferPool::GetCache(MemoryUsage 
 }
 
 void StagingBufferPool::ReleaseCache(MemoryUsage usage) {
-    ReleaseLevel(GetCache(usage), current_delete_level);
+    ReleaseLevel(usage, current_delete_level);
 }
 
-void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
+void StagingBufferPool::ReleaseLevel(MemoryUsage usage, size_t log2) {
     constexpr size_t deletions_per_tick = 16;
-    auto& staging = cache[log2];
+    auto& staging = GetCache(usage)[log2];
     auto& entries = staging.entries;
     const size_t old_size = entries.size();
 
-    const auto is_deletable = [this](const StagingBuffer& entry) {
-        return scheduler.IsFree(entry.tick);
+    // Free, and unused for ~10 s of frames: buffers freed at once were created again a moment
+    // later by the next burst of uploads (ASTC transcodes, texture loads), a gigabyte of VRAM
+    // allocated and freed within two seconds in Ocarina of Time, with a freeze.
+    static constexpr u64 KeepFrames = 600;
+    // v360: and a reserve is kept whatever its age: textures come in bursts further apart than that
+    // (walking across Hyrule Field), and each burst created its buffers again on the GPU thread,
+    // up to a twentieth of its time just when it had the most to do. EDEN_NX2_STAGING_KEEP_MIB
+    // sets it for each kind of memory (0: none).
+    u64 keep_bytes = u64{VramPlan::Get().staging_mib} << 20;
+    if (usage == MemoryUsage::Upload) { // Or those made ahead would go and be made again
+        u64 ahead_bytes = 0;
+        for (u32 i = 0; i < AHEAD_LEVELS; ++i) {
+            ahead_bytes += u64{ahead_target[i]} << (AHEAD_FIRST + i);
+        }
+        keep_bytes = (std::max)(keep_bytes, ahead_bytes);
+    }
+    u64& cache_bytes = CacheBytes(usage);
+    const u64 buffer_bytes = 1ULL << log2;
+    const auto is_deletable = [&](const StagingBuffer& entry) {
+        if (!scheduler.IsFree(entry.tick) || frame_count - entry.used_frame <= KeepFrames ||
+            cache_bytes < keep_bytes + buffer_bytes) {
+            return false;
+        }
+        cache_bytes -= buffer_bytes;
+        return true;
     };
     const size_t begin_offset = (std::min)(staging.delete_index, old_size);
     const size_t end_offset = (std::min)(begin_offset + deletions_per_tick, old_size);
@@ -317,6 +469,9 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     size_t out = begin_offset;
     for (size_t i = begin_offset; i < end_offset; ++i) {
         if (is_deletable(entries[i])) {
+            if (log2 >= 22 && ahead_worker.joinable()) {
+                Dispose(std::make_shared<vk::Buffer>(std::move(entries[i].buffer)));
+            }
             continue;
         }
         if (out != i) {

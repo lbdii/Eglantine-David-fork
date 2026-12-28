@@ -28,6 +28,7 @@ namespace Tegra {
 class MemoryManager;
 namespace Engines {
 class AccelerateDMAInterface;
+class KeplerCompute;
 }
 namespace Control {
 struct ChannelState;
@@ -72,6 +73,10 @@ public:
     virtual void Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
                        VideoCommon::QueryPropertiesFlags flags, u32 payload, u32 subreport) = 0;
 
+    /// v311: an entry further on writes this index or vertex buffer address: bring in what is known
+    /// of it (`buffer` false), then its host buffer (true). For the thread that draws.
+    virtual void PrefetchGeometry(GPUVAddr gpu_addr, bool buffer) const noexcept {}
+
     /// Signal an uniform buffer binding
     virtual void BindGraphicsUniformBuffer(size_t stage, u32 index, GPUVAddr gpu_addr,
                                            u32 size) = 0;
@@ -101,6 +106,14 @@ public:
     virtual void FlushRegion(DAddr addr, u64 size,
                              VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
+    /// v515: FlushRegion for a thread of the game that waits for the data. What is left to do once
+    /// this returned (wait for the GPU and write the data to guest memory) is for that thread to
+    /// run, so that this one goes on drawing. Empty: all done.
+    [[nodiscard]] virtual std::function<void()> FlushRegionForReader(DAddr addr, u64 size) {
+        FlushRegion(addr, size);
+        return {};
+    }
+
     /// Writes the region's query reports to guest memory, waiting for pending host results.
     virtual void FlushQueryResults(DAddr addr, u64 size) {
         FlushRegion(addr, size, VideoCommon::CacheType::QueryCache);
@@ -114,6 +127,7 @@ public:
         /// Draws write the page: ask again with `past_sync` once the split's back ran the work
         /// before the last host-level wait (GpuSplit::WaitForSync)
         NeedsSync,
+        Late, ///< The GPU isn't done with it within the front's allowance (nx2_list_budget.h)
     };
     virtual GpuWrittenList ReadGpuWrittenCommandList([[maybe_unused]] DAddr addr,
                                                      [[maybe_unused]] std::span<u8> out,
@@ -249,8 +263,30 @@ public:
 
     [[nodiscard]] virtual Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() = 0;
 
+    /// nx2_frame_shadow.h: the back starts on the lists submitted in `epoch`.
+    virtual void Nx2OnListEpoch(u64 epoch) {}
+
     virtual void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                           std::span<const u8> memory) = 0;
+
+    /// v212 (render thread mode 3): AccelerateInlineToMemory in two halves. The guest memory
+    /// write runs at once on the back (the guest CPU may poll these words); the caches' part runs
+    /// later on the render thread, in order with the draws. False: not split, call the whole.
+    /// v225 (render thread mode 3): dispatches against `engine` (a compute twin holding a
+    /// snapshot) on the render thread. True when it went the plain way (no exception, no special
+    /// pass): only such programs are posted.
+    virtual bool Nx2DispatchComputeOn(Tegra::Engines::KeplerCompute& engine) {
+        return false;
+    }
+    /// v225: whether the last DispatchCompute went the plain way.
+    [[nodiscard]] virtual bool Nx2LastDispatchPlain() const {
+        return false;
+    }
+
+    virtual bool Nx2InlineWriteGuest(GPUVAddr address, size_t copy_size, std::span<const u8> memory) {
+        return false;
+    }
+    virtual void Nx2InlineCaches(GPUVAddr address, size_t copy_size, std::span<const u8> memory) {}
 
     /// Initialize disk cached resources for the game being emulated
     virtual void LoadDiskResources(u64 title_id, std::stop_token stop_loading,

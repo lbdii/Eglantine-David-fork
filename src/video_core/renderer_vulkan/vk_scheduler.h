@@ -252,6 +252,10 @@ public:
     void SetQueryCache(VideoCommon::QueryCacheBase<QueryCacheParams>& query_cache_) {
         query_cache = &query_cache_;
     }
+    /// The query cache goes away: what still ends a submission after it has no counters to close.
+    void ForgetQueryCache() {
+        query_cache = nullptr;
+    }
 
     // Registers a callback to perform on queue submission.
     void RegisterOnSubmit(std::function<void()>&& func) {
@@ -305,6 +309,11 @@ public:
         return pass_held && state.renderpass != VK_NULL_HANDLE &&
                state.framebuffer == framebuffer && !render_pass_has_stores &&
                deferred_clear.framebuffer == nullptr;
+    }
+
+    /// The same for whatever render pass is active now.
+    [[nodiscard]] bool CanRecordBeforeActivePass() const {
+        return CanRecordBeforeRenderPass(state.framebuffer);
     }
 
     /// Stages of the work recorded before a render pass. The work of all a pass's emulated mesh
@@ -393,6 +402,18 @@ public:
         return true;
     }
 
+    /// Binds sparse memory on the graphics queue, before anything submitted from now on (see
+    /// MasterSemaphore::BindSparse).
+    [[nodiscard]] VkResult BindSparse(const VkBindSparseInfo& info) {
+        std::scoped_lock lock{submit_mutex};
+        return master_semaphore->BindSparse(info);
+    }
+
+    /// Waits on the CPU for the sparse binds so far.
+    void WaitSparse() {
+        master_semaphore->WaitSparse();
+    }
+
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
         return master_semaphore->CurrentTick();
@@ -462,7 +483,7 @@ public:
                     std::this_thread::sleep_for(sleep_time - spin_tail);
                 }
                 while (std::chrono::steady_clock::now() < target_time) {
-                    std::this_thread::yield();
+                    Common::CpuRelax(); // not a yield (gpu_thread.cpp)
                 }
             } else if (frame_counter > max_frame_count) {
                 frame_counter = 0;
@@ -685,8 +706,11 @@ private:
     std::mutex execution_mutex;
     std::mutex reserve_mutex;
     std::mutex queue_mutex;
-    std::condition_variable_any event_cv;
+    std::condition_variable_any event_cv; ///< The queue is empty (WaitWorker)
+    u32 queue_waiters{};   ///< Threads in WaitWorker (guarded by queue_mutex)
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
+    std::atomic<u32> work_signal{}; ///< The worker sleeps on it
+    void WakeWorker();
     std::jthread worker_thread;
 
     std::chrono::steady_clock::duration frame_interval{};

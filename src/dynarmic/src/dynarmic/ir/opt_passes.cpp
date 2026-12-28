@@ -27,6 +27,7 @@
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/opt_passes.h"
+#include "dynarmic/ir/nx2_late_passes.h"
 #include "dynarmic/ir/type.h"
 #include "dynarmic/mcl/bit.hpp"
 
@@ -495,6 +496,10 @@ static void ReplaceUsesWith(IR::Inst& inst, bool is_32_bit, u64 value) {
     }
 }
 
+#ifdef NX2_OPBYTES
+u64 nx2_get_mismatch[8][8][2];
+#endif
+
 static void A64GetSetElimination(IR::Block& block) {
     using Iterator = IR::Block::iterator;
 
@@ -513,6 +518,8 @@ static void A64GetSetElimination(IR::Block& block) {
         TrackingType tracking_type;
         Iterator last_set_instruction;
         bool set_instruction_present = false;
+        /// register_value makes the whole register: it was written, or all of it was read.
+        bool whole = false;
     };
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
@@ -528,8 +535,76 @@ static void A64GetSetElimination(IR::Block& block) {
         info.tracking_type = tracking_type;
         info.set_instruction_present = true;
         info.last_set_instruction = set_inst;
+        info.whole = true;
     };
-    const auto do_get = [&block](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
+    // Eglantine v348: a register written with one width and read with another (ldrh w9, then
+    // add x9, x10, x9; ldr s0, then a vector by an element of v0) was stored and loaded back, and
+    // the store stayed even when the register was written again.
+    const auto zero_above = [](const IR::Value& value, size_t bits) {
+        if (value.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* const inst = value.GetInst();
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::A64GetS:
+            return true;
+        case IR::Opcode::A64GetD:
+        case IR::Opcode::VectorZeroUpper:
+            return bits == 64;
+        case IR::Opcode::ZeroExtendLongToQuad: {
+            const IR::Value low = inst->GetArg(0);
+            return bits == 64 || (low.IsImmediate() ? low.GetImmediateAsU64() <= 0xFFFFFFFFu
+                                                    : low.GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong);
+        }
+        default:
+            return false;
+        }
+    };
+    const auto converted = [&](const RegisterInfo& info, Iterator get_inst, TrackingType wanted) -> IR::Value {
+        A64::IREmitter ir{block};
+        ir.SetInsertionPointBefore(&*get_inst);
+        const IR::Value value = info.register_value;
+        const auto low = [&](size_t bits) -> IR::Value {
+            if (zero_above(value, bits)) {
+                return value;
+            }
+            return bits == 32 ? IR::Value{ir.ZeroExtendToQuad(ir.VectorGetElement(32, IR::U128{value}, 0))}
+                              : IR::Value{ir.VectorZeroUpper(IR::U128{value})};
+        };
+        switch (info.tracking_type) {
+        case TrackingType::W:
+            if (wanted == TrackingType::X && info.whole) {
+                return value.IsImmediate() ? IR::Value{u64{value.GetU32()}} : IR::Value{ir.ZeroExtendWordToLong(IR::U32{value})};
+            }
+            break;
+        case TrackingType::S:
+            if ((wanted == TrackingType::D || wanted == TrackingType::Q) && info.whole) {
+                return low(32);
+            }
+            break;
+        case TrackingType::D:
+            if (wanted == TrackingType::S) {
+                return low(32);
+            }
+            if (wanted == TrackingType::Q && info.whole) {
+                return low(64);
+            }
+            break;
+        case TrackingType::Q:
+            if (wanted == TrackingType::S || wanted == TrackingType::D) {
+                return low(wanted == TrackingType::S ? 32 : 64);
+            }
+            break;
+        default:
+            break;
+        }
+        return {};
+    };
+    static const bool convert = [] {
+        const char* const option = std::getenv("EDEN_NX2_JIT_WIDTHS");
+        return option == nullptr || option[0] != '0';
+    }();
+    const auto do_get = [&](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
         if (!info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
         } else if (!info.register_value.IsEmpty()
@@ -544,10 +619,18 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             }
+        } else if (const IR::Value other = !info.register_value.IsEmpty() && convert ? converted(info, get_inst, tracking_type) : IR::Value{}; !other.IsEmpty()) {
+            get_inst->ReplaceUsesWith(other);
         } else {
+#ifdef NX2_OPBYTES
+            if (!info.register_value.IsEmpty()) {
+                ++nx2_get_mismatch[size_t(info.tracking_type)][size_t(tracking_type)][info.set_instruction_present ? 1 : 0];
+            }
+#endif
             info = {};
             info.register_value = IR::Value(&*get_inst);
             info.tracking_type = tracking_type;
+            info.whole = tracking_type != TrackingType::W && tracking_type != TrackingType::S && tracking_type != TrackingType::D;
         }
     };
     for (auto inst = block.instructions.begin(); inst != block.instructions.end(); ++inst) {
@@ -1474,6 +1557,9 @@ void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization:
         Optimization::DeadCodeElimination(block);
     }
     Optimization::IdentityRemovalPass(block);
+#ifdef ARCHITECTURE_x86_64
+    Optimization::Nx2LatePasses(block, conf);
+#endif
     if (!conf.HasOptimization(OptimizationFlag::DisableVerification)) {
         Optimization::VerificationPass(block);
     }

@@ -8,6 +8,8 @@
 
 #include <chrono>
 
+#include "common/common_types.h"
+
 namespace Vulkan::DriverBuildReport {
 
 enum class Kind { Graphics, Compute };
@@ -27,6 +29,24 @@ public:
     PrecacheScope(const PrecacheScope&) = delete;
     PrecacheScope& operator=(const PrecacheScope&) = delete;
 };
+
+/// True on a thread inside a PrecacheScope.
+[[nodiscard]] bool OnPrecacheThread();
+
+/// The probe of what the driver's cache shares between pipelines (PipelineCache::ProbeDriverCache):
+/// how this thread builds, and what its last build was.
+struct Probe {
+    u32 salt{};     ///< Not 0: an unused constant that makes the modules new to the driver
+    bool capture{}; ///< Through the binary store, as the game's own builds
+    bool library{}; ///< Compiled as library parts, then linked
+    u32 build{};    ///< Counts the builds: parts of earlier ones aren't taken from our memory
+    bool save_parts{}; ///< Built the way the precache does
+    bool runtime{}; ///< Built the way the game's pipelines are
+    u64 fragment_key{}, vertex_key{}; ///< Out: the driver's keys of the saved shader parts
+    u64 key{};      ///< Out: the driver's key of the pipeline, with `capture`
+    double ms{};    ///< Out: time in the driver
+};
+Probe& CurrentProbe();
 
 /// Logs the builds since the last summary (the pipelines built at boot) and starts over.
 void LogSummary(const char* when);

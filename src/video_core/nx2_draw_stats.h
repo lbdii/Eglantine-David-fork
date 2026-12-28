@@ -62,10 +62,17 @@ inline constexpr std::array<const char*, static_cast<size_t>(Site::Count)> SiteN
     "lock: PrepareDraw",      "lock: inline memory",  "lock: invalidation",
     "lock: CPU write fault"};
 
+/// Compiled out by default, like Nx2Profile's zones.
+#ifndef EDEN_NX2_PROFILE_BUILD
+[[nodiscard]] constexpr bool Enabled() {
+    return false;
+}
+#else
 [[nodiscard]] inline bool Enabled() {
     static const bool enabled = std::getenv("EDEN_NX2_BIND_STATS") != nullptr;
     return enabled;
 }
+#endif
 
 /// EDEN_NX2_BIND_STATS=hash also compares uniform buffer contents with the slot's previous bind
 /// (which costs time: use it for the hit rates only, not the timings).

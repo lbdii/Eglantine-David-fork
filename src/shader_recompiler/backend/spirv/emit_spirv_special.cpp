@@ -186,6 +186,16 @@ void EmitEpilogue(EmitContext& ctx) {
     }
     if (ctx.stage == Stage::Fragment) {
         AlphaTest(ctx);
+        if (Sirit::ValidId(ctx.demoted)) {
+            const Id kill_label{ctx.OpLabel()};
+            const Id end_label{ctx.OpLabel()};
+            const Id demoted{ctx.OpLoad(ctx.U1, ctx.demoted)};
+            ctx.OpSelectionMerge(end_label, spv::SelectionControlMask::MaskNone);
+            ctx.OpBranchConditional(demoted, kill_label, end_label);
+            ctx.AddLabel(kill_label);
+            ctx.OpKill();
+            ctx.AddLabel(end_label);
+        }
     }
 }
 

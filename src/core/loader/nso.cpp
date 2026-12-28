@@ -34,6 +34,8 @@
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/thunk_encoding.h"
 #include "core/hle/service/nx2_oot_time.h"
+#include "core/arm/dynarmic/nx2_oot_native.h"
+#include "core/arm/dynarmic/nx2_oot_zstd.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
 
@@ -482,6 +484,8 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                             : Settings::NvnHleReasonText(choice.reason));
     }
     if (name == "main" && process.GetProgramId() == Common::GameIds::OcarinaOfTimeProgramId) {
+        Core::Nx2OotNative::Patch(std::span{codeset.memory}.subspan(module_start));
+        Core::Nx2OotZstd::Patch(std::span{codeset.memory}.subspan(module_start));
         const size_t hook = module_start + Service::Nx2OotTime::HookOffset;
         u32 word = 0;
         if (codeset.memory.size() >= hook + sizeof(word)) {
@@ -490,6 +494,15 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         process.SetOotDeltaAddress(word == Service::Nx2OotTime::HookInstruction
                                        ? load_base + module_start + Service::Nx2OotTime::DeltaOffset
                                        : 0);
+        // The built-in patches are for one version; the others get the same here.
+        const auto& disabled = Settings::values.disabled_addons[process.GetProgramId()];
+        if (std::ranges::find(disabled, "Max Resolution (built-in)") == disabled.end()) {
+            Core::Nx2OotNative::PatchResolution(std::span{codeset.memory}.subspan(module_start));
+        }
+        const bool wanted = std::ranges::find(disabled, "Real-time speed (built-in)") == disabled.end();
+        Service::Nx2OotTime::g_step_hooked =
+            word != Service::Nx2OotTime::HookInstruction && wanted &&
+            Core::Nx2OotNative::PatchFrameStep(std::span{codeset.memory}.subspan(module_start));
     }
     if (frame_interval_offset != 0) {
         process.SetFrameIntervalAddresses(load_base + module_start + frame_interval_offset,

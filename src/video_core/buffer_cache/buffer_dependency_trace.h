@@ -54,6 +54,20 @@ public:
         return active_shader;
     }
 
+    /// Each written range that touches [begin, end), with its last writer.
+    template <typename Func>
+    void ForEachWriter(DAddr begin, DAddr end, Func&& func) const {
+        auto it = ranges.upper_bound(begin);
+        if (it != ranges.begin()) {
+            --it;
+        }
+        for (; it != ranges.end() && it->first < end; ++it) {
+            if (it->second.end > begin) {
+                func(it->first, it->second.end, it->second.origin);
+            }
+        }
+    }
+
     void Write(DAddr begin, u64 size, Origin origin) {
         if (!Valid(begin, size)) {
             ++drops;

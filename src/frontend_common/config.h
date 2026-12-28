@@ -10,6 +10,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <string>
 #include "common/settings.h"
 
@@ -54,6 +55,15 @@ public:
     /// apply before the config loads. Leaves it unchanged when the file doesn't set it.
     static void ReadGlobalSettingEarly(const std::string& config_name,
                                        Settings::BasicSetting& setting);
+
+    /// Writes these settings, as they are now, to a game's own configuration file and nothing
+    /// else: what the status bar changes while the game runs is there at its next start.
+    static void StoreGameChoices(const std::string& config_name,
+                                 std::span<const Settings::BasicSetting* const> settings,
+                                 bool upscaler_off);
+
+    /// Whether the user turned the replacement of this game's upscaler off (StoreGameChoices).
+    [[nodiscard]] static bool ReadGameUpscalerOff(const std::string& config_name);
 
 protected:
     explicit Config(ConfigType config_type = ConfigType::GlobalConfig);

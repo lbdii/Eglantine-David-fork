@@ -12,7 +12,7 @@
 #include <span>
 #include <vector>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/common_types.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/query_base.h"

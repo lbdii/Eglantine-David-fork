@@ -50,6 +50,11 @@ struct Profile {
     bool support_viewport_mask{};
     bool support_typeless_image_loads{};
     bool support_demote_to_helper_invocation{};
+    /// Discarded pixels are also killed at the end of the program. AMD's driver writes the color of
+    /// those that lived on as helpers (their neighbours in a 2x2 block were kept) when the fragment
+    /// program is a pipeline library part: what comes out of the rest of the program for them, often
+    /// not a number, drew white outlines around fog, clouds and dust.
+    bool kill_demoted_at_end{};
     bool support_int64_atomics{};
     bool support_shared_int64_atomics{};
     bool support_derivative_control{};
@@ -77,6 +82,8 @@ struct Profile {
     /// Fragment outputs have to be declared even if they are not written to avoid undefined values.
     /// See Ori and the Blind Forest's main menu for reference.
     bool need_declared_frag_colors{};
+    /// Positions need the Invariant decoration to come out the same in two programs
+    bool need_invariant_position{};
     /// Prevents fast math optimizations that may cause inaccuracies
     bool need_fastmath_off{};
     /// Some GPU vendors use a different rounding precision when calculating texture pixel

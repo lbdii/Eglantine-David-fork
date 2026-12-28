@@ -4,11 +4,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdio>
+#include <atomic>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <thread>
 #include <string>
 
 #include <QApplication>
@@ -26,6 +30,8 @@
 #include "frontend_common/config.h"
 #include "startup_checks.h"
 #include "video_core/renderer_vulkan/nvn/nvn_debug.h"
+#include "video_core/shader_warm/shader_warm_builder.h"
+#include "common/nx2_heap.h"
 #include "yuzu/nx2_switches.h"
 
 #if YUZU_ROOM
@@ -203,9 +209,73 @@ static std::filesystem::path GetSwitchExeDirectory(const char* argv0) {
 #endif
 }
 
+// v394: the values this build was tuned with, so it runs the same without any nx2_switches.txt. The
+// files and the environment go over them; EDEN_NX2_BUILTIN=0 in the environment leaves them out.
+// Those that depend on the machine adapt to it: the CPU layout needs a hybrid processor with six
+// performance cores and does nothing elsewhere, and the workers follow the number of threads.
+static void AddBuiltinSwitches(std::map<std::string, std::string>& entries) {
+    if (const char* value = std::getenv("EDEN_NX2_BUILTIN"); value != nullptr && value[0] == '0') {
+        return;
+    }
+    static constexpr std::pair<const char*, const char*> values[]{
+        {"EDEN_NX2_TEMPORAL_CLIP", "2.0"},
+        {"EDEN_NX2_TEMPORAL_WEIGHT", "0.08"},
+        {"EDEN_NX2_TEMPORAL_KERNEL_MOTION", "2.0"},
+        {"EDEN_NX2_ASYNC_COMPUTE", "1"},
+        {"EDEN_NX2_ACQUIRE_OPTIMISTIC", "1"},
+        {"EDEN_NX2_LIST_SPECULATE", "8"},
+        {"EDEN_NX2_FRAMES_AHEAD", "1"},
+        {"EDEN_NX2_YIELD_COALESCE", "8"},
+        {"EDEN_NX2_YIELD_PAUSE_US", "0"},
+        {"EDEN_NX2_CPU_LAYOUT", "pq"},
+        {"EDEN_NX2_PQ_OTHERS_PLUS", "1"},
+        {"EDEN_NX2_PQ_SIB", "23"},
+        {"EDEN_NX2_READ_TRAPS", "0"},
+        {"EDEN_NX2_COMPUTE_PRECACHE", "0"},
+        {"EDEN_NX2_INDIRECT_DISPATCH", "2"},
+        {"EDEN_NX2_INDIRECT_TASK", "1"},
+        {"EDEN_NX2_OCCLUSION_VISIBLE", "1"},
+        {"EDEN_NX2_FENCE_BATCH", "1"},
+        {"EDEN_NX2_FENCE_WAIT", "host"},
+        {"EDEN_NX2_SPLIT", "2"},
+        {"EDEN_NX2_BACK_SPIN", "8192"},
+        {"EDEN_NX2_GPL", "1"},
+        {"EDEN_NX2_FAST_FIRST", "0"},
+        {"EDEN_NX2_RENDER_THREAD", "0"},
+        {"EDEN_NX2_UNSWIZZLE_SCALED", "1"},
+        {"EDEN_NX2_OOT_SHADOW_SKIP", "0"},
+        {"EDEN_NX2_VI_SKIP", "1"},
+        {"EDEN_NX2_TC_PARK", "1"},
+        {"EDEN_NX2_BANK_TRUST", "3"},
+        {"EDEN_NX2_OOT_FAST", "8"},
+        {"EDEN_NX2_OOT_NATIVE", "1"},
+        {"EDEN_NX2_OOT_ZSTD", "1"},
+        {"EDEN_NX2_SAMPLED_BINDINGS", "1"},
+        {"EDEN_NX2_PREDICT_QMD", "1"},
+        {"EDEN_NX2_PERF_OFF", "preflush_aging,acquire_skip_writer,acquire_back_wait,"
+                              "storage_binding_cache,program_bindings"},
+        {"EDEN_JIT_CODE_CACHE_MB", "1024"},
+        {"EDEN_JIT_NATIVE_LSE", "0"},
+        {"EDEN_JIT_REG_MOVES", "1"},
+        {"EDEN_JIT_ZEXT_ALIAS", "1"},
+        {"EDEN_JIT_NO_FRAME", "1"},
+        {"EDEN_JIT_FAST_FORWARD_LINK", "1"},
+        {"EDEN_JIT_NZCV_REUSE", "1"},
+    };
+    for (const auto& [name, value] : values) {
+        entries.insert_or_assign(name, value);
+    }
+    const unsigned threads = (std::max)(std::thread::hardware_concurrency(), 4U);
+    entries.insert_or_assign("EDEN_NX2_PIPELINE_WORKERS",
+                             std::to_string((std::max)(threads * 3 / 8, 2U)));
+    entries.insert_or_assign("EDEN_NX2_TRANSLATION_THREADS",
+                             std::to_string((std::max)(threads / 4, 2U)));
+}
+
 static void LoadNx2Switches(const char* argv0) {
     // Later files overwrite earlier entries; the real environment is checked only at the end.
     std::map<std::string, std::string> entries;
+    AddBuiltinSwitches(entries);
     if (const auto exe_dir = GetSwitchExeDirectory(argv0); !exe_dir.empty()) {
         ParseSwitchFile(exe_dir / "nx2_switches.txt", entries);
     }
@@ -222,6 +292,104 @@ static void LoadNx2Switches(const char* argv0) {
     }
 }
 
+#ifdef _WIN32
+/// The driver crashed on a set of shaders being compiled ahead: the set is left out from now on, and
+/// the program starts again to compile the others.
+static void ResumePrecompileAfterCrash() {
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    const auto mode = ShaderWarm::CurrentPrecompile().mode.load();
+    if (!ShaderWarm::NoteCrashedSet() || mode == ShaderWarm::PrecompileMode::None ||
+        ShaderWarm::PrecompileGamePath().empty()) {
+        return;
+    }
+    wchar_t count_text[16]{};
+    GetEnvironmentVariableW(L"EDEN_NX2_PRECOMPILE_RESUMED", count_text, 16);
+    const int count = _wtoi(count_text) + 1;
+    constexpr int MaxRestarts = 40;
+    if (count > MaxRestarts) {
+        return;
+    }
+    SetEnvironmentVariableW(L"EDEN_NX2_PRECOMPILE_RESUMED", std::to_wstring(count).c_str());
+    SetEnvironmentVariableW(L"EDEN_NX2_PRECOMPILE",
+                            mode == ShaderWarm::PrecompileMode::All ? L"all" : L"heavy");
+    wchar_t exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) {
+        return;
+    }
+    std::wstring command =
+        L"\"" + std::wstring{exe} + L"\" \"" + ShaderWarm::PrecompileGamePath() + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                       &process)) {
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+}
+
+/// user\log\crash.txt: the exception and the calls that led to it, as offsets in the program (or
+/// module), appended for each crash.
+static LONG WINAPI WriteCrashReport(EXCEPTION_POINTERS* info) {
+    static std::atomic_bool written{};
+    if (written.exchange(true)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "crash.txt";
+    const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    char line[400];
+    const auto put = [&](int length) {
+        DWORD count;
+        WriteFile(file, line, static_cast<DWORD>(std::max(length, 0)), &count, nullptr);
+    };
+    const EXCEPTION_RECORD& record = *info->ExceptionRecord;
+    PWSTR name = nullptr;
+    GetThreadDescription(GetCurrentThread(), &name);
+    SYSTEMTIME time;
+    GetLocalTime(&time);
+    put(std::snprintf(line, sizeof(line),
+                      "%04d-%02d-%02d %02d:%02d:%02d exception %08lx, access %llu at %llx, thread %ls\r\n",
+                      time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond,
+                      record.ExceptionCode,
+                      record.NumberParameters > 1 ? record.ExceptionInformation[0] : 0ULL,
+                      record.NumberParameters > 1 ? record.ExceptionInformation[1] : 0ULL,
+                      name ? name : L"?"));
+    CONTEXT context = *info->ContextRecord;
+    for (int depth = 0; depth < 48 && context.Rip != 0; ++depth) {
+        HMODULE module = nullptr;
+        char module_name[MAX_PATH]{};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(context.Rip), &module)) {
+            GetModuleFileNameA(module, module_name, sizeof(module_name));
+        }
+        const char* const base = std::strrchr(module_name, '\\');
+        put(std::snprintf(line, sizeof(line), "  %s+%llx\r\n", base ? base + 1 : "?",
+                          context.Rip - reinterpret_cast<DWORD64>(module)));
+        DWORD64 image = 0;
+        const auto function = RtlLookupFunctionEntry(context.Rip, &image, nullptr);
+        if (function == nullptr) {
+            if (depth != 0 || IsBadReadPtr(reinterpret_cast<void*>(context.Rsp), 8)) {
+                break;
+            }
+            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
+            context.Rsp += 8;
+            continue;
+        }
+        void* handler_data;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, function, &context, &handler_data,
+                         &frame, nullptr);
+    }
+    CloseHandle(file);
+    ResumePrecompileAfterCrash();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 int main(int argc, char* argv[]) {
 #ifdef ENABLE_UPDATE_CHECKER
     // Before anything of the emulator starts: the builder only clones, builds and installs.
@@ -232,6 +400,10 @@ int main(int argc, char* argv[]) {
     }
 #endif
     LoadNx2Switches(argv[0]);
+    Common::Nx2Heap::Start();
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(WriteCrashReport);
+#endif
     Vulkan::Nvn::Debug::Reload();
     // Before StartupChecks: its Vulkan check is the first thing to load a GPU driver. The config
     // isn't loaded yet, so the setting is read from the file.

@@ -13,7 +13,14 @@
 #include <cstring>
 #include <type_traits>
 
+#include "common/game_ids.h"
+#include "common/nx2_live.h"
+#include "common/nx2_sched_trace.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/arm/arm_interface.h"
+#include "core/arm/debug.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/core.h"
 #include "core/debugger/trace_hooks.h"
 #include "core/hle/kernel/k_process.h"
@@ -2505,6 +2512,80 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
     default: UNREACHABLE_MSG("Unhandled SVC {:#x}!", imm);
     }
 }
+// v236 (Ocarina of Time): sead::MainThread runs the serial parts of each frame on core 0, at the
+// priority of the job worker pinned there (44): when it wakes while the worker runs a job, it
+// waits for that job to end. EDEN_NX2_OOT_MAIN_BOOST=<n> raises its base priority by n (it
+// preempts the worker). The thread is found by name after its 4,096th and 65,536th SVC.
+// v302: "Presentation Thread" submits each frame and presents it, at a lower priority than every
+// job worker: once woken it waited for one of them to finish (0.6 ms a frame).
+// EDEN_NX2_OOT_PRESENT_BOOST=<n> (live: present_boost): its priority is raised by n.
+static void Nx2BoostPresentThread(Core::System& system, KThread& thread) {
+    static const s64 setting = [] {
+        const char* value = std::getenv("EDEN_NX2_OOT_PRESENT_BOOST");
+        return value != nullptr ? static_cast<s64>(std::strtol(value, nullptr, 10)) : s64{0};
+    }();
+    const s32 boost =
+        static_cast<s32>(Common::Nx2Live::Get(Common::Nx2Live::PresentBoost, setting));
+    if (boost == thread.nx2_present_boost || thread.nx2_present_priority < 0) {
+        return;
+    }
+    if (thread.nx2_present_priority == 0) {
+        const auto name = Core::GetThreadName(&thread);
+        if (Settings::GetCurrentProgramID() != Common::GameIds::OcarinaOfTimeProgramId || !name) {
+            return;
+        }
+        if (*name != "Presentation Thread") {
+            thread.nx2_present_priority = -1;
+            return;
+        }
+        thread.nx2_present_priority = thread.GetBasePriority();
+    }
+    thread.nx2_present_boost = boost;
+    auto& kernel = system.Kernel();
+    const s32 raised = thread.nx2_present_priority - boost;
+    if (raised < Svc::HighestThreadPriority ||
+        !GetCurrentProcess(kernel).CheckThreadPriority(raised)) {
+        LOG_INFO(Kernel_SVC, "OoT presentation thread: priority {} not allowed", raised);
+        return;
+    }
+    thread.SetBasePriority(kernel, raised);
+    LOG_INFO(Kernel_SVC, "OoT presentation thread: priority {}", raised);
+}
+
+static void Nx2BoostMainThread(Core::System& system, KThread& thread) {
+    static const s32 boost = [] {
+        const char* value = std::getenv("EDEN_NX2_OOT_MAIN_BOOST");
+        return value != nullptr ? static_cast<s32>(std::strtol(value, nullptr, 10)) : 0;
+    }();
+    if (boost <= 0 || thread.nx2_boost_svcs > 65536) {
+        return;
+    }
+    const u32 count = ++thread.nx2_boost_svcs;
+    if (count != 4096 && count != 65536) {
+        return;
+    }
+    if (Settings::GetCurrentProgramID() != Common::GameIds::OcarinaOfTimeProgramId) {
+        thread.nx2_boost_svcs = 65537;
+        return;
+    }
+    const auto name = Core::GetThreadName(&thread);
+    if (!name || *name != "sead::MainThread") {
+        return;
+    }
+    thread.nx2_boost_svcs = 65537;
+    auto& kernel = system.Kernel();
+    const s32 base = thread.GetBasePriority();
+    const s32 raised = base - boost;
+    if (raised < Svc::HighestThreadPriority ||
+        !GetCurrentProcess(kernel).CheckThreadPriority(raised)) {
+        LOG_INFO(Kernel_SVC, "OoT main thread boost: priority {} -> {} not allowed", base, raised);
+        return;
+    }
+    thread.SetBasePriority(kernel, raised);
+    LOG_INFO(Kernel_SVC, "OoT main thread boost: thread {} priority {} -> {}", thread.GetThreadId(),
+             base, raised);
+}
+
 /// Dispatches SVC `imm` for the current thread, with optional tracing and trace-hook reporting.
 void Call(Core::System& system, u32 imm) {
     auto& kernel = system.Kernel();
@@ -2512,6 +2593,8 @@ void Call(Core::System& system, u32 imm) {
     std::array<uint64_t, 8> args;
     kernel.CurrentPhysicalCore().SaveSvcArguments(process, args);
     GetCurrentThread(kernel).SetEnteredKernel();
+    Nx2BoostMainThread(system, GetCurrentThread(kernel));
+    Nx2BoostPresentThread(system, GetCurrentThread(kernel));
     // Inputs for a trace observer (the call overwrites args with its outputs); only copied when
     // one listens, so an unset hook costs one relaxed load per SVC.
     const auto svc_hook = Core::Trace::g_svc_hook.load(std::memory_order_relaxed);
@@ -2585,6 +2668,23 @@ void Call(Core::System& system, u32 imm) {
     } else {
         namespace Spikes = VideoCommon::Nx2Spikes;
         const bool spikes = Spikes::Counting();
+        const bool traced = Common::Nx2SchedTrace::On();
+        if (traced) [[unlikely]] {
+            Common::Nx2SchedTrace::Note(
+                Common::Nx2SchedTrace::Type::SvcIn,
+                static_cast<u32>(kernel.CurrentPhysicalCoreIndex()),
+                static_cast<u32>(GetCurrentThread(kernel).GetThreadId()), static_cast<u16>(imm),
+                GetArg64(args, 0), GetArg64(args, 1));
+        }
+        SCOPE_EXIT {
+            if (traced) [[unlikely]] {
+                Common::Nx2SchedTrace::Note(
+                    Common::Nx2SchedTrace::Type::SvcOut,
+                    static_cast<u32>(kernel.CurrentPhysicalCoreIndex()),
+                    static_cast<u32>(GetCurrentThread(kernel).GetThreadId()),
+                    static_cast<u16>(imm));
+            }
+        };
         const auto started = spikes ? Spikes::Clock::now() : Spikes::Clock::time_point{};
         if (process.Is64Bit()) {
             Call64(system, imm, args);

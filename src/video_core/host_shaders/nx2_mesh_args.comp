@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// This build: an emulated mesh draw whose workgroup count GPU work wrote (Ocarina of Time's
+// culled foliage, a DrawArrays macro's {count, first}). One invocation writes the mesh dispatch
+// (VkDispatchIndirectCommand at word 0) and the emulation's draw (VkDrawIndirectCommand at word 4:
+// count * vertices_per_group vertices), with the count clamped to the output's capacity.
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Source {
+    uint source[];
+};
+
+layout(std430, binding = 1) writeonly buffer Destination {
+    uint destination[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint source_word;
+    uint vertices_per_group;
+    uint max_groups;
+} pc;
+
+void main() {
+    const uint count = min(source[pc.source_word], pc.max_groups);
+    destination[0] = count;
+    destination[1] = 1u;
+    destination[2] = 1u;
+    destination[3] = 0u;
+    destination[4] = count * pc.vertices_per_group;
+    destination[5] = 1u;
+    destination[6] = 0u;
+    destination[7] = 0u;
+}

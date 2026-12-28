@@ -5,7 +5,7 @@
 
 #include <string>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 
 namespace OpenGL {

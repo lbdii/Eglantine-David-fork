@@ -23,6 +23,7 @@
 #include <QPushButton>
 #include <QTimer>
 #include <QTranslator>
+#include "yuzu/home/french.h"
 #include <qaction.h>
 
 #include "common/common_types.h"
@@ -76,6 +77,11 @@ class ConfigurePostProcessing;
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
+class GameArtwork;
+class HomeView;
+class HomeMenus;
+class GameBar;
+class ControllerNavigation;
 
 class QtAmiiboSettingsDialog;
 class QtControllerSelectorDialog;
@@ -378,6 +384,8 @@ private slots:
     void OnGameListVerifyIntegrity(const std::string& game_path);
     void OnGameListConvertToNup(const std::string& game_path);
     void OnGameListPrepareShaderWarm(u64 program_id, const std::string& game_path);
+    void StartPrecompile(const QString& game_path, bool all);
+    void OnPrecompileFinished();
     void OnGameListDeleteShaderWarm(u64 program_id);
     void OnGameListExtractNup(const std::string& game_path);
     void OnGameListExtractMusic(const std::string& game_path);
@@ -393,6 +401,8 @@ private slots:
     void OnMenuLoadFolder();
     void IncrementInstallProgress();
     void OnMenuInstallToNAND();
+    void InstallFiles(QStringList filenames);
+    void ToggleGameUpscaler();
     void OnMenuRecentFile();
     void OnConfigure();
     void OnConfigureProfiles();
@@ -405,6 +415,10 @@ private slots:
     void OnTasReset();
     void OnToggleGraphicsAPI();
     void OnToggleDockedMode();
+    /// Before the status bar changes a setting: while a game runs, its own value changes.
+    void KeepForGame(Settings::BasicSetting& setting);
+    /// After: what the status bar chose for the running game is there at its next start.
+    void StoreGameChoices();
     void OnToggleGpuAccuracy();
     void OnToggleGraphicsPath();
     void OnToggleAdaptingFilter();
@@ -454,6 +468,7 @@ private slots:
     void OnCreateHomeMenuDesktopShortcut();
     void OnCreateHomeMenuApplicationMenuShortcut();
     void OnCaptureScreenshot();
+    void OnScreenshotSaved(const QString& path);
     /// Checks for decryption keys; `prompt` asks to install them when they are missing.
     void OnCheckFirmwareDecryption(bool prompt = true);
 #ifdef __unix__
@@ -559,6 +574,42 @@ private:
 #endif
 
     GameListPlaceholder* game_list_placeholder = nullptr;
+
+    // The console-like home screen, in place of the game list, the menus and the status bar.
+    void InitializeHome();
+    void InitializeGameBar();
+    /// Shows what should be on screen while no game runs in this window.
+    void UpdateHome();
+    void FillHome();
+    /// Pauses the game and shows the home over it; and the way back.
+    void TellNoDriver();
+    /// Asks what has to be known before the first start of a game, then calls `play`.
+    void AskBeforeStart(const QString& path, u64 program_id, std::function<void()> play);
+    void AskFrameRate(u64 program_id, std::function<void()> play);
+    void NextFrameRate();
+    void ShowHomeOverGame();
+    void ResumeFromHome();
+    /// From the home: goes on with the game that waits, or closes it and starts this one.
+    void PlayFromHome(const QString& path, u64 program_id);
+    void HandleHomeKey(int key);
+    /// The keys of a controller for a dialog or a menu of the old interface.
+    void DriveDialog(QWidget* window, int key);
+    void UpdateGameBar();
+    /// The picture is always drawn at the game's own size and enlarged by ScaleForce.
+    static void FixScaling();
+    HomeView* home_view = nullptr;
+    HomeMenus* home_menus = nullptr;
+    GameBar* game_bar = nullptr;
+    QWidget* old_status_widgets = nullptr; ///< Never shown
+    QTimer home_repeat;
+    int home_repeated_key{};
+    bool home_over_game{};
+    u64 running_program_id{};
+    QString running_title;
+    bool show_screenshot{}; ///< Asked with the mouse: its folder opens
+    static QString ScreenshotFolder(const QString& title, u64 title_id);
+    GameArtwork* home_artwork = nullptr;
+    ControllerNavigation* home_navigation = nullptr;
 
     std::vector<VkDeviceInfo::Record> vk_device_records;
 
@@ -666,6 +717,7 @@ private:
     HotkeyRegistry hotkey_registry;
 
     QTranslator translator;
+    FrenchWords french;
 
     // Install progress dialog
     QProgressDialog* install_progress = nullptr;

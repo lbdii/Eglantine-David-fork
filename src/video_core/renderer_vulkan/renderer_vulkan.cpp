@@ -7,6 +7,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -17,9 +18,15 @@
 
 #include <fmt/ranges.h>
 
+#include "common/nx2_front_wait.h"
+#include "common/nx2_live.h"
 #include "common/game_presets.h"
 #include "common/driver_shader_cache.h"
+#include "common/cpu_features.h"
 #include "common/logging.h"
+#include "common/spin_recursive_mutex.h"
+#include "common/nx2_sampler.h"
+#include "common/nx2_wake_trace.h"
 #include <ranges>
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -33,6 +40,7 @@
 #include "video_core/post_processing/fx_chain.h"
 #endif
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
+#include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/nvn/nvn_settings_notice.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
 #include "video_core/shader_log.h"
@@ -194,6 +202,7 @@ try
 #endif
 {
 
+    Common::Nx2GpuSensors::Start();
     if (Settings::values.renderer_force_max_clock.GetValue() && device.ShouldBoostClocks()) {
         turbo_mode.emplace(instance, dld);
         scheduler.RegisterOnSubmit([this] { turbo_mode->QueueSubmitted(); });
@@ -270,6 +279,139 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     SCOPE_EXIT {
         render_window.OnFrameDisplayed();
     };
+    Common::Nx2Live::g_frames.fetch_add(1, std::memory_order_relaxed);
+    {
+        // Spike frames: what the GPU threads did between this composite and the previous one.
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point last = Clock::now();
+        static u64 last_wait{}, last_entries{}, last_front{}, last_draws{}, last_flush{},
+            last_flushes{}, last_idle{}, last_pending{};
+        static u64 spikes{};
+        auto& f = VideoCommon::g_nx2_frame;
+        const Clock::time_point now = Clock::now();
+        const u64 wait = f.back_wait_ns.load(std::memory_order_relaxed);
+        const u64 entries = f.back_entries.load(std::memory_order_relaxed);
+        const u64 front = f.front_wait_ns.load(std::memory_order_relaxed);
+        const u64 draws = f.draws.load(std::memory_order_relaxed);
+        const u64 flush = f.flush_ns.load(std::memory_order_relaxed);
+        const u64 flushes = f.flush_count.load(std::memory_order_relaxed);
+        const u64 front_idle = f.front_idle_ns.load(std::memory_order_relaxed);
+        const u64 front_pending = f.front_pending_ns.load(std::memory_order_relaxed);
+        const double wall = std::chrono::duration<double, std::milli>(now - last).count();
+        // v126: at most 30 lines per 10 s instead of 400 in all (they ran out in heavy areas).
+        static Clock::time_point window_start = now;
+        if (now - window_start > std::chrono::seconds(10)) {
+            window_start = now;
+            spikes = 0;
+        }
+        if (wall > 38.0) {
+            Common::g_nx2_spike_us.store(static_cast<unsigned>(wall * 1000.0));
+            Common::g_nx2_spike_count.fetch_add(1);
+        }
+        if (wall > 28.0 && spikes++ < 30) {
+            LOG_WARNING(Render_Vulkan,
+                        "Spike frame {:.1f} ms: back waited {:.1f} ms ({} entries), front waited "
+                        "for the back {:.1f} ms, {} draws, CPU reads of GPU data {} ({:.1f} ms); "
+                        "front waited for the game {:.1f} ms (new lists) + {:.1f} ms (CPU "
+                        "semaphores)",
+                        wall, (wait - last_wait) / 1e6, entries - last_entries,
+                        (front - last_front) / 1e6, draws - last_draws, flushes - last_flushes,
+                        (flush - last_flush) / 1e6, (front_idle - last_idle) / 1e6,
+                        (front_pending - last_pending) / 1e6);
+            if (Common::Nx2WakeTrace::Enabled()) [[unlikely]] {
+                const auto wakes =
+                    Common::Nx2WakeTrace::Recent(static_cast<u64>((wall + 30.0) * 1e6));
+                LOG_WARNING(Render_Vulkan, "Spike wakes:{}",
+                            Common::Nx2WakeTrace::Describe(wakes, Common::Nx2WakeTrace::Now()));
+            }
+        }
+        // EDEN_NX2_FRAME_LOG=1 (diagnostic): the load of the last 30 frames, twice a second or so.
+        static const bool frame_log = [] {
+            const char* value = std::getenv("EDEN_NX2_FRAME_LOG");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (frame_log) [[unlikely]] {
+            static u32 frames = 0;
+            static double total = 0, longest = 0;
+            static u64 sum_draws = 0, sum_entries = 0, sum_wait = 0, sum_front = 0;
+            ++frames;
+            total += wall;
+            longest = (std::max)(longest, wall);
+            sum_draws += draws - last_draws;
+            sum_entries += entries - last_entries;
+            sum_wait += wait - last_wait;
+            sum_front += front - last_front;
+            static u64 sum_idle = 0, sum_pending = 0;
+            sum_idle += front_idle - last_idle;
+            sum_pending += front_pending - last_pending;
+            if (frames == 30) {
+                static std::array<u64, 8> gaps_before{};
+                std::array<double, 8> gaps{};
+                for (size_t i = 0; i < 4; ++i) {
+                    const u64 count = f.gap_count[i].load(std::memory_order_relaxed);
+                    const u64 ns = f.gap_ns[i].load(std::memory_order_relaxed);
+                    gaps[i] = static_cast<double>(count - gaps_before[i]) / 30.0;
+                    gaps[4 + i] = static_cast<double>(ns - gaps_before[4 + i]) / 30e6;
+                    gaps_before[i] = count;
+                    gaps_before[4 + i] = ns;
+                }
+                LOG_INFO(Render_Vulkan,
+                         "Gaps a frame: front without lists {:.2f} ms, on CPU semaphores {:.2f} ms; "
+                         "back idle <20us {:.0f} = {:.2f} ms, <100us {:.0f} = {:.2f} ms, <1ms {:.1f} "
+                         "= {:.2f} ms, longer {:.2f} = {:.2f} ms",
+                         sum_idle / 30e6, sum_pending / 30e6, gaps[0], gaps[4], gaps[1], gaps[5],
+                         gaps[2], gaps[6], gaps[3], gaps[7]);
+                sum_idle = sum_pending = 0;
+                // AMD: this thread's real clock (its core is its own, see cpu_layout.cpp).
+                double ghz = 0;
+#if defined(__x86_64__)
+                if (Common::g_cpu_caps.rdpru) {
+                    const auto read = [](u32 counter) {
+                        u32 low, high;
+                        asm volatile(".byte 0x0f, 0x01, 0xfd" : "=a"(low), "=d"(high) : "c"(counter));
+                        return u64{high} << 32 | low;
+                    };
+                    static u64 last_mperf = 0, last_aperf = 0;
+                    const u64 mperf = read(0), aperf = read(1);
+                    if (last_mperf != 0 && mperf > last_mperf && aperf > last_aperf) {
+                        ghz = static_cast<double>(aperf - last_aperf) /
+                              static_cast<double>(mperf - last_mperf) *
+                              static_cast<double>(
+                                  Common::g_wall_clock.NsToTicks(std::chrono::microseconds{1})) /
+                              1000.0;
+                    }
+                    last_mperf = mperf;
+                    last_aperf = aperf;
+                }
+#endif
+                LOG_INFO(Render_Vulkan,
+                         "Frames: {:.2f} ms (longest {:.1f}), {} draws, {} entries, back idle "
+                         "{:.2f} ms, front waited for the back {:.2f} ms, {:.2f} GHz, locks taken "
+                         "back {}, given {}",
+                         total / 30, longest, sum_draws / 30, sum_entries / 30, sum_wait / 30e6,
+                         sum_front / 30e6, ghz, Common::SpinWait::g_revoked.exchange(0),
+                         Common::SpinWait::g_biased.exchange(0));
+                static const s64 bias_after = [] {
+                    const char* value = std::getenv("EDEN_NX2_BIAS_LOCK");
+                    return value != nullptr ? std::atoll(value) : 64;
+                }();
+                Common::SpinWait::g_bias_after.store(static_cast<u32>(
+                    Common::Nx2Live::Get(Common::Nx2Live::TestF, bias_after)));
+                frames = 0;
+                total = longest = 0;
+                sum_draws = sum_entries = sum_wait = sum_front = 0;
+            }
+        }
+        last = now;
+        last_wait = wait;
+        last_entries = entries;
+        last_front = front;
+        last_draws = draws;
+        last_flush = flush;
+        last_flushes = flushes;
+        last_idle = front_idle;
+        last_pending = front_pending;
+    }
 
     RenderAppletCaptureLayer(framebuffers);
 

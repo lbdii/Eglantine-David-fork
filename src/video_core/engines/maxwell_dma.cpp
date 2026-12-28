@@ -9,14 +9,18 @@
 
 #include <cstdlib>
 #include <chrono>
+#include <map>
+#include <string>
 #include "common/algorithm.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include <ranges>
 #include "common/settings.h"
 #include "core/core.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
+#include <memory>
+#include "video_core/nx2_render_queue.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/renderer_base.h"
@@ -56,6 +60,21 @@ void MaxwellDMA::CallMethod(Core::System& system, u32 method, u32 method_argumen
     regs.reg_array[method] = method_argument;
 
     if (method == offsetof(Regs, launch_dma) / sizeof(u32)) {
+        if (nx2_render_twin != nullptr && VideoCommon::Nx2Render::Queueing()) {
+            auto& queue = VideoCommon::Nx2Render::RenderQueue::Get();
+            // Reads of the destination on the back wait for the copy (bounds over-estimated).
+            const u64 lines = (std::max)(u32{1}, static_cast<u32>(regs.line_count));
+            const u64 pitch = (std::max<u64>)(regs.line_length_in,
+                                              static_cast<u64>((std::max)(s32{0}, regs.pitch_out)));
+            const GPUVAddr out = regs.offset_out;
+            queue.NotePendingWrite(out, out + lines * (std::max<u64>)(pitch, 64) * 4 + 0x10000);
+            auto snapshot = std::make_shared<Regs>(regs);
+            queue.Post([twin = nx2_render_twin, snapshot] {
+                VideoCommon::Nx2Render::RenderQueue::Get().current_job.store("dma launch");
+                twin->Nx2LaunchWith(*snapshot);
+            });
+            return;
+        }
         Launch();
     }
 }
@@ -304,6 +323,31 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
         accelerate.BufferToImage(copy_info, src_operand, dst_operand)) {
         return;
     }
+    static const bool log_copies = std::getenv("EDEN_NX2_DMA_LOG") != nullptr;
+    if (log_copies) {
+        struct Row {
+            u64 copies = 0;
+            u64 bytes = 0;
+        };
+        static std::map<std::string, Row> rows;
+        static auto last = std::chrono::steady_clock::now();
+        const auto& to = regs.dst_params;
+        Row& row = rows[fmt::format("{}x{}x{} block {}/{} {}{}{}", to.width, to.height, to.depth,
+                                    to.block_size.height.Value(), to.block_size.depth.Value(),
+                                    is_remapping ? "remap " : "", to.layer != 0 ? "slice" : "first",
+                                    regs.line_count == to.height && regs.line_length_in == to.width ? ", all of it" : "")];
+        ++row.copies;
+        row.bytes += u64{regs.line_length_in} * regs.line_count;
+        if (const auto now = std::chrono::steady_clock::now();
+            now - last > std::chrono::seconds{5}) {
+            last = now;
+            for (const auto& [name, sum] : rows) {
+                LOG_INFO(HW_GPU, "DMA by guest memory: {} copies, {} KiB, {}", sum.copies,
+                         sum.bytes >> 10, name);
+            }
+            rows.clear();
+        }
+    }
 
     const auto& dst_params = regs.dst_params;
 
@@ -355,14 +399,28 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
                      "no eligible cached image");
         }
     }
-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-        tmp_write_buffer(memory_manager, dst_addr, dst_size, &write_buffer);
-
     //  If the input is linear and the output is tiled, swizzle the input and copy it over.
-    SwizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
-                   x_offset, dst_params.origin.y, x_elements, regs.line_count, block_height,
-                   block_depth, src_operand.pitch, memory_manager.UsesNativeTiling(), 0,
-                   reverse_rows, dst_params.layer);
+    const auto copy = [&]<Tegra::Memory::GuestMemoryFlags Flags>() {
+        Tegra::Memory::GpuGuestMemoryScoped<u8, Flags> tmp_write_buffer(memory_manager, dst_addr,
+                                                                        dst_size, &write_buffer);
+        SwizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
+                       x_offset, dst_params.origin.y, x_elements, regs.line_count, block_height,
+                       block_depth, src_operand.pitch, memory_manager.UsesNativeTiling(), 0,
+                       reverse_rows, dst_params.layer);
+    };
+    // Every texel is replaced: what the GPU left there need not come back first. That wait for the
+    // GPU and the download, for the planes of a video in the scenery, took a quarter of the GPU back
+    // thread in Donkey Kong Bananza.
+    static const bool skip_enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_DMA_REPLACE");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (skip_enabled && x_offset == 0 && x_elements == width && dst_params.origin.y == 0 &&
+        regs.line_count == height && depth == 1 && block_depth == 0 && dst_params.layer == 0) {
+        copy.template operator()<Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>();
+    } else {
+        copy.template operator()<Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>();
+    }
 }
 
 void MaxwellDMA::CopyBlockLinearToBlockLinear() {

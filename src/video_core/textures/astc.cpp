@@ -2098,43 +2098,77 @@ static u32 PartitionModes(std::span<const u8> block, u32 low, u32 partitions, u3
     return modes;
 }
 
-bool IsOpaque(std::span<const uint8_t> data) {
-    // Endpoint modes with an alpha channel: LDR luminance+alpha (4, 5), RGB scale + two alpha
-    // (10), LDR RGBA (12, 13) and HDR RGBA (14, 15).
-    constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13) |
-                               (1U << 14) | (1U << 15);
-    const std::array<BlockModeInfo, 2048>& mode_infos = BlockModeInfos();
-    for (size_t offset = 0; offset + 16 <= data.size(); offset += 16) {
-        const std::span<const u8> block = data.subspan(offset, 16);
-        u32 low;
-        std::memcpy(&low, block.data(), sizeof(low));
-        const BlockModeInfo& info = mode_infos[low & 0x7FF];
-        if (info.error) {
-            continue; // decodes to the opaque error colour
+// Endpoint modes with an alpha channel: LDR luminance+alpha (4, 5), RGB scale + two alpha (10), LDR
+// RGBA (12, 13) and HDR RGBA (14, 15).
+constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13) |
+                           (1U << 14) | (1U << 15);
+
+static bool BlockIsOpaque(std::span<const u8> block, u32 low) {
+    const BlockModeInfo& info = BlockModeInfos()[low & 0x7FF];
+    if (info.error) {
+        return true; // decodes to the opaque error colour
+    }
+    if (info.void_extent) {
+        if ((low & 0xC00) != 0xC00) {
+            return true; // reserved bits clear: the error colour too
         }
-        if (info.void_extent) {
-            if ((low & 0xC00) != 0xC00) {
-                continue; // reserved bits clear: the error colour too
+        // One RGBA16 colour in bits 64-127: UNORM16, or FP16 for HDR.
+        const u32 alpha = block[14] | (u32{block[15]} << 8);
+        return alpha == (info.void_extent_hdr ? 0x3C00U : 0xFFFFU);
+    }
+    const u32 partitions = ((low >> 11) & 3) + 1;
+    if (partitions == 4 && info.dual_plane) {
+        return true;
+    }
+    const u32 weight_bits = info.weight_bits;
+    if (partitions > 1 && ((low >> 23) & 3) != 0 && (weight_bits < 24 || weight_bits > 96)) {
+        return true;
+    }
+    u32 extra_bits;
+    return (PartitionModes(block, low, partitions, weight_bits, extra_bits) & AlphaModes) == 0;
+}
+
+// What the first 17 bits of a block say of its opacity: 0 opaque, 1 the rest of the block has to be
+// looked at. They hold all there is to know of a block with one partition, by far the most common.
+static const std::vector<u8>& OpacityOfLowBits() {
+    static const std::vector<u8> table = [] {
+        std::vector<u8> out(1U << 17);
+        const std::array<BlockModeInfo, 2048>& mode_infos = BlockModeInfos();
+        for (u32 low = 0; low < out.size(); ++low) {
+            const BlockModeInfo& info = mode_infos[low & 0x7FF];
+            if (info.error) {
+                continue;
             }
-            // One RGBA16 colour in bits 64-127: UNORM16, or FP16 for HDR.
-            const u32 alpha = block[14] | (u32{block[15]} << 8);
-            if (alpha != (info.void_extent_hdr ? 0x3C00U : 0xFFFFU)) {
+            const bool one = ((low >> 11) & 3) == 0;
+            out[low] = info.void_extent || !one || ((1U << ((low >> 13) & 0xF)) & AlphaModes) != 0;
+        }
+        return out;
+    }();
+    return table;
+}
+
+bool IsOpaque(std::span<const uint8_t> data) {
+    const u8* const table = OpacityOfLowBits().data();
+    const size_t blocks = data.size() / 16;
+    const auto low_of = [&data](size_t block) {
+        u32 low;
+        std::memcpy(&low, data.data() + block * 16, sizeof(low));
+        return low;
+    };
+    size_t block = 0;
+    while (block < blocks) {
+        const size_t end = (std::min)(block + 8, blocks);
+        u32 unsure = 0;
+        for (size_t i = block; i < end; ++i) {
+            unsure |= u32{table[low_of(i) & 0x1FFFF]} << (i - block);
+        }
+        for (; unsure != 0; unsure &= unsure - 1) {
+            const size_t i = block + std::countr_zero(unsure);
+            if (!BlockIsOpaque(data.subspan(i * 16, 16), low_of(i))) {
                 return false;
             }
-            continue;
         }
-        const u32 partitions = ((low >> 11) & 3) + 1;
-        if (partitions == 4 && info.dual_plane) {
-            continue;
-        }
-        const u32 weight_bits = info.weight_bits;
-        if (partitions > 1 && ((low >> 23) & 3) != 0 && (weight_bits < 24 || weight_bits > 96)) {
-            continue;
-        }
-        u32 extra_bits;
-        if ((PartitionModes(block, low, partitions, weight_bits, extra_bits) & AlphaModes) != 0) {
-            return false;
-        }
+        block = end;
     }
     return true;
 }

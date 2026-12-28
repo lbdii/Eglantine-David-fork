@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/game_presets.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -40,6 +40,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2_optimistic_reads.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_timestamp.h"
 #include "video_core/host1x/host1x.h"
@@ -173,7 +174,9 @@ struct GPU::Impl {
 
     void ForEachPendingCpuWrite(const std::function<void(DAddr, size_t)>& callback) {
         for (auto& manager : system.GetGPUDirtyMemoryManager()) {
-            manager.ForEachPending(callback);
+            if (manager.MayHavePending()) {
+                manager.ForEachPending(callback);
+            }
         }
     }
 
@@ -370,11 +373,19 @@ struct GPU::Impl {
         using Micros = std::chrono::microseconds;
         static std::atomic<u64> completed{}, cpu_wait_us{}, gpu_flush_us{};
         const auto started = readback_stats ? Clock::now() : Clock::time_point{};
-        const u64 fence = RequestSyncOperation([this, raster_area]() {
+        std::vector<u8> old_bytes;
+        const bool learn = VideoCommon::OptimisticReads::Enabled() &&
+                           size <= VideoCommon::OptimisticReads::MaxSize;
+        if (learn || (readback_stats && size <= 4096)) {
+            old_bytes.resize(size);
+            system.Host1x().MemoryManager().ReadBlockUnsafe(addr, old_bytes.data(), size);
+        }
+        std::function<void()> finish; // Set before the fence is signalled
+        const u64 fence = RequestSyncOperation([this, raster_area, &finish]() {
             const auto issuing = readback_stats ? Clock::now() : Clock::time_point{};
             // Apply collected guest writes before downloading GPU data over guest memory.
             InvalidateGPUCache();
-            renderer->ReadRasterizer()->FlushRegion(raster_area.start_address, raster_area.end_address - raster_area.start_address);
+            finish = renderer->ReadRasterizer()->FlushRegionForReader(raster_area.start_address, raster_area.end_address - raster_area.start_address);
             if (readback_stats) {
                 const auto elapsed = std::chrono::duration_cast<Micros>(Clock::now() - issuing);
                 gpu_flush_us.fetch_add(elapsed.count(), std::memory_order_relaxed);
@@ -382,9 +393,31 @@ struct GPU::Impl {
         });
         gpu_thread.TickGPU(is_async);
         WaitForSyncOperation(fence);
+        if (finish) {
+            finish();
+        }
+        if (learn) {
+            std::array<u8, VideoCommon::OptimisticReads::MaxSize> bytes{};
+            system.Host1x().MemoryManager().ReadBlockUnsafe(addr, bytes.data(), size);
+            VideoCommon::OptimisticReads::Learn(
+                addr, std::memcmp(bytes.data(), old_bytes.data(), size) != 0);
+        }
         if (readback_stats) {
             const auto elapsed = std::chrono::duration_cast<Micros>(Clock::now() - started);
             cpu_wait_us.fetch_add(elapsed.count(), std::memory_order_relaxed);
+            std::vector<u8> new_bytes(old_bytes.size());
+            std::string values;
+            if (!new_bytes.empty()) {
+                system.Host1x().MemoryManager().ReadBlockUnsafe(addr, new_bytes.data(), size);
+                for (size_t i = 0; i < std::min<size_t>(size, 8); ++i) {
+                    values += fmt::format("{:02x}>{:02x} ", old_bytes[i], new_bytes[i]);
+                }
+            }
+            LOG_INFO(HW_GPU, "Readback: {:#x} + {:#x}, asked {:#x} + {:#x}, {} us, core {}, {} {}",
+                     raster_area.start_address,
+                     raster_area.end_address - raster_area.start_address, addr, size,
+                     elapsed.count(), system.GetCurrentHostThreadID(),
+                     old_bytes == new_bytes ? "same" : "changed", values);
             const u64 count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
             if ((count & 15) == 0) {
                 LOG_INFO(HW_GPU,

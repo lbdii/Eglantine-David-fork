@@ -107,6 +107,15 @@ bool CommitVectorPage(uintptr_t addr, bool write) noexcept {
 
     return true;
 }
+
+bool CommitVectorRegion(uintptr_t addr, std::size_t size) noexcept {
+    if (VirtualAlloc(reinterpret_cast<LPVOID>(addr), size, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+        LOG_WARNING(HW_Memory, "Failed to commit a whole buffer of {} MiB, error {}", size >> 20,
+                    GetLastError());
+        return false;
+    }
+    return true;
+}
 #endif
 
 #ifndef MAP_NOCORE

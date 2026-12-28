@@ -762,7 +762,13 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
         return module.OpLoad(u32_type, module.OpAccessChain(constant_u32, constants,
                                                             constant(member)));
     };
-    const Id tasks{push(0)};
+    // v371: a GPU-written task count is in the arguments (bit 31 set), up to the constant's.
+    const Id task_limit{module.OpBitwiseAnd(u32_type, push(0), constant(0x7FFFFFFF))};
+    const Id tasks{module.OpSelect(
+        u32_type, module.OpUGreaterThan(bool_type, push(0), constant(0x7FFFFFFF)),
+        module.OpUMin(u32_type, task_limit,
+                      module.OpLoad(u32_type, word(args, constant(MESH_EMULATION_ARGS_TASKS)))),
+        task_limit)};
     const Id payload_words{push(1)};
     const Id capacity_words{push(2)};
     const Id block_words{push(3)};

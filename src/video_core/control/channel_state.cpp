@@ -7,8 +7,10 @@
 // SPDX-FileCopyrightText: 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/control/channel_state.h"
+#include "video_core/nx2_render_thread.h"
+#include "video_core/nx2_view_rasterizer.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
@@ -87,12 +89,36 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
                                                    macros.get());
         payload->kepler_compute.SetNativeDataRam(&payload->maxwell_3d.GetNativeDataRam());
     }
+    if (VideoCommon::Nx2Render::Mode() >= 2) {
+        render_view = std::make_unique<Engines::Maxwell3D>(*memory_manager);
+        if (g_nx2_ampere) {
+            const auto macros = Nx2MacroContext();
+            render_view->SetNativeMacroContext(macros);
+            render_view->SetNativeTuringMacroMode(true);
+        }
+    }
     initialized = true;
 }
 
 void ChannelState::BindRasterizer(VideoCore::RasterizerInterface* rasterizer) {
-    payload->dma_pusher.BindRasterizer(rasterizer);
     memory_manager->BindRasterizer(rasterizer);
+    if (render_view && VideoCommon::Nx2Render::Mode() == 3) {
+        render_dma = std::make_unique<Engines::MaxwellDMA>(*memory_manager);
+        render_dma->BindRasterizer(rasterizer);
+        payload->maxwell_dma.nx2_render_twin = render_dma.get();
+        // v225: the compute twin posted dispatches run against (kepler_compute.h).
+        render_compute = std::make_unique<Engines::KeplerCompute>(*memory_manager);
+        render_compute->BindRasterizer(rasterizer);
+        payload->kepler_compute.nx2_render_twin = render_compute.get();
+        payload->kepler_compute.nx2_render_rasterizer = rasterizer;
+    }
+    if (render_view) {
+        render_view->BindRasterizer(rasterizer);
+        view_rasterizer = std::make_unique<VideoCommon::Nx2ViewRasterizer>(
+            *rasterizer, payload->maxwell_3d, *render_view);
+        rasterizer = view_rasterizer.get();
+    }
+    payload->dma_pusher.BindRasterizer(rasterizer);
     payload->maxwell_3d.BindRasterizer(rasterizer);
     payload->fermi_2d.BindRasterizer(rasterizer);
     payload->kepler_memory.BindRasterizer(rasterizer);

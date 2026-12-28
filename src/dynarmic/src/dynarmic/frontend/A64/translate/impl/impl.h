@@ -12,6 +12,8 @@
 #pragma once
 
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "dynarmic/frontend/A64/a64_ir_emitter.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -29,6 +31,29 @@ struct TranslatorVisitor final {
 
     A64::IREmitter ir;
     TranslationOptions options;
+
+    /// Eglantine v244 (EDEN_JIT_SUPERBLOCK): an unconditional B (1) or B/BL (2) may ask the
+    /// translation loop to go on at its target instead of ending the block.
+    int nx2_superblock_mode = 0;
+    int nx2_follows_left = 0;
+    std::optional<u64> nx2_follow_target;
+    std::vector<std::pair<u64, u64>> nx2_segments; ///< finished [start, end) ranges
+    u64 nx2_segment_start = 0;
+    bool Nx2CanFollow(u64 target, bool is_call) const {
+        if (nx2_superblock_mode == 0 || nx2_follows_left <= 0 || (is_call && nx2_superblock_mode < 2)) {
+            return false;
+        }
+        const u64 pc = ir.PC();
+        if (target >= nx2_segment_start && target <= pc) {
+            return false;
+        }
+        for (const auto& [start, end] : nx2_segments) {
+            if (target >= start && target < end) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     bool UnpredictableInstruction();
     bool DecodeError();

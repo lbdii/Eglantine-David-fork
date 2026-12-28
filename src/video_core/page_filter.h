@@ -24,6 +24,9 @@ public:
         if (size == 0) {
             return;
         }
+        if (parent != nullptr) {
+            parent->Mark(address, size);
+        }
         const u64 first = address >> PageBits;
         const u64 last = (address + size - 1) >> PageBits;
         if (last >= NumWords * 64) {
@@ -64,11 +67,40 @@ public:
         return false;
     }
 
+    /// Any() for a range within one page.
+    [[nodiscard]] bool AnyInPage(u64 address) const {
+        const u64 page = address >> PageBits;
+        if (page >= NumWords * 64 || overflow.load(std::memory_order_relaxed)) [[unlikely]] {
+            return true;
+        }
+        return ((words[page / 64].load(std::memory_order_relaxed) >> (page % 64)) & 1) != 0;
+    }
+
+    /// v307: from now on `filter` holds every page of this one too.
+    void SetParent(PageFilter& filter) {
+        parent = &filter;
+        for (u64 word = 0; word < NumWords; ++word) {
+            if (const u64 bits = words[word].load(std::memory_order_relaxed); bits != 0) {
+                filter.words[word].fetch_or(bits, std::memory_order_relaxed);
+            }
+        }
+        if (overflow.load(std::memory_order_relaxed)) {
+            filter.overflow.store(true, std::memory_order_relaxed);
+        }
+    }
+
 private:
     static constexpr u64 PageBits = 12;
     static constexpr u64 NumWords = (u64{1} << (36 - PageBits)) / 64; // 2 MiB of bits
     std::unique_ptr<std::atomic<u64>[]> words;
     std::atomic<bool> overflow{};
+    PageFilter* parent{};
 };
+
+/// v307: the pages where InnerInvalidation has anything to do, when it leaves the buffer cache out
+/// (the "skip CPU inner invalidation" setting): those of the texture cache, the shader cache and
+/// the buffers the GPU wrote. Null: any page. The GPU's constant buffer writes (several per draw)
+/// leave no invalidation behind elsewhere.
+inline std::atomic<const PageFilter*> g_inner_invalidation_filter{nullptr};
 
 } // namespace VideoCommon

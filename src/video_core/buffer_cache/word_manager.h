@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "common/nx2_cache_stats.h"
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -129,7 +131,16 @@ struct WordManager {
         [[maybe_unused]] std::span<u64> untracked_words = Span(Type::Untracked);
         [[maybe_unused]] std::span<u64> cached_words = Span(Type::CachedCPU);
         CollectedRanges ranges;
+        // Volatile pages the GPU writes now, protected again in one go: one VirtualProtect for a
+        // run of pages instead of one for every word of 64 pages (entering an area of Ocarina of
+        // Time, those calls took a tenth of the GPU back thread).
+        CollectedRanges retracked;
         IterateWords(dirty_addr - cpu_addr, size, [&](size_t index, u64 mask) {
+            if (type == Type::CPU && enable) {
+                NoteVolatileFlaps(index, mask & ~untracked_words[index]);
+            } else if (type == Type::GPU && enable && volatile_words[index] != 0) {
+                DropVolatile(index, mask, false, &retracked);
+            }
             if (type == Type::CPU || type == Type::CachedCPU) {
                 CollectChangedRanges(!enable, index, untracked_words[index], mask, ranges);
             }
@@ -152,6 +163,9 @@ struct WordManager {
         });
         if (!ranges.empty()) {
             ApplyCollectedRanges(ranges, (!enable) ? 1 : -1);
+        }
+        if (!retracked.empty()) {
+            ApplyCollectedRanges(retracked, 1);
         }
     }
 
@@ -187,12 +201,18 @@ struct WordManager {
                 return;
             }
             if (clear) {
+                // v129 volatile pages: uploaded, but left unprotected (no re-track).
+                const u64 keep = type == Type::CPU ? volatile_words[index] & mask : u64{0};
+                if (keep != 0) {
+                    Common::Nx2CacheStats::volatile_kept.fetch_add(std::popcount(keep), std::memory_order_relaxed);
+                }
                 if (type == Type::CPU || type == Type::CachedCPU) {
-                    CollectChangedRanges(true, index, untracked_words[index], mask, ranges);
+                    CollectChangedRanges(true, index, untracked_words[index], mask & ~keep,
+                                         ranges);
                 }
                 state_words[index] &= ~mask;
                 if (type == Type::CPU || type == Type::CachedCPU)
-                    untracked_words[index] &= ~mask;
+                    untracked_words[index] &= ~(mask & ~keep);
                 if (type == Type::CPU)
                     cached_words[index] &= ~word;
                 if (type == Type::CPU || type == Type::CachedCPU)
@@ -297,6 +317,10 @@ struct WordManager {
     void ApplyCollectedRanges(CollectedRanges& ranges, int delta) const {
         if (ranges.empty())
             return;
+        for (const auto& range : ranges) {
+            Common::Nx2CacheStats::buffer_ranges[delta > 0].fetch_add(1, std::memory_order_relaxed);
+            Common::Nx2CacheStats::buffer_bytes[delta > 0].fetch_add(range.second, std::memory_order_relaxed);
+        }
         std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         if (Nx2Perf::On(Nx2Perf::Opt::SortedPageBatches) && !Nx2Perf::Verify()) {
             CoalesceInPlace(ranges);
@@ -388,6 +412,110 @@ struct WordManager {
         return true;
     }
 
+    /// v129 (Nx2Perf volatile_pages): a page the CPU writes again and again (each write traps,
+    /// the page is unprotected, then protected again at its next upload: two VirtualProtect
+    /// calls and a fault a frame) stays unprotected and is uploaded again once a frame instead.
+    static constexpr u8 VolatileFlaps = 6;
+
+    void NoteVolatileFlaps(size_t index, u64 newly_dirty) noexcept {
+        if (newly_dirty == 0 || !Nx2Perf::On(Nx2Perf::Opt::VolatilePages)) {
+            return;
+        }
+        while (newly_dirty != 0) {
+            const int bit = std::countr_zero(newly_dirty);
+            newly_dirty &= newly_dirty - 1;
+            u8& flaps = volatile_flaps[index * PAGES_PER_WORD + static_cast<size_t>(bit)];
+            if (flaps < 255) {
+                ++flaps;
+            }
+            Common::Nx2CacheStats::flap_hist[flaps < 7 ? flaps : 7].fetch_add(1, std::memory_order_relaxed);
+            if (flaps >= VolatileFlaps) {
+                volatile_words[index] |= u64{1} << bit;
+                any_volatile = true;
+            }
+        }
+    }
+
+    /// Stops treating `mask`'s volatile pages as volatile. With `refresh` they are marked
+    /// CPU-modified first, so the next upload re-tracks them; without it (the GPU writes them
+    /// now), clean ones are re-tracked at once.
+    void DropVolatile(size_t index, u64 mask, bool refresh,
+                      CollectedRanges* collected = nullptr) noexcept {
+        const u64 drop = volatile_words[index] & mask;
+        if (drop == 0) {
+            return;
+        }
+        volatile_words[index] &= ~drop;
+        std::span<u64> cpu_words = Span(Type::CPU);
+        std::span<u64> untracked_words = Span(Type::Untracked);
+        if (refresh) {
+            cpu_words[index] |= drop;
+        } else {
+            const u64 clean = drop & ~cpu_words[index] & untracked_words[index];
+            CollectedRanges own;
+            CollectedRanges& ranges = collected != nullptr ? *collected : own;
+            CollectChangedRanges(true, index, untracked_words[index], clean, ranges);
+            untracked_words[index] &= ~clean;
+            if (collected == nullptr && !own.empty()) {
+                ApplyCollectedRanges(own, 1);
+            }
+        }
+        NoteCleanWord(index);
+    }
+
+    /// Once a frame: volatile pages count as CPU-modified again (the CPU may have written them
+    /// unseen). `decay` halves the write counts; `drop_all` ends every volatile page.
+    bool RefreshVolatile(bool decay, bool drop_all) noexcept {
+        if (decay) {
+            for (u8& flaps : volatile_flaps) {
+                flaps >>= 1;
+            }
+        }
+        if (!any_volatile) {
+            return false;
+        }
+        std::span<u64> cpu_words = Span(Type::CPU);
+        std::span<u64> cached_words = Span(Type::CachedCPU);
+        bool any = false;
+        for (size_t index = 0; index < num_words; ++index) {
+            const u64 v = volatile_words[index];
+            if (v == 0) {
+                continue;
+            }
+            cpu_words[index] |= v;
+            cached_words[index] &= ~v;
+            if (drop_all) {
+                DropVolatile(index, v, true);
+            } else {
+                any = true;
+            }
+            NoteCleanWord(index);
+        }
+        any_volatile = any;
+        return true;
+    }
+
+    template <typename Func>
+    void ForEachVolatilePage(Func&& func) const {
+        if (!any_volatile) {
+            return;
+        }
+        for (size_t index = 0; index < num_words; ++index) {
+            for (u64 mask = volatile_words[index]; mask != 0; mask &= mask - 1) {
+                func(cpu_addr +
+                     (index * PAGES_PER_WORD + static_cast<size_t>(std::countr_zero(mask))) * 4096);
+            }
+        }
+    }
+
+    [[nodiscard]] size_t VolatilePageCount() const noexcept {
+        size_t count = 0;
+        for (const u64 v : volatile_words) {
+            count += static_cast<size_t>(std::popcount(v));
+        }
+        return count;
+    }
+
     void NoteCleanWord(size_t index) noexcept {
         const bool clean = (heap[index] | heap[num_words * size_t(Type::Untracked) + index]) == 0;
         clean_words = (clean_words & ~(u64{1} << index)) | (u64{clean} << index);
@@ -397,6 +525,9 @@ struct WordManager {
     /// Bit per word, set while the word has no CPU and no Untracked page (DirtyWords). Every
     /// change to those words updates it: a per-word form of PR #161's upload_words count.
     u64 clean_words = 0;
+    std::array<u64, num_words> volatile_words{};
+    std::array<u8, num_words * PAGES_PER_WORD> volatile_flaps{};
+    bool any_volatile = false;
     DeviceTracker* tracker = nullptr;
     VAddr cpu_addr = 0;
 };

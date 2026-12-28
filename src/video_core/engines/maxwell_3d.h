@@ -11,6 +11,7 @@
 
 #include <array>
 #include <bitset>
+#include <memory>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -19,7 +20,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -29,6 +30,7 @@
 #include "video_core/engines/engine_upload.h"
 #include "video_core/gpu.h"
 #include "video_core/macro.h"
+#include "video_core/nx2_render_thread.h"
 #include "video_core/split_write_tracker.h"
 #include "video_core/textures/texture.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -3110,6 +3112,8 @@ public:
             size_t stride;
             /// The arguments are a GPU-written record the host GPU reads (FrontTakeIndirectRecord).
             bool from_record;
+            /// This build: the record is (count, first) of a DrawArrays macro.
+            bool count_first_pair;
         };
         void ProcessMethodCall(Maxwell3D& maxwell3d, u32 method, u32 argument);
         void Clear(Maxwell3D& maxwell3d, u32 layer_count);
@@ -3188,6 +3192,9 @@ public:
     MemoryManager& GetMemoryManager() {
         return memory_manager;
     }
+    const MemoryManager& GetMemoryManager() const {
+        return memory_manager;
+    }
 
     void SetNativeTuringMacroMode(bool enabled) {
         GetNativeMacroEngine().native_turing = enabled;
@@ -3230,6 +3237,9 @@ public:
     /// GpuSplit's back (fast_maxwell3d): processes a contiguous run of non-executable state
     /// register writes from the SPSC ring in one loop.
     size_t CallStateMethodRun(const u64* entry, size_t max_words, bool tagged = false);
+    /// v308: the same without a deferred draw, which only the slow loops look for.
+    template <bool Track, bool Tagged>
+    size_t CallStateMethodRunFast(const u64* entry, size_t max_words);
     /// A compact ring block of consecutive state registers.
     void CallStateMethodBlock(u32 method, const u32* arguments, u32 count);
 
@@ -3247,6 +3257,8 @@ public:
     /// written by queued GPU work: culling): the caller needs neither to wait for the back nor
     /// to read the words fresh.
     bool FrontTakeIndirectRecord(u32 parameter_method, GPUVAddr record);
+    /// This build: a two-parameter DrawArrays macro whose words GPU work writes.
+    bool FrontTakeIndirectArrays(u32 parameter_method, GPUVAddr record, bool late = false);
     /// Nx2Perf FrontRun: FrontCallMethod for `count` words of one command below the macro
     /// range, `methods_pending` of the command's words left at the first one.
     void FrontCallMethodRun(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
@@ -3290,6 +3302,39 @@ public:
     } dirty;
 
     DrawManager draw_manager;
+
+    /// v180 (EDEN_NX2_RENDER_THREAD=2): the rasterizer reads a copy of this engine (the "render
+    /// view") brought up to date before each rasterizer call the engines make.
+    std::array<u64, (Regs::NUM_REGS + 63) / 64> nx2_written{};
+    bool nx2_state_dirty{true};
+    bool nx2_root_dirty{true};
+    bool nx2_view_synced{};
+    /// Only the render thread modes read nx2_written.
+    const bool nx2_marks_written{VideoCommon::Nx2Render::Mode() != 0};
+    void Nx2MarkWritten(u32 method) {
+        if (nx2_marks_written) [[unlikely]] {
+            nx2_written[method >> 6] |= u64{1} << (method & 63);
+        }
+    }
+    /// Copies what changed since the last sync into `view`.
+    void Nx2SyncView(Maxwell3D& view);
+
+    /// v181 (mode 3): what changed since the last delta, applied later on the render thread.
+    struct Nx2ViewDelta {
+        std::vector<std::pair<u32, u32>> regs;
+        std::unique_ptr<Regs> full;
+        DirtyState::Flags flags;
+        bool pipeline_dirty{};
+        std::unique_ptr<State> state;
+        std::unique_ptr<RootTables> root;
+        EngineHint engine_state{};
+        decltype(DrawManager::draw_state) draw_state;
+        decltype(DrawManager::draw_texture_state) draw_texture_state;
+        decltype(DrawManager::indirect_state) indirect_state;
+        std::unique_ptr<std::bitset<Regs::NUM_REGS>> pipeline_state_registers;
+    };
+    [[nodiscard]] std::shared_ptr<Nx2ViewDelta> Nx2TakeDelta(const Maxwell3D& view);
+    static void Nx2ApplyDelta(Maxwell3D& view, const Nx2ViewDelta& delta);
 
     GPUVAddr GetMacroAddress(size_t index) const {
         size_t base = 0;
@@ -3349,7 +3394,9 @@ private:
     void VerifyCallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call);
 
     /// Retrieves information about a specific TIC entry from the TIC buffer.
+public:
     Texture::TICEntry GetTICEntry(u32 tic_index) const;
+private:
 
     /// Retrieves information about a specific TSC entry from the TSC buffer.
     Texture::TSCEntry GetTSCEntry(u32 tsc_index) const;
@@ -3453,8 +3500,9 @@ private:
     void ReleaseFront();
     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                     bool is_last_call, bool from_macro);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
-                       std::span<const u32> borrowed = {});
+    /// Not inlined: the 5 KiB of the macro's state would be on the stack of every method write.
+    [[gnu::noinline]] void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split,
+                                         FrontState& state, std::span<const u32> borrowed = {});
     void FrontTrackInstanceLoop(FrontState& state, u32 method, u32 value);
     bool FrontSkipsLoopWrite(FrontState& state, u32 method, u32 value, bool shadow_kept);
     void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
@@ -3468,6 +3516,9 @@ private:
     /// Back: one indexed draw whose count, instances, first index, base vertex and base instance
     /// the host GPU reads from the guest record at `record` (as HLE_DrawIndexedIndirect).
     void BackDrawIndexedIndirect(Core::System& system, u32 topology, GPUVAddr record);
+    bool FrontRunIndirectArrays(Core::System& system, VideoCommon::GpuSplit& split,
+                                FrontState& fs, u32 method, GPUVAddr record);
+    void BackDrawArraysIndirect(Core::System& system, u32 begin, GPUVAddr record);
     bool FrontDmaReadEarly(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
                            GPUVAddr source, u32 ram, u32 words);
     /// What the draw the front's registers describe may write (MacroReadWriterSet): Draw when

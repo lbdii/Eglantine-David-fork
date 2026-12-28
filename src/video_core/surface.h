@@ -13,7 +13,7 @@
 #include <optional>
 #include <climits>
 #include <utility>
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "video_core/gpu.h"

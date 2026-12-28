@@ -657,7 +657,7 @@ Id EmitRenderArea(EmitContext& ctx) {
         const Id pointer{ctx.OpAccessChain(pointer_type, ctx.render_area_push_constant, index)};
         return ctx.OpLoad(ctx.F32[4], pointer);
     } else {
-        throw NotImplementedException("SPIR-V Instruction");
+        return ctx.ConstantNull(ctx.F32[4]);
     }
 }
 

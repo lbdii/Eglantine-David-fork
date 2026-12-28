@@ -2903,6 +2903,9 @@ void EmitContext::DefineMesh(const IR::Program& program) {
             if (!Sirit::ValidId(output_position)) {
                 output_position = DefineVariable(*this, TypeArray(F32[4], vertex_count),
                                                  spv::BuiltIn::Position, spv::StorageClass::Output);
+                if (profile.need_invariant_position) {
+                    Decorate(output_position, spv::Decoration::Invariant);
+                }
             }
             return {output_position,
                     static_cast<u32>(attribute) - static_cast<u32>(IR::Attribute::PositionX), true};
@@ -2985,6 +2988,9 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
     if (runtime_info.convert_depth_mode || info.stores.AnyComponent(IR::Attribute::PositionX) ||
         stage == Stage::VertexB) {
         output_position = DefineOutput(*this, F32[4], invocations, spv::BuiltIn::Position);
+        if (profile.need_invariant_position && !invocations) {
+            Decorate(output_position, spv::Decoration::Invariant);
+        }
         const auto& capture =
             runtime_info.xfb_varyings[static_cast<size_t>(IR::Attribute::PositionX)];
         if (capture.components == 4) {
@@ -3096,6 +3102,14 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
             } else {
                 Decorate(frag_color[index], spv::Decoration::Location, index);
                 Name(frag_color[index], fmt::format("frag_color{}", index));
+            }
+        }
+        if (info.uses_demote_to_helper_invocation && profile.support_demote_to_helper_invocation &&
+            profile.kill_demoted_at_end) {
+            demoted = AddGlobalVariable(TypePointer(spv::StorageClass::Private, U1),
+                                        spv::StorageClass::Private, false_value);
+            if (profile.supported_spirv >= 0x00010400) {
+                interfaces.push_back(demoted);
             }
         }
         if (info.stores_frag_depth) {

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "qt_common/util/zip_folder.h"
 #include "compress.h"
 #include "quazipfileinfo.h"
 
@@ -9,6 +10,10 @@
 
 /** This is a modified version of JlCompress **/
 namespace QtCommon::Compress {
+
+bool ZipFolder(const QString& file, const QString& folder) {
+    return compressDir(file, folder, Options(), [](std::size_t, std::size_t) { return true; });
+}
 
 bool compressDir(QString fileCompressed, QString dir, const Options& options,
                  QtCommon::QtProgressCallback callback) {

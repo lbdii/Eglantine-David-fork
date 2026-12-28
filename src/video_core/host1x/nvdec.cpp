@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <variant>
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 
 #include "common/polyfill_thread.h"
 #include "common/settings.h"

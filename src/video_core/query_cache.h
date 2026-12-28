@@ -18,7 +18,7 @@
 #include "common/container/unordered_map.h"
 #include <vector>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
 #include "video_core/control/channel_state_cache.h"

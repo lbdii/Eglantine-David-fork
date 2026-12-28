@@ -11,10 +11,12 @@
 #include <memory>
 #include <vector>
 
-#include "common/assert.h"
+#include "common/nx2_sched_trace.h"
+#include "video_core/fast_assert.h"
 #include "core/core.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
+#include "video_core/nx2_render_queue.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 
@@ -26,10 +28,18 @@ void Scheduler::BindChannel(GPU& gpu, s32 bind_id) {
     if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
         split.Defer(
             [this, gpu_ptr = &gpu, bind_id] {
+                // v186: a channel switch rebinds the caches the render thread uses.
+                static s32 last_bound = -1;
+                if (bind_id != last_bound) {
+                    last_bound = bind_id;
+                    if (VideoCommon::Nx2Render::Queueing()) {
+                        VideoCommon::Nx2Render::RenderQueue::Get().Drain(5);
+                    }
+                }
                 std::scoped_lock lk{scheduling_guard};
                 gpu_ptr->BindChannel(bind_id);
             },
-            VideoCommon::GpuSplit::Effect::None);
+            VideoCommon::GpuSplit::Effect::None, VideoCommon::GpuSplit::ThunkBack);
         return;
     }
     std::scoped_lock lk{scheduling_guard};
@@ -47,8 +57,12 @@ void Scheduler::Push(GPU& gpu, s32 channel, CommandList&& entries) {
     BindChannel(gpu, channel_state->bind_id);
     // Process commands outside the lock to reduce contention.
     // Multiple channels can prepare their commands in parallel.
+    namespace Trace = Common::Nx2SchedTrace;
+    Trace::NoteGpu(Trace::Gpu::ChannelRun, channel_state->bind_id);
     channel_state->payload->dma_pusher.Push(std::move(entries));
     channel_state->payload->dma_pusher.DispatchCalls();
+    Trace::NoteGpu(Trace::Gpu::ChannelStop, channel_state->bind_id,
+                   channel_state->payload->dma_pusher.HasPendingAcquire());
     if (channel_state->payload->dma_pusher.HasPendingAcquire() &&
         std::find(pending_channels.begin(), pending_channels.end(), channel_state) ==
             pending_channels.end()) {
@@ -76,8 +90,12 @@ bool Scheduler::ResumePending(GPU& gpu) {
             if (!dma_pusher.HasPendingAcquire() || !dma_pusher.CanResumeAcquire()) {
                 continue;
             }
+            namespace Trace = Common::Nx2SchedTrace;
+            Trace::NoteGpu(Trace::Gpu::ChannelRun, state->bind_id, 1);
             BindChannel(gpu, state->bind_id);
             dma_pusher.DispatchCalls();
+            Trace::NoteGpu(Trace::Gpu::ChannelStop, state->bind_id,
+                           dma_pusher.HasPendingAcquire());
             if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
                 split.Publish();
             }

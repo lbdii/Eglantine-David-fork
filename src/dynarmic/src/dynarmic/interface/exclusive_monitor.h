@@ -41,9 +41,9 @@ public:
         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
 
         Lock();
-        exclusive_addresses[processor_id] = masked_address;
+        slots[processor_id].address = masked_address;
         const T value = op();
-        std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+        std::memcpy(slots[processor_id].value.data(), &value, sizeof(T));
         Unlock();
         return value;
     }
@@ -60,7 +60,7 @@ public:
         }
 
         T saved_value;
-        std::memcpy(&saved_value, exclusive_values[processor_id].data(), sizeof(T));
+        std::memcpy(&saved_value, slots[processor_id].value.data(), sizeof(T));
         const bool result = op(saved_value);
 
         Unlock();
@@ -86,8 +86,16 @@ private:
     static constexpr VAddr RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFFFull;
     static constexpr VAddr INVALID_EXCLUSIVE_ADDRESS = 0xDEAD'DEAD'DEAD'DEADull;
     static constexpr size_t MAX_NUM_CPU_CORES = 6; // Sync with src/core/hardware_properties
-    boost::container::static_vector<VAddr, MAX_NUM_CPU_CORES> exclusive_addresses;
-    boost::container::static_vector<Vector, MAX_NUM_CPU_CORES> exclusive_values;
+    // Eglantine v241: one cache line pair per processor. The JIT writes its processor's address
+    // and value on every exclusive load (LDAXR) and reads them on every exclusive store; packed
+    // together, the six emulated cores' slots shared one or two cache lines and every guest
+    // atomic on one core invalidated them for the five others.
+    struct alignas(128) Slot {
+        VAddr address = INVALID_EXCLUSIVE_ADDRESS;
+        Vector value{};
+    };
+    std::array<Slot, MAX_NUM_CPU_CORES> slots{};
+    size_t processor_count = 0;
     SpinLock lock;
 };
 

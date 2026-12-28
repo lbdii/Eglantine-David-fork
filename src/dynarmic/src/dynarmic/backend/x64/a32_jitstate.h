@@ -29,6 +29,10 @@ struct A32JitState {
 
     static constexpr std::size_t RSB_SIZE = 8;  // MUST be a power of 2.
     static constexpr std::size_t RSB_PTR_MASK = RSB_SIZE - 1;
+    [[nodiscard]] static constexpr std::size_t RsbPtrMask() {
+        return RSB_PTR_MASK;
+    }
+    static constexpr std::size_t Bias = 0;
 
     std::array<u32, 16> Reg{};  // Current register file.
     // TODO: Mode-specific register sets unimplemented.

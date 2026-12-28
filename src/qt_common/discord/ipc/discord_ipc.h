@@ -29,6 +29,7 @@ struct Button {
 };
 
 struct Activity {
+    std::string name;
     std::string state;
     std::string details;
     std::string large_image;

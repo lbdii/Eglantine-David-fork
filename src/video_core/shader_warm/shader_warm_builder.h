@@ -6,12 +6,16 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "common/common_types.h"
 
@@ -25,6 +29,137 @@ namespace VideoCommon::ShaderWarm {
 /// (<shader dir>/<title id>/warm-compute.bin). It holds the compute programs found in the game
 /// files, in pipeline cache format with no recorded reads.
 std::filesystem::path ComputeWarmPath(u64 title_id);
+
+/// The graphics programs of the game files and which go together (<title id>/warm-graphics.bin,
+/// zstd): "EGLWARM4", u32 version, u32 programs, u32 variations; a program is u32 stage, u64 key
+/// hash, u32 size and its laid out code, u32 size and its compiler constants, 23 u32 of mesh state
+/// (task and mesh programs); a variation seven u32 program numbers (vertex, tessellation
+/// control and evaluation, geometry, fragment, task, mesh), ~0 for none.
+std::filesystem::path GraphicsWarmPath(u64 title_id);
+
+using GraphicsVariation = std::array<u32, 7>;
+/// SET_MESH_SHADER_A, _B and SET_MESH_INIT_SHADER, then the per-primitive output header.
+using MeshState = std::array<u32, 3 + 20>;
+
+struct GraphicsWarmFile {
+    struct Program {
+        u32 stage;
+        u64 hash;
+        std::vector<u8> code;
+        std::vector<u8> constants;
+        MeshState mesh{}; ///< Of a mesh program words 0, 1 and the header; of a task program word 2
+    };
+    std::vector<Program> programs;
+    std::vector<GraphicsVariation> variations;
+    /// Vertex and fragment programs stored without saying which go together, in file order with
+    /// the repeated ones; ~0 between archives.
+    std::vector<u32> loose;
+};
+/// Empty when there is no such file, or it is damaged or of another version.
+std::optional<GraphicsWarmFile> ReadGraphicsWarmFile(const std::filesystem::path& path);
+
+/// "Pre-compile Shaders" of the game list: the game is started up to its loading screen, its
+/// shaders are compiled into the driver's cache there, then it is closed without running.
+enum class PrecompileMode : int {
+    None,
+    Heavy, ///< Each fragment program of HeavyProgramSize or more, once
+    All,   ///< Every set of programs of the game files
+};
+constexpr size_t HeavyProgramSize = 8 * 1024;
+
+/// The request (set by the frontend before the boot) and how far it is.
+struct Precompile {
+    std::atomic<PrecompileMode> mode{PrecompileMode::None};
+    std::atomic_bool stop{};       ///< The user stops it: what is built stays built
+    std::atomic<size_t> done{};    ///< Sets built, those of earlier runs included
+    std::atomic<size_t> total{};
+    std::atomic<u64> weight_done{}; ///< Of this run, in bytes of code to compile
+    std::atomic<u64> weight_total{};
+    std::atomic<s64> start_us{};   ///< steady_clock, when the first of this run began
+};
+Precompile& CurrentPrecompile();
+
+/// One pipeline to build: programs of the file (as in GraphicsWarmFile::variations), the hash
+/// naming the set, and its share of the work (a program counts fully once, then little).
+struct PlannedSet {
+    GraphicsVariation programs;
+    u64 id;
+    u64 weight;
+    bool new_fragment; ///< The first set with its fragment program
+};
+/// The sets of `mode`, new fragment programs first, the largest first. Fragment programs the game
+/// files name no vertex program for get one that writes all they read (All only).
+std::vector<PlannedSet> PlanGraphics(const GraphicsWarmFile& file, PrecompileMode mode);
+
+/// Hash of the programs drawn together: the key hashes of a variation's programs.
+u64 GraphicsSetId(const std::array<u64, 7>& hashes);
+
+/// Sets built before (warm-graphics.done) and how often each was tried. The header names the
+/// driver; an empty header accepts any.
+std::filesystem::path PrecompileDonePath(u64 title_id);
+
+/// The set a thread compiles right now, for the crash handler: a driver can end the program on a
+/// set (AMD's did, in its compiler).
+struct BuildingSet {
+    u64 set{}; ///< PlannedSet::id, 0 when none
+    u64 driver{};
+    std::array<u64, 7> hashes{};
+    u64 state{}; ///< Which of the set's guessed states
+};
+BuildingSet& CurrentBuildingSet();
+/// Sets that ended the program with this driver (warm-graphics.bad): never built ahead again.
+std::vector<BuildingSet> ReadCrashedSets(u64 title_id, u64 driver);
+/// What a build in the game must avoid for a set, by the crashes ReadCrashedSets found.
+/// The states are those of the game's own builds (BuildingSet::state), found as bits.
+constexpr u64 RuntimePartsState = 100;
+constexpr u64 RuntimeWholeState = 101;
+constexpr u64 RuntimeRebuildState = 102; ///< The whole one replacing a linked one
+constexpr u32 AvoidParts = 1;
+constexpr u32 AvoidWhole = 2;
+constexpr u32 AvoidRebuild = 4;
+u32 FindCrashedBuild(u64 set);
+/// From the crash handler, on the thread that crashed. True when it was compiling a set ahead:
+/// the set is written down, and the program can start again to go on with the others.
+bool NoteCrashedSet();
+/// The game whose shaders are compiled, as given to the program, for the start after a crash.
+std::wstring& PrecompileGamePath();
+struct PrecompileDone {
+    std::unordered_map<u64, u32> sets;
+    std::vector<u64> order;
+};
+struct PrecompileDoneHeader {
+    std::array<char, 8> magic{'E', 'G', 'L', 'G', 'D', 'O', 'N', '5'};
+    u32 driver{};
+    u32 device_id{};
+    u32 cache_version{};
+    u32 reserved{};
+};
+PrecompileDone ReadPrecompileDone(const std::filesystem::path& path,
+                                  const PrecompileDoneHeader* expected);
+
+/// What is left to compile of a title, for the game list (<title id>/precompile.txt): written after
+/// a scan of the game files and after each run, read without opening them.
+struct PrecompileSummary {
+    struct Choice {
+        size_t sets{};
+        size_t done{};
+        u64 weight_left{};
+    };
+    Choice heavy;
+    Choice all;
+};
+/// Counts from the files of the title, and writes them down.
+PrecompileSummary SummarizePrecompile(u64 title_id, const GraphicsWarmFile& file);
+/// Empty before the first scan.
+std::optional<PrecompileSummary> ReadPrecompileSummary(u64 title_id);
+
+/// Threads a pre-compilation uses.
+size_t PrecompileThreads();
+/// How long `weight` bytes take on this computer: from the speed measured by the last run here,
+/// else from a short test of the processor.
+double EstimatePrecompileSeconds(u64 weight);
+/// Keeps the speed of a run for the next estimates.
+void RecordPrecompileSpeed(u64 weight, double seconds);
 
 /// "Already precached" marker of a precache file (same folder, extension .done), written by the
 /// emulator after the precache ran to the end. A matching marker skips the precache at boot.
@@ -90,6 +225,8 @@ struct Result {
     size_t archives{};           ///< Shader archives found in the game files
     size_t compute_programs{};   ///< Entries written to the precache file
     size_t skipped{};            ///< Programs that failed to extract or convert
+    size_t graphics_programs{};  ///< Vertex and fragment programs found
+    size_t graphics_sets{};      ///< Different sets of them drawn together
 };
 
 /// Why a precache file must be built again: missing, of another cache version, written by an
@@ -107,6 +244,18 @@ bool RefreshWarmFiles(Core::System& system, u64 title_id, std::stop_token stop);
 Result BuildWarmFiles(Core::System& system, const std::filesystem::path& game_path, u64 title_id,
                       const std::function<void(const Progress&)>& progress,
                       std::stop_token stop);
+
+/// The files of a game, and part of one: for the debug server, to learn a format the precache does
+/// not read yet. `tree`: base, update or one of several programs, in that order.
+struct GameFileEntry {
+    u32 tree{};
+    std::string path;
+    u64 size{};
+};
+std::vector<GameFileEntry> ListGameFiles(Core::System& system,
+                                         const std::filesystem::path& game_path);
+std::vector<u8> ReadGameFile(Core::System& system, const std::filesystem::path& game_path, u32 tree,
+                             std::string_view path, u64 offset, u64 size);
 
 /// Overrides for BuildWarmFilesWith (tests and tools).
 struct BuildOptions {

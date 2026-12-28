@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <future>
@@ -22,6 +24,19 @@
 /// Without the server nothing is posted and the per-frame cost is one relaxed atomic load.
 namespace VideoCore::Nx2Debug {
 
+/// Ocarina of Time's auto exposure (Core::Nx2OotNative): measurements read, those not there yet,
+/// and whether the last one is used again then (live switch).
+struct Measurements {
+    std::atomic<bool> keep{true};
+    std::atomic<unsigned long long> reads{};
+    std::array<std::atomic<unsigned long long>, 3> missing{};
+    std::array<std::atomic<u32>, 3> value{};   ///< Last read, as a float's bits
+    std::array<std::atomic<u64>, 3> table{};   ///< Where
+    std::array<std::atomic<u64>, 3> changes{}; ///< Reads that were not the one before
+};
+inline Measurements g_measurements;
+
+
 struct CaptureRequest {
     u64 id;
     std::filesystem::path directory;
@@ -31,7 +46,14 @@ struct CaptureRequest {
     /// Sampled textures larger than this are listed but not read back; 0 reads back all.
     u64 sampled_max_bytes{};
     std::vector<u32> sampled_tics;
+    /// Starts at the first draw into a small RGBA8 target (interface text), not at a frame end.
+    bool at_text{};
 };
+
+/// A capture of several frames in a row, set before RequestCapture: how many, and the parts of the
+/// image names to keep ("" keeps all). Read by the rasterizer thread once the capture is taken.
+inline std::atomic<u32> g_capture_frames{1};
+inline std::vector<std::string> g_capture_only;
 
 struct CaptureResult {
     std::string error;

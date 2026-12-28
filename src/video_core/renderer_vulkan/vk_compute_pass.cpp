@@ -18,7 +18,7 @@
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/div_ceil.h"

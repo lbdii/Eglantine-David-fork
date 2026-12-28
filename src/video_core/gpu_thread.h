@@ -55,7 +55,9 @@ struct SubmitListCommand final {
           timeline_seq{VideoCommon::Nx2Timeline::OnSubmit(
               static_cast<u32>(entries.command_lists.size()))},
           submit_time{std::chrono::steady_clock::now()},
-          guest_waits{VideoCommon::Nx2GpuLatency::GuestWaits()} {}
+          guest_waits{VideoCommon::Nx2GpuLatency::GuestWaits()} {
+        entries.guest_frame = VideoCommon::Nx2Hazard::CurrentEpoch();
+    }
 
     s32 channel;
     Tegra::CommandList entries;

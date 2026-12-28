@@ -9,7 +9,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <string_view>
+#include <system_error>
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -1145,4 +1149,89 @@ void Config::SetArrayIndex(const int index) {
     // in the future.
     array_stack.back().size = array_index;
     array_stack.back().index = array_index;
+}
+
+namespace {
+constexpr const char* UpscalerOffKey = "upscaler_replacement_off";
+
+std::filesystem::path GameConfigPath(const std::string& config_name) {
+    return FS::GetEdenPath(FS::EdenPath::ConfigDir) / "custom" /
+           FS::ToU8String(fmt::format("{}.ini", config_name));
+}
+
+bool LoadGameIni(CSimpleIniA& ini, const std::filesystem::path& path) {
+    ini.SetUnicode(true);
+    ini.SetSpaces(false);
+#ifdef _WIN32
+    FILE* const file = _wfopen(path.c_str(), L"rb");
+#else
+    FILE* const file = fopen(path.c_str(), "rb");
+#endif
+    if (file == nullptr) {
+        return false;
+    }
+    const SI_Error result = ini.LoadFile(file);
+    fclose(file);
+    return result >= 0;
+}
+} // Anonymous namespace
+
+void Config::StoreGameChoices(const std::string& config_name,
+                              std::span<const Settings::BasicSetting* const> settings,
+                              bool upscaler_off) {
+    const auto path = GameConfigPath(config_name);
+    CSimpleIniA ini;
+    if (!LoadGameIni(ini, path) && FS::Exists(path)) {
+        // Unreadable: writing would lose the game's other settings.
+        LOG_ERROR(Config, "Choices for {} not saved: its configuration can't be read", config_name);
+        return;
+    }
+    void(FS::CreateParentDir(path));
+    for (const auto* const setting : settings) {
+        const char* const section = Settings::TranslateCategory(setting->GetCategory());
+        const std::string key = setting->GetLabel();
+        const std::string value = setting->ToString();
+        if (setting->UsingGlobal()) { // Back to what the other games have
+            ini.SetValue(section, (key + "\\use_global").c_str(), "true");
+            continue;
+        }
+        ini.SetValue(section, (key + "\\use_global").c_str(), "false");
+        ini.SetValue(section, (key + "\\default").c_str(),
+                     value == setting->DefaultToString() ? "true" : "false");
+        ini.SetValue(section, key.c_str(), value.c_str());
+    }
+    ini.SetValue(Settings::TranslateCategory(Settings::Category::Renderer), UpscalerOffKey,
+                 upscaler_off ? "true" : "false");
+    // Through a second file: a stop halfway leaves the game's settings as they were.
+    auto temporary = path;
+    temporary += ".new";
+#ifdef _WIN32
+    FILE* const file = _wfopen(temporary.c_str(), L"wb");
+#else
+    FILE* const file = fopen(temporary.c_str(), "wb");
+#endif
+    if (file == nullptr) {
+        LOG_ERROR(Config, "Choices for {} not saved: can't write", config_name);
+        return;
+    }
+    CSimpleIniA::FileWriter writer(file);
+    const bool written = ini.Save(writer, false) >= 0;
+    const bool closed = fclose(file) == 0;
+    std::error_code error;
+    if (written && closed) {
+        std::filesystem::rename(temporary, path, error);
+    }
+    if (!written || !closed || error) {
+        LOG_ERROR(Config, "Choices for {} not saved", config_name);
+    }
+}
+
+bool Config::ReadGameUpscalerOff(const std::string& config_name) {
+    CSimpleIniA ini;
+    if (!LoadGameIni(ini, GameConfigPath(config_name))) {
+        return false;
+    }
+    const char* const value = ini.GetValue(
+        Settings::TranslateCategory(Settings::Category::Renderer), UpscalerOffKey, "false");
+    return std::string_view{value} == "true";
 }

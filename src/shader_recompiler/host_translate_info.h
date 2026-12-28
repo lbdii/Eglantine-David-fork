@@ -45,6 +45,10 @@ struct HostTranslateInfo {
     bool support_conditional_barrier{}; ///< True when the device supports barriers in conditional
                                         ///< control flow
     bool single_lane_geometry_subgroups{};
+    /// The driver rounds the same position differently in two programs unless told not to fuse its
+    /// additions and multiplications: games that draw the depth first, then color where the depth
+    /// is equal, lose pixels (see Profile::need_invariant_position).
+    bool strict_position_math{};
     /// VTX-HLE graphics stages: a bindless texture handle that no per-draw handle program can
     /// compute is looked up in the replay's bindless table at run time (bindless_table.h).
     bool nvn_bindless_table{};

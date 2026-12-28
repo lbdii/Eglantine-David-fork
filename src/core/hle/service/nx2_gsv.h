@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <fstream>
 #include <filesystem>
 #include <algorithm>
 #include <array>
@@ -31,10 +32,14 @@
 #include <utility>
 #include <vector>
 
+#include "common/nx2_like_ocarina.h"
 #include "common/alignment.h"
+#include "common/fs/path_util.h"
+#include "common/nx2_sched_trace.h"
 #include "common/div_ceil.h"
 #include "common/game_ids.h"
 #include "common/game_presets.h"
+#include "common/nx2_live.h"
 #include "common/nx2_sampler.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -73,6 +78,7 @@
 #include "video_core/nx2_job_stats.h"
 #include "video_core/nx2_gpu_latency.h"
 #include "video_core/nx2_hazard.h"
+#include "video_core/nx2_frame_shadow.h"
 #include "video_core/nx2_timeline.h"
 #include "video_core/nx2_knobs.h"
 #include "video_core/textures/decoders.h"
@@ -86,6 +92,7 @@
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
 #include "core/hle/service/nx2_stub_interface.h"
 #include "core/hle/service/nx2_movie_pacing.h"
+#include "common/frame_rate_modes.h"
 #include "core/hle/service/nx2_native_image_directory.h"
 #include "core/hle/service/nx2_native_pool.h"
 #include "core/hle/service/nx2_frame_interval.h"
@@ -1868,6 +1875,11 @@ public:
             m_frame_waiter->alive = false;
             m_frame_waiter->event = nullptr;
         }
+        {
+            std::scoped_lock lk{m_back_waiter->mutex};
+            m_back_waiter->alive = false;
+            m_back_waiter->event = nullptr;
+        }
         for (auto* event : m_events) {
             m_context.CloseEvent(event);
         }
@@ -1881,11 +1893,51 @@ private:
     // 229(u64 client token, u32 slot, u32 image, ...fences): result, u64 mask of buffer slots the
     // client may acquire next, four zero words. Nothing is shown yet; every slot is handed back
     // at once (changes.patch's default mask is 0x7fff).
+    /// Debug knob 2: records the guest scheduler for a second (common/nx2_sched_trace.h).
+    void Nx2SchedTracePresent() {
+        namespace Trace = Common::Nx2SchedTrace;
+        static u64 begin{};
+        static bool wanted{};
+        const bool knob = Settings::GetDebugKnobAt(2);
+        if (Trace::On()) {
+            Trace::Note(Trace::Type::Present, 255, 0, 0, m_presents);
+            if (Trace::Now() - begin > 1'200'000'000ULL) {
+                Trace::g_recording.store(false);
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                const u64 count = (std::min<u64>)(Trace::g_count.load(), Trace::Capacity);
+                std::ofstream file{Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) /
+                                       "sched_trace.bin",
+                                   std::ios::binary};
+                file.write(reinterpret_cast<const char*>(Trace::g_events.get()),
+                           static_cast<std::streamsize>(count * sizeof(Trace::Event)));
+                LOG_INFO(Service, "Scheduler trace: {} events written", count);
+            }
+        } else if (knob && !wanted) {
+            if (!Trace::g_events) {
+                Trace::g_events.reset(new Trace::Event[Trace::Capacity]);
+            }
+            Trace::g_count.store(0);
+            begin = Trace::Now();
+            Trace::g_recording.store(true);
+        }
+        wanted = knob;
+    }
+
     void PresentClientBuffer(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         ++m_presents;
+        Nx2SchedTracePresent();
         VideoCommon::Nx2GpuLatency::NotePresent();
-        Core::g_nx2_present_count.fetch_add(1, std::memory_order_relaxed);
+        if (VideoCommon::Nx2FrameShadow::Mode() != 0) {
+            VideoCommon::Nx2FrameShadow::OnPresent(
+                Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                [](void* user, u64 address) -> const u8* {
+                    return static_cast<Tegra::MaxwellDeviceMemoryManager*>(user)->GetPointer<u8>(
+                        address);
+                },
+                &system.Host1x().MemoryManager());
+        }
+        Core::g_nx2_present_count.fetch_add(1, std::memory_order_release);
         if (m_presents <= 4 || (m_presents % 600) == 0) {
             LOG_INFO(Service, "nx2:vi2 229 present #{} token={:#x} slot={} image={}", m_presents,
                      u64{w[2]} | (u64{w[3]} << 32), w[4], w[5]);
@@ -1909,10 +1961,16 @@ private:
         // Splatoon Raiders also reuses its acquire packets while suspended GPU channels can
         // still read them.
         // Debug knob 1 (debug_knobs) inverts EDEN_NX2_FRAMES_AHEAD=1 while the game runs.
-        const bool ahead_start = frames_ahead_setting == 1;
+        // This build: EDEN_NX2_FRAMES_AHEAD applies to Mario Kart World only; the other titles keep
+        // the automatic choice they were validated with.
+        const bool ahead_for_title =
+            system.GetApplicationProcessProgramID() == Common::GameIds::MarioKartWorldProgramId;
+        const bool ahead_start = frames_ahead_setting == 1 && ahead_for_title;
         int frames_ahead = Settings::GetDebugKnobAt(1) != ahead_start
                                ? 1
-                               : (ahead_start ? -1 : frames_ahead_setting);
+                               : (ahead_start ? -1
+                                  : ahead_for_title ? frames_ahead_setting
+                                                    : -1);
         const u64 app_program_id = system.GetApplicationProcessProgramID();
         if (frames_ahead == -1 && (app_program_id == Common::GameIds::DonkeyKongBananzaProgramId ||
                                    app_program_id == Common::GameIds::OcarinaOfTimeProgramId ||
@@ -1921,6 +1979,7 @@ private:
         }
         const auto entered = std::chrono::steady_clock::now();
         m_host_while_suspended = frames_ahead != 0;
+        bool wait_at_reply = false;
         if (frames_ahead == 1 || (frames_ahead == -1 && !WaitForFrame(~w[22], w[24], true))) {
             LOG_DEBUG(Service, "nx2:vi2 present #{} fence ({}, {:#x}), waiting for ({}, {:#x}); now {:#x}",
                       m_presents, ~w[22], w[24], m_previous_fence_id, m_previous_fence_value,
@@ -1940,15 +1999,24 @@ private:
                 WaitForFrame(~w[22], w[24]);
             }
         } else if (frames_ahead == 0) {
-            static const bool back_wait_start = [] {
+            // v350: on for Ocarina of Time (0: off). Running a whole frame ahead, it rewrote
+            // lighting data the back had not read yet (the screen's brightness jumped, more often
+            // the higher the frame rate); waiting for the frame's fence cost a third of the frame
+            // rate (Kokiri Forest: 74 against 116 fps). Waiting for the back alone has neither.
+            static const char back_wait_setting = [] {
                 const char* value = std::getenv("EDEN_NX2_BACK_WAIT");
-                return value != nullptr && value[0] == '1';
+                return value != nullptr ? value[0] : '\0';
             }();
+            const bool back_wait_start =
+                back_wait_setting == '1' ||
+                (back_wait_setting == '\0' &&
+                 Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::BackWait));
             if (VideoCommon::Nx2Knob::Live(back_wait_start, VideoCommon::Nx2Knob::BackWait)) {
                 // The GPU back thread has read the guest memory this frame's commands use and
                 // recorded them (what the guest must not overwrite yet), but the GPU may still be
                 // running them: wait for the frame before that, so it runs at most one behind.
                 WaitForBackThread();
+                wait_at_reply = true;
                 WaitForFrame(m_previous_fence_id, m_previous_fence_value);
             } else {
                 WaitForFrame(~w[22], w[24]);
@@ -1986,13 +2054,30 @@ private:
         } else {
             PaceToVblank(w[12]);
         }
+        if (wait_at_reply) {
+            // v429: with the pages of the frame copied there is nothing to wait for.
+            if (Settings::values.use_speed_limit.GetValue() &&
+                !VideoCommon::Nx2FrameShadow::Protects()) {
+                WaitForLateFrame(~w[22], w[24]);
+            }
+        }
         const auto paced = std::chrono::steady_clock::now();
         VideoCommon::Nx2Spikes::OnPresent(entered, waited, composited, paced);
         Nx2Sampler::NotePresent();
         if (const auto* const process = system.ApplicationProcess(); process != nullptr) {
-            if (const u64 address = process->GetOotDeltaAddress(); address != 0) {
-                system.ApplicationMemory().Write32(
-                    address, std::bit_cast<u32>(m_oot_frame_delta.Update(entered)));
+            const u64 address = process->GetOotDeltaAddress();
+            if (address != 0 || Nx2OotTime::g_step_hooked.load(std::memory_order_relaxed)) {
+                // EDEN_NX2_OOT_DELTA=0: always the game's own step (to compare).
+                static const bool measured = [] {
+                    const char* value = std::getenv("EDEN_NX2_OOT_DELTA");
+                    return value == nullptr || value[0] != '0';
+                }();
+                m_oot_delta_written = measured ? m_oot_frame_delta.Update(entered) : 1.0f;
+                const u32 bits = std::bit_cast<u32>(m_oot_delta_written);
+                Nx2OotTime::g_step.store(bits, std::memory_order_relaxed);
+                if (address != 0) {
+                    system.ApplicationMemory().Write32(address, bits);
+                }
             }
             UpdateFrameInterval(*process, entered);
         }
@@ -2108,9 +2193,9 @@ private:
             LOG_INFO(Service, "nx2:vi2 display release syncpoint {}", m_release_syncpoint);
         }
         const u32 swap_interval = SwapInterval(timing);
-        const u32 hz = timing & 0xffff;
-        const u32 refresh_rate = hz >= 30 && hz <= 240 ? hz : 60;
-        if (timing != std::exchange(m_swap_word, timing)) {
+        const u32 refresh_rate = RefreshRate(timing & 0xffff);
+        const u32 paced = (swap_interval << 16) | refresh_rate;
+        if (paced != std::exchange(m_swap_word, paced)) {
             LOG_INFO(Service, "nx2:vi2 present #{} queued swap interval {} at {} Hz",
                      m_presents, swap_interval, refresh_rate);
         }
@@ -2156,6 +2241,11 @@ private:
     std::chrono::nanoseconds m_next_core_vblank{};
     u32 m_swap_word{};
     Nx2OotTime::FrameDelta m_oot_frame_delta;
+    u32 m_late_credit{360}; ///< 3 for each late frame that may still be waited for.
+    u32 m_back_fence_passed{};
+    u32 m_back_fence_late{}; ///< Frames whose fence came after WaitForBackThread
+    std::chrono::steady_clock::duration m_back_fence_time{};
+    std::chrono::steady_clock::duration m_back_fence_max{};
     Nx2FrameInterval::Controller m_frame_interval;
     std::optional<u32> m_game_frame_interval; ///< The game's value while Eden owns the interval
     u32 m_frame_interval_presents{};
@@ -2242,7 +2332,25 @@ private:
         if (forced_interval != 0 && !system.GPU().IsNx2VideoPlaying()) {
             swap_interval = forced_interval;
         }
+        // Chosen by the player, where the game keeps its speed (its videos too: Donkey Kong Bananza
+        // decodes one in its scenery all along). A game already at 30 stays there.
+        if (process != nullptr && swap_interval == 1 &&
+            Common::FrameRateModes::Current(process->GetProgramId()) ==
+                Common::FrameRateModes::Thirty) {
+            swap_interval = 2;
+        }
         return swap_interval;
+    }
+
+    /// The rate frames are shown at, `asked` by the game.
+    u32 RefreshRate(u32 asked) {
+        const u32 rate = asked >= 30 && asked <= 240 ? asked : 60;
+        const auto* const process = system.ApplicationProcess();
+        return process != nullptr && rate == 60 &&
+                       Common::FrameRateModes::Current(process->GetProgramId()) ==
+                           Common::FrameRateModes::Ninety
+                   ? 90
+                   : rate;
     }
 
     bool PresentCoreClock() const {
@@ -2266,8 +2374,9 @@ private:
             return;
         }
         const u32 swap_interval = SwapInterval(timing);
-        const u32 refresh_rate = (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
-        if (timing != std::exchange(m_swap_word, timing)) {
+        const u32 refresh_rate = RefreshRate(timing & 0xffff);
+        const u32 paced = (swap_interval << 16) | refresh_rate;
+        if (paced != std::exchange(m_swap_word, paced)) {
             LOG_INFO(Service, "nx2:vi2 present #{} swap interval {} at {} Hz (word 12 = {:#x})",
                      m_presents, swap_interval, refresh_rate, timing);
         }
@@ -2286,18 +2395,24 @@ private:
             }
             const bool shared_vsync = period.count() > 0 && Settings::SpeedLimit() == 100 &&
                                       period.count() == 1'000'000'000LL / refresh_rate;
+            // v417: a late frame may be made up for over the next ones, by up to two intervals (one
+            // before, and none left after a frame later than that): near 60 fps, frames of 14 to
+            // 22 ms then average what they take. They were held 3 ms each and gave 53 fps where the
+            // same scene ran at 60 without the limit.
+            const auto debt = core_interval;
             if (shared_vsync) {
                 core_interval = period * swap_interval;
                 // Match the event's grid, including a rebase after pause/resume.
                 if (m_next_core_vblank == std::chrono::nanoseconds{} ||
                     (m_next_core_vblank - phase).count() % period.count() != 0 ||
-                    now > m_next_core_vblank + core_interval) {
-                    m_next_core_vblank = now < phase ? phase - period
-                                                    : phase + period * ((now - phase) / period);
+                    now > m_next_core_vblank + core_interval + debt) {
+                    const auto from = now - debt;
+                    m_next_core_vblank = from < phase ? phase - period * ((phase - from) / period + 1)
+                                                     : phase + period * ((from - phase) / period);
                 }
             } else if (m_next_core_vblank == std::chrono::nanoseconds{} ||
-                       now > m_next_core_vblank + core_interval) {
-                m_next_core_vblank = now;
+                       now > m_next_core_vblank + core_interval + debt) {
+                m_next_core_vblank = now - debt;
             }
             if (now < m_next_core_vblank) {
                 static_cast<void>(Kernel::GetCurrentThread(kernel).Sleep(
@@ -2321,11 +2436,108 @@ private:
         m_next_vblank += interval;
     }
 
+    void WaitForBackInGuest() {
+        auto& waiter = *m_back_waiter;
+        if (waiter.event == nullptr) {
+            waiter.event = m_context.CreateEvent("nx2:vi2:BackThread");
+            m_events.push_back(waiter.event);
+        }
+        auto* const event = waiter.event;
+        event->Clear(kernel);
+        // The count, not the event, tells: a late signal of an earlier present may set it again.
+        const auto done = std::make_shared<std::atomic<bool>>(false);
+        VideoCommon::Nx2GpuLatency::NoteGuestWait();
+        system.GPU().RunInOrder([shared = m_back_waiter, done, &kernel_ref = kernel] {
+            std::scoped_lock lk{shared->mutex};
+            done->store(true, std::memory_order_release);
+            if (shared->alive && shared->event != nullptr) {
+                shared->event->Signal(kernel_ref);
+            }
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{4000};
+        while (!done->load(std::memory_order_acquire) && system.IsPoweredOn() &&
+               std::chrono::steady_clock::now() < deadline) {
+            s32 index{};
+            Kernel::KSynchronizationObject* object = &event->GetReadableEvent();
+            const Result result = Kernel::KSynchronizationObject::Wait(
+                kernel, &index, &object, 1, kernel.HardwareTimer().GetTick() + 50'000'000);
+            if (result == Kernel::ResultTerminationRequested) {
+                return;
+            }
+            if (!done->load(std::memory_order_acquire)) {
+                event->Clear(kernel);
+                if (done->load(std::memory_order_acquire)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// v362: WaitForBackThread passes what is left of a channel suspended on a semaphore, so the
+    /// frame can still have commands to read when the game goes on and writes the data of the next
+    /// one: a flash, on just the frames that come late. Its own fence tells when they are read. That
+    /// is some 5 ms after the present (a third of the frame rate, waited for there), so wait after
+    /// the pacing: at 60 fps nearly every frame is past it by then, and only the late ones wait.
+    /// EDEN_NX2_BACK_FENCE=0: never.
+    void WaitForLateFrame(u32 fence_id, u32 fence_value) {
+        static const bool start = [] {
+            const char* value = std::getenv("EDEN_NX2_BACK_FENCE");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (fence_id < 192 &&
+            !system.Host1x().GetSyncpointManager().IsReadyGuest(fence_id, fence_value)) {
+            ++m_back_fence_late;
+            // v364: a late frame in a smooth stretch only. When the game runs under 60 fps every
+            // frame is late, and waiting for each made the game and the GPU take turns: 44 fps at
+            // the market fountain, 60 without.
+            // v373: a stutter makes several in a row late, and only the first was waited for: the
+            // flashes came back with them. Up to 120 are (30 left some after a long stutter), one more for every 3 frames on time.
+            const bool affordable = m_late_credit >= 3;
+            if (!affordable) {
+                ++m_back_fence_passed;
+            }
+            if (affordable &&
+                VideoCommon::Nx2Knob::Live(start, VideoCommon::Nx2Knob::BackFence)) {
+                m_late_credit -= 3;
+                const auto begin = std::chrono::steady_clock::now();
+                WaitForFrame(fence_id, fence_value, false, std::chrono::milliseconds{40});
+                const auto took = std::chrono::steady_clock::now() - begin;
+                m_back_fence_time += took;
+                m_back_fence_max = (std::max)(m_back_fence_max, took);
+            }
+        } else {
+            m_late_credit = (std::min)(m_late_credit + 1, 360U);
+        }
+        if ((m_presents % 600) == 0) {
+            LOG_INFO(Service,
+                     "Late frames: {} of the last 600 were not read yet at the reply; waited "
+                     "{:.1f} ms for them, at most {:.1f}; {} not waited for",
+                     m_back_fence_late,
+                     std::chrono::duration<double, std::milli>(m_back_fence_time).count(),
+                     std::chrono::duration<double, std::milli>(m_back_fence_max).count(),
+                     m_back_fence_passed);
+            m_back_fence_late = 0;
+            m_back_fence_passed = 0;
+            m_back_fence_time = {};
+            m_back_fence_max = {};
+        }
+    }
+
     /// Waits until the fence is reached. With `unless_gpu_waits`, gives up after a few ms once a
     /// GPU channel was seen suspended on a semaphore (it may be one this thread releases later).
     /// Returns whether the fence was reached.
     // Returns once the GPU thread, and the back thread behind it, ran everything queued so far.
     void WaitForBackThread() {
+        // v363: on the host this wait held the emulated core it runs on (core 3) for 2 to 4 ms of
+        // most frames, while game threads could have run there. In the guest kernel they do.
+        static const bool guest_start = [] {
+            const char* value = std::getenv("EDEN_NX2_BACK_GUEST");
+            return value == nullptr || value[0] != '0'; // 4 of 4 comparisons faster, 3 to 16%
+        }();
+        if (VideoCommon::Nx2Knob::Live(guest_start, VideoCommon::Nx2Knob::BackGuestWait)) {
+            WaitForBackInGuest();
+            return;
+        }
         struct Wake {
             std::mutex mutex;
             std::condition_variable cv;
@@ -2356,7 +2568,8 @@ private:
     /// deadlocked (about 1 in 3 boots). Ocarina of Time (frames ahead 0) suspends channels often
     /// and fell back to ~34 FPS with that rule everywhere. EDEN_NX2_FENCE_WAIT=host always waits
     /// on the host.
-    bool WaitForFrame(u32 fence_id, u32 fence_value, bool unless_gpu_waits = false) {
+    bool WaitForFrame(u32 fence_id, u32 fence_value, bool unless_gpu_waits = false,
+                      std::chrono::milliseconds at_most = {}) {
         if (fence_id >= 192) {
             return true;
         }
@@ -2366,6 +2579,9 @@ private:
         // a game that gets more than a few command buffers ahead misses the equal-value gates its
         // other channels acquire. Extend the deadline whenever the syncpoint makes progress.
         auto deadline = start + std::chrono::milliseconds{unless_gpu_waits ? 4000 : 15000};
+        if (at_most.count() > 0) {
+            deadline = start + at_most;
+        }
         if (!syncpoints.IsReadyGuest(fence_id, fence_value)) {
             // The game is blocked on the GPU, so it isn't writing what queued lists read.
             VideoCommon::Nx2GpuLatency::NoteGuestWait();
@@ -2388,7 +2604,7 @@ private:
                     }
                 } else {
                     const u32 current_syncpoint = syncpoints.GetGuestSyncpointValue(fence_id);
-                    if (current_syncpoint != last_syncpoint) {
+                    if (at_most.count() == 0 && current_syncpoint != last_syncpoint) {
                         last_syncpoint = current_syncpoint;
                         deadline = (std::max)(deadline,
                                               std::chrono::steady_clock::now() +
@@ -2431,7 +2647,8 @@ private:
         if (unless_gpu_waits && !syncpoints.IsReadyGuest(fence_id, fence_value)) {
             return false;
         }
-        if (!syncpoints.IsReadyGuest(fence_id, fence_value) && system.IsPoweredOn() &&
+        if (at_most.count() == 0 && !syncpoints.IsReadyGuest(fence_id, fence_value) &&
+            system.IsPoweredOn() &&
             m_wait_timeouts++ < 64) {
             LOG_WARNING(Service, "nx2:vi2 present #{} fence ({}, {}) not reached in time (now {})",
                         m_presents, fence_id, fence_value, syncpoints.GetGuestSyncpointValue(fence_id));
@@ -2466,6 +2683,8 @@ private:
         u32 armed_value{};
     };
     std::shared_ptr<FrameFenceWaiter> m_frame_waiter = std::make_shared<FrameFenceWaiter>();
+    /// The same for WaitForBackInGuest.
+    std::shared_ptr<FrameFenceWaiter> m_back_waiter = std::make_shared<FrameFenceWaiter>();
     bool m_host_while_suspended{true};
 
     /// Sleeps this (guest) service thread until the fence, `deadline` (which `abort` may extend),
@@ -2643,7 +2862,15 @@ private:
             const auto burst = std::filesystem::path{directory} / "burst";
             if (std::FILE* file = std::fopen(burst.string().c_str(), "r")) {
                 int count = 0;
-                if (std::fscanf(file, "%d", &count) == 1 && count > 0) {
+                // "m N": N presents at 640x360 kept in memory, then written as one file
+                // (nx2-memory-<present>.bin: per frame a u64 present number and the BGRA pixels).
+                if (std::fscanf(file, "m %d", &count) == 1 && count > 0) {
+                    m_memory_burst = std::make_shared<MemoryBurst>();
+                    m_memory_burst->wanted = static_cast<u32>(std::min(count, 600));
+                    m_memory_burst->path =
+                        fmt::format("{}/nx2-memory-{:05}.bin", directory, m_presents);
+                } else if (std::rewind(file);
+                           std::fscanf(file, "%d", &count) == 1 && count > 0) {
                     m_burst_left = static_cast<u32>(count);
                 }
                 std::fclose(file);
@@ -2651,12 +2878,25 @@ private:
                 std::filesystem::remove(burst, ec);
             }
         }
+        if (m_memory_burst != nullptr) {
+            CaptureToMemory();
+            return;
+        }
+        static const bool periodic = std::getenv("EDEN_NX2_FRAME_CAPTURE_QUIET") == nullptr;
         if (path.empty() && directory != nullptr &&
-            (m_burst_left > 0 || (m_presents % 120) == 1)) {
+            (m_burst_left > 0 || (periodic && (m_presents % 120) == 1))) {
             path = fmt::format("{}/nx2-frame-{:05}.tga", directory, m_presents);
             if (m_burst_left > 0 && !m_capture_pending->load()) {
                 m_burst_left--;
             }
+        }
+        static const bool one_frame_watch = [] {
+            const char* value = std::getenv("EDEN_NX2_FLASH_WATCH");
+            return value != nullptr && value[0] == '2';
+        }();
+        if (one_frame_watch && directory != nullptr && path.empty()) {
+            WatchOneFrameFlashes(directory);
+            return;
         }
         // EDEN_NX2_FLASH_WATCH=1: examine every present instead of saving them, and keep only the
         // frames with a burst of near-white pixels (a one-frame white flash of a lit surface).
@@ -2733,6 +2973,171 @@ private:
                 pending->store(false);
             },
             layout);
+    }
+
+    /// EDEN_NX2_FLASH_WATCH=2: looks for what shows on one present only. A part of the picture that
+    /// differs from both the present before and the one after, while those two agree, is a flash:
+    /// the three are saved (flash-<present>-a/b/c.tga, at most 40 times) and logged with the frame
+    /// times and the game's frame delta around them.
+    struct FlashWatch {
+        static constexpr u32 Width = 640;
+        static constexpr u32 Height = 360;
+        static constexpr u32 Columns = 40;
+        static constexpr u32 Rows = 20;
+        struct Frame {
+            u64 present{};
+            float ms{};
+            float delta{};
+            std::array<float, Columns * Rows> light{};
+            std::vector<u8> pixels;
+        };
+        std::array<Frame, 3> frames;
+        u32 saved{};
+        u64 last_saved{};
+        u64 examined{};
+
+        static void Save(const std::string& path, const std::vector<u8>& pixels) {
+            std::array<u8, 18> header{};
+            header[2] = 2;
+            header[12] = static_cast<u8>(Width & 0xFF);
+            header[13] = static_cast<u8>(Width >> 8);
+            header[14] = static_cast<u8>(Height & 0xFF);
+            header[15] = static_cast<u8>(Height >> 8);
+            header[16] = 32;
+            header[17] = 0x28;
+            if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(header.data(), 1, header.size(), file);
+                std::fwrite(pixels.data(), 1, pixels.size(), file);
+                std::fclose(file);
+            }
+        }
+
+        void Examine(const std::string& directory) {
+            Frame& now = frames[2];
+            constexpr u32 BlockWidth = Width / Columns;
+            constexpr u32 BlockHeight = Height / Rows;
+            now.light.fill(0.0f);
+            for (u32 y = 0; y < Height; ++y) {
+                const u8* const row = now.pixels.data() + size_t{y} * Width * 4;
+                for (u32 x = 0; x < Width; ++x) {
+                    now.light[(y / BlockHeight) * Columns + x / BlockWidth] +=
+                        static_cast<float>(row[x * 4] + 2 * row[x * 4 + 1] + row[x * 4 + 2]);
+                }
+            }
+            for (float& light : now.light) {
+                light /= 4.0f * BlockWidth * BlockHeight;
+            }
+            ++examined;
+            const Frame& a = frames[0];
+            const Frame& b = frames[1];
+            if (a.present + 1 != b.present || b.present + 1 != now.present || saved >= 40) {
+                return;
+            }
+            // Brighter parts only: a fast camera makes a few parts of either sign differ.
+            u32 blocks = 0;
+            float strongest = 0.0f;
+            for (size_t i = 0; i < now.light.size(); ++i) {
+                const float before = b.light[i] - a.light[i];
+                const float after = b.light[i] - now.light[i];
+                const float odd = (std::max)((std::min)(before, after), 0.0f);
+                if (odd > 12.0f && odd > 2.0f * std::abs(now.light[i] - a.light[i])) {
+                    ++blocks;
+                    strongest = std::abs(before) > std::abs(strongest) ? before : strongest;
+                }
+            }
+            if (blocks < 20 || now.present < last_saved + 300) {
+                return;
+            }
+            last_saved = now.present;
+            ++saved;
+            LOG_WARNING(Service,
+                        "Flash: present {} differs from both its neighbours in {} of {} parts (by "
+                        "{:+.0f}); frame times {:.1f} {:.1f} {:.1f} ms, game delta {:.2f} {:.2f} "
+                        "{:.2f}; {} presents examined",
+                        b.present, blocks, now.light.size(), strongest, a.ms, b.ms, now.ms, a.delta,
+                        b.delta, now.delta, examined);
+            const std::string name = fmt::format("{}/flash-{:06}", directory, b.present);
+            std::thread{[name, a_pixels = a.pixels, b_pixels = b.pixels, c_pixels = now.pixels] {
+                Save(name + "-a.tga", a_pixels);
+                Save(name + "-b.tga", b_pixels);
+                Save(name + "-c.tga", c_pixels);
+            }}.detach();
+        }
+    };
+    std::shared_ptr<FlashWatch> m_flash_watch;
+    std::chrono::steady_clock::time_point m_flash_last_present{};
+    float m_oot_delta_written{1.0f};
+
+    void WatchOneFrameFlashes(const char* directory) {
+        const auto now = std::chrono::steady_clock::now();
+        const float ms =
+            std::chrono::duration<float, std::milli>(now - m_flash_last_present).count();
+        m_flash_last_present = now;
+        if (m_capture_pending->exchange(true)) {
+            return;
+        }
+        if (m_flash_watch == nullptr) {
+            m_flash_watch = std::make_shared<FlashWatch>();
+            for (auto& frame : m_flash_watch->frames) {
+                frame.pixels.resize(size_t{FlashWatch::Width} * FlashWatch::Height * 4);
+            }
+        }
+        auto& frames = m_flash_watch->frames;
+        std::swap(frames[0], frames[1]);
+        std::swap(frames[1], frames[2]);
+        frames[2].present = m_presents;
+        frames[2].ms = ms;
+        frames[2].delta = m_oot_delta_written;
+        system.GPU().Renderer().RequestScreenshot(
+            frames[2].pixels.data(),
+            [watch = m_flash_watch, pending = m_capture_pending,
+             folder = std::string{directory}](bool) {
+                watch->Examine(folder);
+                pending->store(false);
+            },
+            Layout::DefaultFrameLayout(FlashWatch::Width, FlashWatch::Height));
+    }
+
+    struct MemoryBurst {
+        std::string path;
+        u32 wanted{};
+        std::vector<u8> data;
+        u32 frames{};
+    };
+    std::shared_ptr<MemoryBurst> m_memory_burst;
+
+    void CaptureToMemory() {
+        if (m_capture_pending->load()) {
+            return;
+        }
+        auto burst = m_memory_burst;
+        if (burst->frames >= burst->wanted) {
+            m_memory_burst.reset();
+            std::thread{[burst] {
+                if (std::FILE* file = std::fopen(burst->path.c_str(), "wb")) {
+                    std::fwrite(burst->data.data(), 1, burst->data.size(), file);
+                    std::fclose(file);
+                }
+            }}.detach();
+            return;
+        }
+        constexpr u32 Width = 640;
+        constexpr u32 Height = 360;
+        constexpr size_t FrameBytes = 8 + size_t{Width} * Height * 4;
+        if (burst->data.empty()) {
+            burst->data.resize(FrameBytes * burst->wanted);
+        }
+        u8* const frame = burst->data.data() + FrameBytes * burst->frames;
+        const u64 present = m_presents;
+        std::memcpy(frame, &present, sizeof(present));
+        m_capture_pending->store(true);
+        system.GPU().Renderer().RequestScreenshot(
+            frame + 8,
+            [burst, pending = m_capture_pending](bool) {
+                ++burst->frames;
+                pending->store(false);
+            },
+            Layout::DefaultFrameLayout(Width, Height));
     }
 
     // EDEN_NX2_DUMP=<present>:<hex address>:<hex size>[,<hex address>:<hex size>...]: at that
@@ -4072,6 +4477,11 @@ private:
         LOG_WARNING(Service, "(STUBBED) nx2:gsv TIPC 204, version={} max_syncpoints={:#x}",
                     version_requested, max_syncpoints);
 
+        // Before the mirror and the poll below, which signal the second one.
+        if (m_syncpt_events[0] == nullptr) {
+            m_syncpt_events[0] = m_context.CreateEvent("nx2:gsv:SyncptRequest");
+            m_syncpt_events[1] = m_context.CreateEvent("nx2:gsv:SyncptNotify");
+        }
         auto rw = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
         auto ro = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(1));
         if (rw.IsNotNull() && ro.IsNotNull() && ro->GetSize() >= 0x2000) {
@@ -4088,16 +4498,18 @@ private:
             memory.Write32(m_syncpt_ro + 0x14, SyncptRoSummaryOffset);
             memory.Write32(m_syncpt_ro + 0x18, SyncptRwBitsOffset);
             memory.Write32(m_syncpt_ro + 0x1c, SyncptRoBitsOffset);
-            UpdateSyncptValues();
+            system.Host1x().GetSyncpointManager().WithGuestValuesStable(
+                [this] { UpdateSyncptValues(); });
             // Mirror each guest increment as it happens, before the waits it meets are answered:
             // the client's TryWaitNativeSync reads this page, and a client woken by an answered
             // wait (nx2:syncpt 201) before the next poll read the old value. Yoshi and the
             // Mysterious Book's movie player then aborted on purpose (2162-0001) a few minutes in.
             system.Host1x().GetSyncpointManager().SetGuestMirror(
-                [memory = m_syncpt_memory, values = m_syncpt_ro + SyncptValuesOffset,
+                [this, values = m_syncpt_ro + SyncptValuesOffset,
                  count = std::min(m_syncpt_count, HostSyncpoints)](u32 id, u32 value) {
                     if (id < count) {
-                        memory->Write64(values + u64{id} * 8, value);
+                        m_syncpt_memory->Write64(values + u64{id} * 8, value);
+                        AnswerSyncptWait(id);
                     }
                 });
             if (!m_syncpt_poll) {
@@ -4114,31 +4526,23 @@ private:
             LOG_ERROR(Service, "nx2:gsv TIPC 204: missing syncpt transfer memory");
         }
 
-        if (m_syncpt_events[0] == nullptr) {
-            m_syncpt_events[0] = m_context.CreateEvent("nx2:gsv:SyncptRequest");
-            m_syncpt_events[1] = m_context.CreateEvent("nx2:gsv:SyncptNotify");
-        }
         IPC::ResponseBuilder rb{ctx, 2, 2, 0};
         rb.Push(ResultSuccess);
         rb.PushCopyObjects(ctx, *m_syncpt_events[0]); // signalled by the client
         rb.PushCopyObjects(ctx, m_syncpt_events[1]->GetReadableEvent());
     }
 
-    // Mirrors Eden's guest syncpoint values into the shared RO page. Returns true if any changed.
-    bool UpdateSyncptValues() {
-        auto& manager = system.Host1x().GetSyncpointManager();
-        bool changed = false;
-        manager.WithGuestValuesStable([&] {
-            for (u32 id = 0; id < std::min(m_syncpt_count, HostSyncpoints); ++id) {
-                const u64 value = manager.GetGuestSyncpointValue(id);
-                const u64 address = m_syncpt_ro + SyncptValuesOffset + id * 8;
-                if (m_syncpt_memory->Read64(address) != value) {
-                    m_syncpt_memory->Write64(address, value);
-                    changed = true;
-                }
+    // Mirrors Eden's guest syncpoint values into the shared RO page. Runs with guest increments held
+    // off.
+    void UpdateSyncptValues() {
+        const auto& manager = system.Host1x().GetSyncpointManager();
+        for (u32 id = 0; id < std::min(m_syncpt_count, HostSyncpoints); ++id) {
+            const u64 value = manager.GetGuestSyncpointValue(id);
+            const u64 address = m_syncpt_ro + SyncptValuesOffset + id * 8;
+            if (m_syncpt_memory->Read64(address) != value) {
+                m_syncpt_memory->Write64(address, value);
             }
-        });
-        return changed;
+        }
     }
 
     // Answers every armed wait: the value page is current, so the client rechecks its threshold
@@ -4148,22 +4552,55 @@ private:
         if (m_syncpt_memory == nullptr) {
             return;
         }
-        UpdateSyncptValues();
         bool acked = false;
-        const u32 words = (m_syncpt_count + 63) / 64;
-        for (u32 w = 0; w < words; ++w) {
-            const u64 rw_bits = m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwBitsOffset + w * 8);
-            const u64 ro_address = m_syncpt_ro + SyncptRoBitsOffset + w * 8;
-            if (m_syncpt_memory->Read64(ro_address) != rw_bits) {
-                m_syncpt_memory->Write64(ro_address, rw_bits);
-                acked = true;
+        // AnswerSyncptWait writes the same words from the GPU thread.
+        system.Host1x().GetSyncpointManager().WithGuestValuesStable([&] {
+            UpdateSyncptValues();
+            const u32 words = (m_syncpt_count + 63) / 64;
+            for (u32 w = 0; w < words; ++w) {
+                const u64 rw_bits =
+                    m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwBitsOffset + w * 8);
+                const u64 ro_address = m_syncpt_ro + SyncptRoBitsOffset + w * 8;
+                if (const u64 ro_bits = m_syncpt_memory->Read64(ro_address); ro_bits != rw_bits) {
+                    m_syncpt_memory->Write64(ro_address, rw_bits);
+                    acked = true;
+                    Common::Nx2SchedTrace::NoteGpu(
+                        Common::Nx2SchedTrace::Gpu::SyncptArmed,
+                        w * 64 + static_cast<u32>(std::countr_zero(ro_bits ^ rw_bits)), 1);
+                }
             }
-        }
-        m_syncpt_memory->Write64(m_syncpt_ro + SyncptRoSummaryOffset,
-                                 m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwSummaryOffset));
+            m_syncpt_memory->Write64(m_syncpt_ro + SyncptRoSummaryOffset,
+                                     m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwSummaryOffset));
+        });
         if (acked) {
             m_syncpt_events[1]->Signal(system.Kernel());
         }
+    }
+
+    // v318: a syncpoint a client waits on changed: answer that wait now instead of at the next
+    // poll. Ocarina of Time's main thread waits here for the previous frame at the end of every
+    // frame: the poll added up to half a millisecond to it (0.45 ms a frame on its critical path).
+    // On the thread that increments, under the syncpoint manager's lock, after the new value was
+    // written. EDEN_NX2_SYNCPT_DIRECT=0: only the poll answers.
+    void AnswerSyncptWait(u32 id) {
+        static const bool enabled = [] {
+            const char* value = std::getenv("EDEN_NX2_SYNCPT_DIRECT");
+            return value == nullptr || value[0] != '0';
+        }();
+        const u64 word = u64{id / 64} * 8;
+        const u64 bit = u64{1} << (id % 64);
+        const u64 ro_address = m_syncpt_ro + SyncptRoBitsOffset + word;
+        const u64 ro_bits = m_syncpt_memory->Read64(ro_address);
+        const u64 rw_bits = m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwBitsOffset + word);
+        if (((ro_bits ^ rw_bits) & bit) == 0 || !enabled ||
+            Common::Nx2Live::Get(Common::Nx2Live::TestC) == 1) {
+            return;
+        }
+        m_syncpt_memory->Write64(ro_address, ro_bits ^ bit);
+        m_syncpt_memory->Write64(m_syncpt_ro + SyncptRoSummaryOffset,
+                                 m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwSummaryOffset));
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::SyncptArmed, id);
+        m_syncpt_events[1]->Signal(system.Kernel());
     }
 
     // nn::gsv::shim::CalculateRequirements(u64* size, u64* alignment, preference, u32): the 0x40-byte

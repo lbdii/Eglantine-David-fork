@@ -281,12 +281,56 @@ void CountRequest(const std::string& service, u32 command, u32 type, u32 result)
     LOG_INFO(Service, "ipc summary ({} kinds){}", lines.size(), text);
     counts.clear();
 }
+/// v172 (EDEN_NX2_IPC_TIMING=1): host time per service command, lock wait apart, every 10 s.
+void TimeRequest(const std::string& service, u32 command, std::chrono::nanoseconds lock_wait,
+                 std::chrono::nanoseconds handled) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_IPC_TIMING");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    struct Entry {
+        u64 count{}, lock_ns{}, ns{}, max_ns{};
+    };
+    static std::mutex mutex;
+    static std::map<std::pair<std::string, u32>, Entry> entries;
+    static auto last = std::chrono::steady_clock::now();
+    std::scoped_lock lock{mutex};
+    Entry& entry = entries[{service, command}];
+    ++entry.count;
+    entry.lock_ns += static_cast<u64>(lock_wait.count());
+    entry.ns += static_cast<u64>(handled.count());
+    entry.max_ns = std::max<u64>(entry.max_ns, static_cast<u64>(handled.count()));
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds{10}) {
+        return;
+    }
+    last = now;
+    std::vector<std::pair<u64, std::string>> lines;
+    for (const auto& [key, e] : entries) {
+        lines.emplace_back(e.ns + e.lock_ns,
+                           fmt::format("{}::{} {}x {:.1f} ms (lock {:.1f} ms, max {:.2f} ms)",
+                                       key.first, key.second, e.count, e.ns / 1e6,
+                                       e.lock_ns / 1e6, e.max_ns / 1e6));
+    }
+    std::sort(lines.begin(), lines.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string text;
+    for (size_t i = 0; i < std::min<size_t>(lines.size(), 12); ++i) {
+        text += " | " + lines[i].second;
+    }
+    LOG_INFO(Service, "IPC host time (10 s):{}", text);
+    entries.clear();
+}
 } // Anonymous namespace
 
 /// Handles one IPC request by command type, counting it and reporting it to the trace hook.
 Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
                                                HLERequestContext& ctx) {
+    const auto ipc_begin = std::chrono::steady_clock::now();
     const auto guard = LockService();
+    const auto ipc_locked = std::chrono::steady_clock::now();
     // Request words for a trace observer, copied before the reply overwrites them.
     const auto ipc_hook = Core::Trace::g_ipc_hook.load(std::memory_order_relaxed);
     std::array<u32, 16> request_words{};
@@ -308,6 +352,8 @@ Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
             }
         }
         CountRequest(service_name, ctx.GetCommand(), type, result_word);
+        TimeRequest(service_name, ctx.GetCommand(), ipc_locked - ipc_begin,
+                    std::chrono::steady_clock::now() - ipc_locked);
         if (ipc_hook != nullptr) {
             const auto& table = type >= 16 ? handlers_tipc : handlers;
             const auto it = table.find(ctx.GetCommand());

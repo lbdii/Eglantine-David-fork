@@ -7,6 +7,7 @@
 // SPDX-FileCopyrightText: 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/game_presets.h"
 #include "common/logging.h"
 #include "input_common/main.h"
@@ -503,7 +504,13 @@ void QtConfig::SaveShortcutValues() {
     // However, their ordering must also be the same.
     for (std::size_t i = 0; i < UISettings::default_hotkeys.size(); i++) {
         const auto& [name, group, shortcut] = UISettings::values.shortcuts[i];
-        const auto& default_hotkey = UISettings::default_hotkeys[i].shortcut;
+        // By its name: their order is no longer the same once they went through the registry, and a
+        // shortcut written with the default of another one was lost.
+        const auto known =
+            std::ranges::find(UISettings::default_hotkeys, name, &UISettings::Shortcut::name);
+        const auto& default_hotkey =
+            (known != UISettings::default_hotkeys.end() ? *known : UISettings::default_hotkeys[i])
+                .shortcut;
 
         BeginGroup(group);
         BeginGroup(name);

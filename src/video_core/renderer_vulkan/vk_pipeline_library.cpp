@@ -5,7 +5,9 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <span>
@@ -14,6 +16,9 @@
 #include <boost/container/static_vector.hpp>
 
 #include "common/cityhash.h"
+#include "video_core/renderer_vulkan/vk_driver_build_report.h"
+#include "video_core/renderer_vulkan/vk_part_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_binary_store.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
@@ -340,6 +345,7 @@ void DescribeDynamicState(KeyWriter& key, const VkPipelineDynamicStateCreateInfo
 bool DescribePart(KeyWriter& key, const VkGraphicsPipelineCreateInfo& part,
                   VkGraphicsPipelineLibraryFlagsEXT subset, const void* shaders) {
     key.Add(subset);
+    key.Add(DriverBuildReport::CurrentProbe().build);
     if (part.layout != VK_NULL_HANDLE) {
         key.AddHandle(shaders);
     }
@@ -469,7 +475,8 @@ vk::Pipeline GraphicsPipelineLibraryCache::Link(const VkGraphicsPipelineCreateIn
                                                 VkPipelineCache pipeline_cache,
                                                 const std::shared_ptr<const void>& shaders,
                                                 bool cached_parts_only,
-                                                Common::ThreadWorker* part_workers) {
+                                                Common::ThreadWorker* part_workers,
+                                                const ShaderKeys& shaders_key) {
     // Descriptor buffers are the only creation flag the parts can share: every part of a
     // pipeline must have it when one has (VUID-VkPipelineLibraryCreateInfoKHR-pLibraries-08096).
     // Other flags (statistics capture with renderer_debug) are left to monolithic compiles.
@@ -573,15 +580,24 @@ vk::Pipeline GraphicsPipelineLibraryCache::Link(const VkGraphicsPipelineCreateIn
             join.cv.wait(lock, [&join] { return join.left == 0; });
         }
     }
-    for (size_t index = 0; index < parts.size(); ++index) {
+    // The two shader parts compiled ahead come from our own file.
+    const bool use_file = !cached_parts_only && shaders_key.set != 0 && !PartBinaries() &&
+                          PartCacheFile::Instance() != nullptr;
+    // The shader parts first: without them the others are for nothing.
+    for (const size_t index : {size_t{2}, size_t{1}, size_t{0}, size_t{3}}) {
         if (cached_parts_only) {
             handles[index] = FindLibrary(parts[index].key);
+            if (handles[index] == VK_NULL_HANDLE) {
+                handles[index] = LoadLibrary(parts[index].key, parts[index].ci, shaders);
+            }
             if (handles[index] == VK_NULL_HANDLE) {
                 return {};
             }
         } else {
-            handles[index] =
-                GetLibrary(std::move(parts[index].key), parts[index].ci, pipeline_cache, shaders);
+            const bool from_file = use_file && (index == 1 || index == 2);
+            handles[index] = GetLibrary(std::move(parts[index].key), parts[index].ci,
+                                        pipeline_cache, shaders,
+                                        from_file ? &shaders_key : nullptr, index == 2);
         }
     }
 
@@ -622,9 +638,107 @@ vk::Pipeline GraphicsPipelineLibraryCache::Link(const VkGraphicsPipelineCreateIn
         pipeline_cache);
 }
 
+bool GraphicsPipelineLibraryCache::PartBinaries() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_PART_BINARIES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool GraphicsPipelineLibraryCache::SaveParts(const VkGraphicsPipelineCreateInfo& ci,
+                                             const ShaderKeys& shaders_key) {
+    PipelineBinaryStore* const store = PartBinaries() ? PipelineBinaryStore::Instance() : nullptr;
+    if (ci.pNext != nullptr ||
+        (ci.flags & ~VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) != 0 ||
+        ci.pRasterizationState == nullptr ||
+        (ci.pRasterizationState->rasterizerDiscardEnable == VK_TRUE &&
+         !HasDynamicState(ci, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE))) {
+        return false;
+    }
+    boost::container::static_vector<VkPipelineShaderStageCreateInfo, 4> pre_rasterization_stages;
+    boost::container::static_vector<VkPipelineShaderStageCreateInfo, 1> fragment_stages;
+    for (u32 index = 0; index < ci.stageCount; ++index) {
+        if (ci.pStages[index].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+            fragment_stages.push_back(ci.pStages[index]);
+        } else {
+            pre_rasterization_stages.push_back(ci.pStages[index]);
+        }
+    }
+    if (pre_rasterization_stages.empty() || fragment_stages.empty()) {
+        return false;
+    }
+    auto& probe = DriverBuildReport::CurrentProbe();
+    auto* const part_file = shaders_key.set != 0 ? PartCacheFile::Instance() : nullptr;
+    if (part_file != nullptr && part_file->Has(shaders_key.set)) {
+        // Made by a version that kept both parts of a set together.
+        part_file->Alias(shaders_key.before, shaders_key.set);
+        part_file->Alias(shaders_key.fragment, shaders_key.set);
+    }
+    const auto save = [&](VkGraphicsPipelineLibraryFlagsEXT subset,
+                          std::span<const VkPipelineShaderStageCreateInfo> stages, u64 file_key,
+                          u64& key) {
+        // The other states of a part give the same code, and so do other sets with it.
+        if (part_file != nullptr && part_file->Has(file_key)) {
+            return true;
+        }
+        const VkGraphicsPipelineLibraryCreateInfoEXT library_info{
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+            .pNext = nullptr,
+            .flags = subset,
+        };
+        const auto part_ci = MakeLibraryPartCreateInfo(ci, library_info, stages);
+        if (store != nullptr) {
+            return store->SaveLibrary(part_ci, &key);
+        }
+        const vk::PipelineCache part_cache =
+            part_file != nullptr ? part_file->MakeEmpty() : vk::PipelineCache{};
+        if (!device.GetLogical().CreateGraphicsPipeline(part_ci, *part_cache)) {
+            return false;
+        }
+        if (part_file != nullptr) {
+            static_cast<void>(part_file->Save(file_key, part_cache));
+        }
+        return true;
+    };
+    return save(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, fragment_stages,
+                shaders_key.fragment, probe.fragment_key) &&
+           save(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+                pre_rasterization_stages, shaders_key.before, probe.vertex_key);
+}
+
+VkPipeline GraphicsPipelineLibraryCache::LoadLibrary(const Key& key,
+                                                     const VkGraphicsPipelineCreateInfo& part_ci,
+                                                     const std::shared_ptr<const void>& shaders) {
+    PipelineBinaryStore* const store = PartBinaries() ? PipelineBinaryStore::Instance() : nullptr;
+    if (store == nullptr) {
+        return VK_NULL_HANDLE;
+    }
+    auto library = std::make_shared<Library>();
+    // The parts without shaders take no time to make.
+    library->pipeline = part_ci.stageCount == 0
+                            ? device.GetLogical().CreateGraphicsPipeline(part_ci, VK_NULL_HANDLE)
+                            : store->CreateLibrary(part_ci, true);
+    if (!library->pipeline) {
+        return VK_NULL_HANDLE;
+    }
+    if (part_ci.layout != VK_NULL_HANDLE) {
+        library->shaders = shaders;
+    }
+    std::call_once(library->compiled, [] {});
+    library->ready.store(true, std::memory_order_release);
+    std::scoped_lock lock{mutex};
+    auto& entry = libraries[key];
+    if (entry == nullptr || !entry->ready.load(std::memory_order_acquire)) {
+        // One being compiled meanwhile stays with the threads that hold it.
+        entry = std::move(library);
+    }
+    return *entry->pipeline;
+}
+
 VkPipeline GraphicsPipelineLibraryCache::GetLibrary(
     Key key, const VkGraphicsPipelineCreateInfo& part_ci, VkPipelineCache pipeline_cache,
-    const std::shared_ptr<const void>& shaders) {
+    const std::shared_ptr<const void>& shaders, const ShaderKeys* file_keys, bool fragment) {
     std::shared_ptr<Library> library;
     {
         std::scoped_lock lock{mutex};
@@ -637,7 +751,54 @@ VkPipeline GraphicsPipelineLibraryCache::GetLibrary(
     // Compiled without the lock: other parts compile meanwhile, and threads needing this very
     // part wait in call_once until it is done.
     std::call_once(library->compiled, [&] {
-        library->pipeline = device.GetLogical().CreateGraphicsPipeline(part_ci, pipeline_cache);
+        PartCacheFile* const part_file =
+            file_keys != nullptr ? PartCacheFile::Instance() : nullptr;
+        const u64 file_key =
+            part_file == nullptr ? 0 : fragment ? file_keys->fragment : file_keys->before;
+        vk::PipelineCache file_cache;
+        if (part_file != nullptr) {
+            file_cache = part_file->Load(file_key);
+            if (!file_cache) {
+                file_cache = part_file->Load(file_keys->set);
+            }
+        }
+        if (part_file != nullptr && !file_cache) {
+            // Not made ahead: kept for the next time.
+            const auto begin = std::chrono::steady_clock::now();
+            const vk::PipelineCache fresh = part_file->MakeEmpty();
+            library->pipeline = device.GetLogical().CreateGraphicsPipeline(part_ci, *fresh);
+            part_file->NoteMissing(*file_keys, fragment,
+                                   std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - begin)
+                                       .count());
+            static_cast<void>(part_file->Save(file_key, fresh));
+        } else if (part_file != nullptr) {
+            VkPipelineCreationFeedback feedback{};
+            std::array<VkPipelineCreationFeedback, 8> stages{};
+            const VkPipelineCreationFeedbackCreateInfo feedback_info{
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                .pNext = nullptr,
+                .pPipelineCreationFeedback = &feedback,
+                .pipelineStageCreationFeedbackCount =
+                    std::min<u32>(part_ci.stageCount, static_cast<u32>(stages.size())),
+                .pPipelineStageCreationFeedbacks = stages.data(),
+            };
+            auto library_info =
+                *static_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(part_ci.pNext);
+            library_info.pNext = &feedback_info;
+            auto ci = part_ci;
+            ci.pNext = &library_info;
+            const auto begin = std::chrono::steady_clock::now();
+            library->pipeline = device.GetLogical().CreateGraphicsPipeline(ci, *file_cache);
+            const auto found = VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+            part_file->NoteBuilt((feedback.flags & found) != 0 || (stages[0].flags & found) != 0,
+                                 std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - begin)
+                                     .count());
+        } else {
+            library->pipeline =
+                device.GetLogical().CreateGraphicsPipeline(part_ci, pipeline_cache);
+        }
         if (part_ci.layout != VK_NULL_HANDLE) {
             library->shaders = shaders;
         }

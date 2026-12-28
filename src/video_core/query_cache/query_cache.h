@@ -17,7 +17,7 @@
 #include "common/container/unordered_map.h"
 #include <utility>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -176,6 +176,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     Tegra::MaxwellDeviceMemoryManager& device_memory;
     RuntimeType& runtime;
     Tegra::GPU& gpu;
+    Nx2RelaxedTicks report_ticks; ///< For the reports written at once, by the GPU thread
     std::array<StreamerInterface*, static_cast<size_t>(QueryType::MaxQueryTypes)> streamers;
     u64 streamer_mask;
     std::mutex flush_guard;
@@ -279,7 +280,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     }
     if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload) {
         if (has_timestamp) {
-            const u64 timestamp = impl->gpu.GetTicks();
+            const u64 timestamp = impl->report_ticks.Get([this] { return impl->gpu.GetTicks(); });
             const u64 value = static_cast<u64>(payload);
             u8* const pointer_timestamp = impl->device_memory.template GetPointer<u8>(cpu_addr + 8);
             std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
@@ -309,8 +310,19 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         is_fence;
     // Fits beside query_location and is_synced: the capture stays within the SBO limit below.
     const u16 settle_slot = static_cast<u16>(Tegra::Nx2AsyncReportSlot(cpu_addr));
-    auto operation_fn = [this, query_base = query, pointer, query_location, is_synced,
-                         settle_slot] {
+    // v255: 16 bytes of capture (libstdc++'s std::function keeps up to 16 bytes inline; the 32
+    // before were a heap allocation and free per report, ~3% of the GPU back thread in
+    // Ocarina of Time's market). The query and the result pointer are looked up again.
+    const u64 packed = u64{query_location.raw} | (u64{settle_slot} << 32) |
+                       (u64{is_synced ? 1U : 0U} << 48);
+    auto operation_fn = [this, packed] {
+        QueryLocation query_location{};
+        query_location.raw = static_cast<u32>(packed);
+        const u16 settle_slot = static_cast<u16>(packed >> 32);
+        const bool is_synced = ((packed >> 48) & 1) != 0;
+        auto* const query_base = impl->ObtainQuery(query_location);
+        u8* const pointer =
+            impl->device_memory.template GetPointer<u8>(query_base->guest_address);
         // Whatever path this takes, the slot's result write is done when it returns.
         struct Settle {
             u16 slot;
@@ -368,7 +380,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             impl->pending_unregister.push_back(query_location);
         }
     };
-    static_assert(sizeof(operation_fn) <= 32,
+    static_assert(sizeof(operation_fn) <= 16 && std::is_trivially_copyable_v<decltype(operation_fn)>,
                   "CounterReport operation lambda should fit in std::function SBO");
     std::function<void()> operation(std::move(operation_fn));
     Tegra::Nx2SemaphoreWaiters::Get().Note(cpu_addr, payload,

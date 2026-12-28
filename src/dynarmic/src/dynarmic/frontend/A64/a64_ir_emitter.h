@@ -197,6 +197,19 @@ public:
         return Inst<IR::U32>(Opcode::A64ExclusiveWriteMemory32, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
     }
 
+    /// Eglantine: native LSE atomics. Return the old memory value.
+    IR::U32 AtomicCAS32(const IR::U64& vaddr, const IR::U32& expected, const IR::U32& desired) noexcept {
+        return Inst<IR::U32>(Opcode::A64AtomicCAS32, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+    }
+    IR::U64 AtomicCAS64(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired) noexcept {
+        return Inst<IR::U64>(Opcode::A64AtomicCAS64, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+    }
+    IR::U32 AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, u8 op) noexcept {
+        return Inst<IR::U32>(Opcode::A64AtomicRMW32, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op));
+    }
+    IR::U64 AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, u8 op) noexcept {
+        return Inst<IR::U64>(Opcode::A64AtomicRMW64, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op));
+    }
     IR::U32 ExclusiveWriteMemory64(const IR::U64& vaddr, const IR::U64& value, IR::AccType acc_type) noexcept {
         return Inst<IR::U32>(Opcode::A64ExclusiveWriteMemory64, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
     }

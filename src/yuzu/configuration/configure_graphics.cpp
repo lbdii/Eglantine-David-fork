@@ -344,6 +344,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         } else if (setting->Id() == Settings::values.resolution_setup.Id()) {
             // Keep track of the resolution combobox to update other UI tabs that need it
             resolution_combobox = widget->combobox;
+            widget->setVisible(false); // Always 1x: see MainWindow::FixScaling
             hold_graphics.emplace(setting->Id(), widget);
 #ifdef HAS_RESHADE
         } else if (setting->Id() == Settings::values.post_shader_enabled.Id()) {
@@ -385,6 +386,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             hold_display.emplace(setting->Id(), widget);
         } else if (setting->Id() == Settings::values.scaling_filter.Id()) {
             scaling_filter_widget = widget;
+            widget->setVisible(false); // Always ScaleForce
             hold_graphics.emplace(setting->Id(), widget);
         } else if (setting->Id() == Settings::values.anti_aliasing.Id()) {
             anti_aliasing_widget = widget;

@@ -7,10 +7,11 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include <mutex>
 #include <set>
 #include <cstdlib>
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/sw_blitter/blitter.h"
@@ -159,7 +160,44 @@ void Fermi2D::Blit() {
 
     memory_manager.FlushCaching();
     if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
+        // v501: half of the frames in which Mario Kart World loads a piece of its world.
+        using Clock = std::chrono::steady_clock;
+        const auto begin = Clock::now();
         sw_blitter->Blit(src, regs.dst, config);
+        const auto end = Clock::now();
+        static std::mutex mutex;
+        static Clock::time_point window{};
+        static u32 blits{}, shapes{};
+        static double total_ms{};
+        static u64 bytes{};
+        std::scoped_lock lock{mutex};
+        if (end - window > std::chrono::milliseconds{250}) {
+            if (total_ms > 8.0 || (blits != 0 && shapes < 48)) {
+                LOG_INFO(HW_GPU, "2D copies by the CPU (0.25 s): {} of {} KiB in {:.1f} ms", blits,
+                         bytes >> 10, total_ms);
+            }
+            window = end;
+            blits = 0;
+            bytes = 0;
+            total_ms = 0;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(end - begin).count();
+        total_ms += ms;
+        bytes += static_cast<u64>(args.dst_width) * static_cast<u64>(args.dst_height) * bytes_per_pixel;
+        if ((blits++ & 15) == 0 && shapes < 200) {
+            ++shapes;
+            LOG_INFO(HW_GPU,
+                     "2D copy by the CPU: {:.2f} ms, {}x{} at {},{} of {:#x} {}x{} format {:#x} "
+                     "{} pitch {} block {}/{} -> {},{} of {:#x} {}x{} format {:#x} {} pitch {} "
+                     "block {}/{}",
+                     ms, args.dst_width, args.dst_height, config.src_x0, config.src_y0,
+                     src.Address(), src.width, src.height, static_cast<u32>(src.format),
+                     static_cast<u32>(src.linear), src.pitch, src.block_height.Value(),
+                     src.block_depth.Value(), config.dst_x0, config.dst_y0, regs.dst.Address(),
+                     regs.dst.width, regs.dst.height, static_cast<u32>(regs.dst.format),
+                     static_cast<u32>(regs.dst.linear), regs.dst.pitch,
+                     regs.dst.block_height.Value(), regs.dst.block_depth.Value());
+        }
     }
 }
 

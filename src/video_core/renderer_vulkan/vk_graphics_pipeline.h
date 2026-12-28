@@ -25,12 +25,14 @@
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/shader_handle_group.h"
 #include "video_core/shader_handle_program.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_sampled_textures.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -40,6 +42,7 @@ class ShaderNotify;
 }
 
 namespace Vulkan {
+class Nx2MeshArgsPass;
 
 class EmulatedBindlessTable;
 
@@ -138,8 +141,12 @@ public:
         GraphicsPipelineLibraryCache* library_cache = nullptr,
         Common::ThreadWorker* library_part_workers = nullptr,
         PipelineLayoutCache* layout_cache = nullptr, bool fill_library_parts = false,
-        EmulatedBindlessTable* bindless_table = nullptr);
+        EmulatedBindlessTable* bindless_table = nullptr, bool new_at_runtime = false,
+        SampledTextureCache* sampled_textures = nullptr);
     ~GraphicsPipeline();
+
+    /// Drops the whole rebuilds still queued and waits for the one running (QueueOptimizedRebuild).
+    static void StopOptimizedRebuilds();
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
     const std::array<u64, 6>& ShaderHashes() const noexcept {
@@ -191,6 +198,8 @@ public:
     /// Whether any stage may write guest memory or images: storage buffer, global memory or
     /// image stores and atomics (Nx2Perf MacroReadWriterSet; conservative).
     [[nodiscard]] bool Nx2MayWriteMemory() const noexcept;
+    [[nodiscard]] bool Nx2MayWriteMemoryScan() const noexcept;
+    mutable std::atomic<s8> nx2_may_write_cache{-1};
 
     /// Mesh pipeline drawn through the compute emulation (MeshEmulationSetup).
     [[nodiscard]] bool IsEmulatedMesh() const noexcept {
@@ -220,6 +229,21 @@ public:
         mesh_output_offset = offset;
         mesh_output_size = size;
         mesh_groups = groups;
+        mesh_indirect.reset();
+    }
+
+    /// This build: the draw's workgroup count is a GPU-written word (source); the next Configure
+    /// turns it into the mesh dispatch and draw arguments (nx2_mesh_args.comp) in scratch.
+    struct MeshIndirect {
+        const Nx2MeshArgsPass* pass{};
+        VkBuffer source{};
+        VkDeviceSize source_offset{};
+        VkBuffer scratch{};
+        VkDeviceSize scratch_offset{};
+        u32 max_groups{};
+    };
+    void SetMeshEmulationIndirect(const MeshIndirect& indirect) noexcept {
+        mesh_indirect = indirect;
     }
 
     struct MeshEmulationBuffer {
@@ -272,6 +296,10 @@ public:
         return key;
     }
 
+    [[nodiscard]] size_t KeyHash() const noexcept {
+        return transition_hash;
+    }
+
     /// Forgets the transitions, which may point to pipelines the cache evicted.
     void ClearTransitions() noexcept {
         transition_keys.clear();
@@ -288,8 +316,21 @@ public:
 
     /// The host pipeline, null until built (frame dump "pipeline" entries).
     [[nodiscard]] VkPipeline Handle() const noexcept {
-        return is_built.load(std::memory_order::acquire) ? *pipeline : VK_NULL_HANDLE;
+        if (!is_built.load(std::memory_order::acquire)) {
+            return VK_NULL_HANDLE;
+        }
+        // v167: the optimized rebuild of a pipeline first built without optimizations.
+        const VkPipeline optimized = optimized_handle.load(std::memory_order::acquire);
+        return optimized != VK_NULL_HANDLE ? optimized : *pipeline;
     }
+
+    /// v354: a draw was skipped because the pipeline isn't built yet: often enough, its build
+    /// goes ahead of others in the queue. GPU thread only.
+    /// SPIR-V words of all stages.
+    [[nodiscard]] u32 BuildCost() const noexcept {
+        return build_cost;
+    }
+    void NoteSkippedDraw();
 
     /// Whether the pipeline was linked from graphics pipeline library parts, not compiled whole.
     [[nodiscard]] bool LinkedFromParts() const noexcept {
@@ -321,6 +362,9 @@ public:
 
     /// The stages as a JSON field (`,"stages":[...]`) for the frame dump.
     [[nodiscard]] std::string StageDebugJson() const;
+    [[nodiscard]] u64 StageSpirvHash(size_t stage) const {
+        return stage_debug[stage].spirv_hash;
+    }
 
     template <typename Spec>
     static auto MakeConfigureSpecFunc() {
@@ -346,11 +390,16 @@ private:
 
     /// With `parts_only`, compiles the library parts of this pipeline's create info and keeps
     /// nothing else (QueueLibraryParts).
-    void MakePipeline(VkRenderPass render_pass, bool parts_only = false);
+    void MakePipeline(VkRenderPass render_pass, bool parts_only = false,
+                      bool optimized_rebuild = false);
+    void QueueOptimizedRebuild(RenderPassCache& render_pass_cache);
 
     /// After a pipeline new this session was compiled whole: its library parts on the part
     /// workers, for the next pipeline with the same shaders to link.
     void QueueLibraryParts(RenderPassCache& render_pass_cache);
+
+    /// Fills sampled_slots.
+    void BuildSampledSlots();
 
     void Validate();
 
@@ -388,6 +437,10 @@ private:
     bool compiled_whole_for_library{};
     /// Set by MakePipeline when the pipeline was linked from library parts.
     bool linked_from_parts{};
+    bool saved_for_later{}; ///< By the precache: only the binaries were made
+    u32 build_cost{};
+    ShaderKeys shaders_key{}; ///< g_build_shaders
+    u32 skipped_draws{};
     std::array<StageDebug, NUM_STAGES> stage_debug{};
     /// A queued QueueLibraryParts task checks `cancelled` under `mutex`: the destructor sets it,
     /// waiting for a task that runs.
@@ -396,12 +449,29 @@ private:
         bool cancelled{};
     };
     std::shared_ptr<LibraryPartsTask> library_parts_task;
+    /// v167 (EDEN_NX2_FAST_FIRST): a pipeline new in this run is built first without driver
+    /// optimizations (seconds faster on AMD), then again with them in the background.
+    bool new_at_runtime{};
+    bool built_unoptimized{};
+    std::shared_ptr<LibraryPartsTask> optimize_task;
+    vk::Pipeline optimized_pipeline;
+    std::atomic<VkPipeline> optimized_handle{VK_NULL_HANDLE};
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
     VideoCommon::DepthFeedback depth_feedback{};
     std::array<std::vector<VideoCommon::TextureHandleCache>, NUM_STAGES> handle_caches;
     VideoCommon::SampledBindingMemo sampled_bindings;
     bool direct_sampled_bindings{};
+    /// v308: the pipeline's textures in descriptor order, when it has textures only (no images or
+    /// texel buffers) and all of them fit SampledTextureSlot. Empty: the complete path.
+    SampledTextureCache* sampled_textures{};
+    std::vector<SampledTextureSlot> sampled_slots;
+    std::array<u8, NUM_STAGES + 1> sampled_first{}; ///< First slot of each stage
+    std::array<VideoCommon::HandleProgramGroup, NUM_STAGES> handle_groups;
+    u8 handle_group_stages{}; ///< Stages with handle programs
+    /// v155: the views of the last draw for pipelines whose handles come from handle programs
+    VideoCommon::SampledBindingMemo program_bindings;
+    bool program_bindings_eligible{};
     u8 sampled_binding_misses{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
@@ -456,6 +526,7 @@ private:
     VkDeviceSize mesh_output_offset{};
     VkDeviceSize mesh_output_size{};
     u32 mesh_groups{};
+    std::optional<MeshIndirect> mesh_indirect;
     // With a task program: its compute pipeline, the distribution pass between it and the mesh
     // dispatch, and the per-draw buffers (payload, offsets, arguments, arena counter).
     vk::Pipeline task_compute_pipeline;

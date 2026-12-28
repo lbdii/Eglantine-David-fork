@@ -7,7 +7,7 @@
 #include <bit>
 #include <cstring>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include "video_core/host_shaders/nvn_wb_merge_comp_spv.h"
 #include "video_core/renderer_vulkan/nvn/nvn_write_back.h"

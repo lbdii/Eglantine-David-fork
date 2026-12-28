@@ -12,7 +12,7 @@
 #include <vector>
 #include <fmt/ranges.h>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/surface.h"

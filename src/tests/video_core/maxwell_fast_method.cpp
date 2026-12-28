@@ -34,11 +34,11 @@ namespace VideoCommon {
 struct GpuSplitTestAccess {
     static void Initialize(GpuSplit& split, Core::System& system, u64 position = 0) {
         split.system = &system;
-        split.ring = std::make_unique<u64[]>(GpuSplit::RingWords);
+        split.ring = std::make_unique<u64[]>(GpuSplit::MaxRingWords);
         split.write_position = position;
         split.consumed_cache = position;
         split.published_local = position;
-        split.publish_every = GpuSplit::RingWords;
+        split.publish_every = GpuSplit::MaxRingWords;
     }
 
     static u64 End(const GpuSplit& split) {
@@ -46,18 +46,18 @@ struct GpuSplitTestAccess {
     }
 
     static u64 Word(const GpuSplit& split, u64 position) {
-        return split.ring[position & GpuSplit::RingMask];
+        return split.ring[position & (GpuSplit::MaxRingWords - 1)];
     }
 
     static u64 NearWrap() {
-        return GpuSplit::RingWords - 1;
+        return GpuSplit::MaxRingWords - 1;
     }
 
     static u64 Execute(GpuSplit& split, u64 position, u64 available) {
-        const size_t index = position & GpuSplit::RingMask;
+        const size_t index = position & (GpuSplit::MaxRingWords - 1);
         const size_t size = split.Execute(
-            &split.ring[index], std::min<u64>(available - position, GpuSplit::RingWords - index));
-        return position + (size != 0 ? size : GpuSplit::RingWords - index);
+            &split.ring[index], std::min<u64>(available - position, GpuSplit::MaxRingWords - index));
+        return position + (size != 0 ? size : GpuSplit::MaxRingWords - index);
     }
 };
 

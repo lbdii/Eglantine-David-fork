@@ -22,6 +22,9 @@ layout(push_constant) uniform PushConstants {
     float clip_width;                 // neighbourhood clip of still pixels, in deviations
     float clip_motion;                // clip of pixels moving a pixel or more per frame
     float kernel_motion;              // kernel distance scale of moving pixels
+    float padding;
+    vec2 input_extent;                // input pixels holding the frame (0: the whole input)
+    vec2 output_extent;               // output pixels, the history's size
 };
 
 layout(location = 0) in vec2 texcoord;  // 0 to 1 across the output
@@ -81,8 +84,11 @@ vec3 SampleHistory(vec2 position) {
 }
 
 void main() {
-    const ivec2 input_size = textureSize(input_color, 0);
+    const ivec2 input_texture_size = textureSize(input_color, 0);
+    // Pokemon Z-A renders a dynamic-resolution frame into the corner of its input.
+    const ivec2 input_size = input_extent.x > 0.0 ? ivec2(input_extent) : input_texture_size;
     const ivec2 motion_size = textureSize(motion_vectors, 0);
+    const vec2 history_size = output_extent;
     // The output pixel's centre in input pixels. Input texel k sampled the scene at k + 0.5 - jitter
     // (the sign measured against consecutive frames).
     const vec2 target = texcoord * vec2(input_size);
@@ -96,7 +102,7 @@ void main() {
             // The motion vectors can be at another scale than the colour (resolution scaling).
             const ivec2 input_texel = clamp(nearest + ivec2(x, y), ivec2(0), input_size - 1);
             const ivec2 texel = clamp(ivec2((vec2(input_texel) + 0.5) * vec2(motion_size) /
-                                            vec2(input_size)),
+                                            vec2(input_texture_size)),
                                       ivec2(0), motion_size - 1);
             const vec2 candidate = texelFetch(motion_vectors, texel, 0).rg;
             const float length_squared = dot(candidate, candidate);
@@ -112,8 +118,8 @@ void main() {
     // (a quarter pixel or more per frame): the wide kernel and tight clip, as their history is unreliable.
     // The history's alpha remembers recent motion, decaying over a few frames: background that a
     // moving object has just uncovered has no motion of its own but a history of that object.
-    const vec2 history_position = previous * vec2(textureSize(history, 0));
-    const float moved = smoothstep(0.02, 0.25, length(motion * motion_scale * vec2(textureSize(history, 0))));
+    const vec2 history_position = previous * history_size;
+    const float moved = smoothstep(0.02, 0.25, length(motion * motion_scale * history_size));
     const float moving = max(moved, texture(history, history_position).a);
     const float kernel = mix(kernel_scale, kernel_motion, moving);
     const float clip = mix(clip_width, clip_motion, moving);

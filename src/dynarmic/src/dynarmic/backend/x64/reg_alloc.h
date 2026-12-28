@@ -176,6 +176,9 @@ public:
     Xbyak::Reg64 UseScratchGpr(BlockOfCode& code, Argument& arg);
     Xbyak::Xmm UseScratchXmm(BlockOfCode& code, Argument& arg);
     void UseScratch(BlockOfCode& code, Argument& arg, HostLoc host_loc);
+    /// Eglantine v348: whether UseScratchXmm would take the register `arg` is in (nothing needs it
+    /// afterwards). If not, a three-operand instruction saves the copy.
+    [[nodiscard]] bool Nx2XmmDiesHere(const Argument& arg) const noexcept;
 
     void DefineValue(BlockOfCode& code, IR::Inst* inst, const Xbyak::Reg& reg);
     void DefineValue(BlockOfCode& code, IR::Inst* inst, Argument& arg);
@@ -227,6 +230,8 @@ private:
     friend struct Argument;
 
     HostLoc SelectARegister(std::bitset<32> desired_locations) const noexcept;
+    HostLoc SelectEmptyRegister(std::bitset<32> desired_locations, HostLoc except) const noexcept;
+    bool nx2_in_host_call = false;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const noexcept;
     HostLoc UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations);
     HostLoc UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations);

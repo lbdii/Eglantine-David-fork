@@ -11,7 +11,7 @@
 #include "common/container/unordered_map.h"
 #include <bit>
 #include <numeric>
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/engines/sw_blitter/converter.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"

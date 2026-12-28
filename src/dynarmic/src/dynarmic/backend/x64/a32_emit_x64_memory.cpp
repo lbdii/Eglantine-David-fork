@@ -138,6 +138,12 @@ void A32EmitX64::GenFastmemFallbacks() {
 }
 
 #define Axx A32
+#define NX2_PATCH_INFOS(rip) fastmem_patch_info
+#define NX2_STATE(field) offsetof(A32JitState, field)
+#define NX2_CORE_CALLBACK(function) Devirtualize<function>(conf.callbacks)
+#define NX2_CORE_CONFIG(reg) code.mov(reg, std::bit_cast<u64>(&conf))
+#define NX2_CORE_MONITOR_ADDRESS(reg) code.mov(reg, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)))
+#define NX2_CORE_MONITOR_VALUE(reg) code.mov(reg, std::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)))
 #include "dynarmic/backend/x64/emit_x64_memory.cpp.inc"
 #undef Axx
 

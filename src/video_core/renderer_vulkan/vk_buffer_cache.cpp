@@ -15,7 +15,11 @@
 #include <span>
 #include <vector>
 
+#include "common/nx2_like_ocarina.h"
+#include "common/game_ids.h"
+#include "common/nx2_sched_trace.h"
 #include "common/scope_exit.h"
+#include "video_core/nx2_list_budget.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -100,8 +104,7 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
 } // Anonymous namespace
 
 Buffer::Buffer(BufferCacheRuntime& runtime, VideoCommon::NullBufferParams null_params)
-    : VideoCommon::BufferBase(null_params), scheduler{&runtime.scheduler}, tracker{4096},
-      pass_tracker{4096} {
+    : VideoCommon::BufferBase(null_params), scheduler{&runtime.scheduler}, usage{4096} {
     if (runtime.device.HasNullDescriptor()) {
         return;
     }
@@ -119,7 +122,7 @@ Buffer::Buffer(BufferCacheRuntime& runtime, DAddr cpu_addr_, u64 size_bytes_,
       scheduler{&runtime.scheduler},
       buffer{CreateBuffer(*device, runtime.memory_allocator, SizeBytes(),
                           runtime.SparseAlignmentFor(sparse_compatible_))},
-      tracker{SizeBytes()}, pass_tracker{SizeBytes()} {
+      usage{SizeBytes()} {
     sparse_compatible = sparse_compatible_;
     if (runtime.device.HasDebuggingToolAttached()) {
         buffer.SetObjectNameEXT(fmt::format("Buffer {:#x}", CpuAddr()).c_str());
@@ -130,31 +133,16 @@ Buffer::Buffer(BufferCacheRuntime& runtime, DAddr cpu_addr_, u64 size_bytes_,
 }
 
 bool Buffer::IsRegionUsed(u64 offset, u64 size) const noexcept {
-    if (scheduler->CurrentTick() != last_usage_tick) {
-        return false;
-    }
-    return tracker.IsUsed(offset, size);
+    return usage.UsedInTick(scheduler->CurrentTick(), offset, size);
 }
 
-void Buffer::MarkUsage(u64 offset, u64 size) noexcept {
-    const u64 current_tick = scheduler->CurrentTick();
-    if (current_tick != last_usage_tick) {
-        tracker.Reset();
-        last_usage_tick = current_tick;
-    }
-    tracker.Track(offset, size);
-    if (const u64 epoch = scheduler->PassEpoch(); epoch != pass_epoch) {
-        pass_tracker.Reset();
-        pass_epoch = epoch;
-    }
-    pass_tracker.Track(offset, size);
+void Buffer::MarkUsage(u64 offset, u64 size) {
+    last_usage_tick = scheduler->CurrentTick();
+    usage.Mark(last_usage_tick, scheduler->PassEpoch(), offset, size);
 }
 
 bool Buffer::IsRegionUsedInPass(u64 offset, u64 size) const noexcept {
-    if (scheduler->PassEpoch() != pass_epoch) {
-        return false;
-    }
-    return pass_tracker.IsUsed(offset, size);
+    return usage.UsedInPass(scheduler->PassEpoch(), offset, size);
 }
 
 VkBufferView Buffer::View(u32 offset, u32 size, VideoCore::Surface::PixelFormat format) {
@@ -439,6 +427,15 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
 
 u32 BufferCacheRuntime::SetVertexRepackLayout(const Tegra::Engines::Maxwell3D::Regs& regs,
                                             bool dynamic_input) {
+    // Ocarina of Time has no 69-byte vertices: no need to look through its 32 attributes for them
+    // before every draw.
+    if (nx2_never_repacks < 0) [[unlikely]] {
+        nx2_never_repacks =
+            Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::NoVertexRepack) ? 1 : 0;
+    }
+    if (nx2_never_repacks == 1) {
+        return 0;
+    }
     const u32 old_mask = vertex_repack_mask;
     const bool input_supported = VertexRepackInputSupported(dynamic_input, static_vertex_repack);
     vertex_repack_mask = vertex_repack_pass && input_supported ? VertexRepackMask(regs) : 0;
@@ -489,13 +486,10 @@ u64 BufferCacheRuntime::GetMaxStorageBufferRange() const {
     return device.GetMaxStorageBufferRange();
 }
 
-void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept {
+void BufferCacheRuntime::TickFrame(
+    [[maybe_unused]] Common::SlotVector<Buffer>& slot_buffers) noexcept {
     multi_range_buffers.TickFrame(scheduler);
-    for (auto it = slot_buffers.begin(); it != slot_buffers.end(); it++) {
-        if (scheduler.IsFree(it->LastUsageTick())) {
-            it->ResetUsageTracking();
-        }
-    }
+    // A buffer's UsageLog starts over by itself with its first use in a new tick.
 }
 
 bool BufferCacheRuntime::IsFree(u64 tick) {
@@ -525,7 +519,23 @@ void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
                                 : 0;
     const u64 ahead = stats && tick > master.KnownGpuTick() ? tick - master.KnownGpuTick() : 0;
     Clock::time_point submitted = start;
+    static const auto hitch_ms = [] {
+        const char* value = std::getenv("EDEN_NX2_FRONT_HITCH_MS");
+        return value != nullptr ? std::strtoll(value, nullptr, 10) : 0LL;
+    }();
+    const Clock::time_point hitch_start = hitch_ms > 0 ? Clock::now() : Clock::time_point{};
+    const u64 hitch_ahead = hitch_ms > 0 && tick > master.KnownGpuTick() ? tick - master.KnownGpuTick() : 0;
     SCOPE_EXIT {
+        if (hitch_ms > 0) {
+            const auto took = Clock::now() - hitch_start;
+            if (took > std::chrono::milliseconds{hitch_ms}) {
+                LOG_WARNING(Render_Vulkan,
+                            "Hitch (list copy): waited {:.1f} ms for tick {} ({} ticks ahead of "
+                            "the GPU, {})",
+                            std::chrono::duration<double, std::milli>(took).count(), tick,
+                            hitch_ahead, scheduler.IsSubmitted(tick) ? "submitted" : "not submitted at the end");
+            }
+        }
         if (stats) {
             const Clock::time_point done = Clock::now();
             static u64 waits{}, already{}, submit_ns{}, gpu_ns{}, flight{}, ticks_ahead{};
@@ -557,6 +567,31 @@ void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
     }
     submitted = stats ? Clock::now() : submitted;
     master.Wait(tick);
+}
+
+bool BufferCacheRuntime::WaitSubmittedTickBudget(u64 tick) {
+    namespace Budget = VideoCommon::Nx2ListBudget;
+    auto& master = scheduler.GetMasterSemaphore();
+    if (master.IsFree(tick)) {
+        return true;
+    }
+    const auto begin = Budget::Clock::now();
+    const s64 allowance = Budget::Allowance();
+    bool done = true;
+    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::ListCopyWait, tick);
+    if (allowance < 0) {
+        WaitSubmittedTick(tick);
+    } else {
+        // Asks the back to submit the copy, which it does at once.
+        if (!scheduler.IsSubmitted(tick) && !scheduler.WaitSubmitted(tick)) {
+            scheduler.Wait(tick);
+        }
+        const s64 left = allowance - (Budget::Clock::now() - begin).count();
+        done = master.WaitFor(tick, static_cast<u64>((std::max)(left, s64{0})));
+    }
+    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::ListCopyDone, tick);
+    Budget::Note(begin, !done);
+    return done;
 }
 
 void BufferCacheRuntime::Finish() {

@@ -79,6 +79,8 @@ public:
         // Not a hardware operation either: a copy that squares each color channel, standing in
         // for a program whose input stores their square roots.
         SrcCopySquare = 8,
+        // Not a hardware operation: a copy that scales colour by a constant (Pokemon Z-A).
+        SrcCopyScaled = 9,
     };
 
     enum class MemoryLayout : u32 {

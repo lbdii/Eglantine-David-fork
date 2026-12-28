@@ -7,9 +7,20 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <utility>
 #include <array>
 #include <utility>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+#include "common/logging.h"
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -134,10 +145,87 @@ constexpr std::pair<std::array<VkCommandBuffer, 2>, u32> MakeCommandBuffers(
 }
 } // Anonymous namespace
 
+namespace {
+/// EDEN_NX2_QUEUE_TRACE=1 (diagnostic): the sparse binds and submissions the card took more than
+/// 12 ms to finish, counted from when they were handed over or from the end of the one before.
+class QueueTrace {
+public:
+    static QueueTrace* Get() {
+        static QueueTrace* const trace = [] {
+            const char* const value = std::getenv("EDEN_NX2_QUEUE_TRACE");
+            return value != nullptr && value[0] == '1' ? new QueueTrace : nullptr;
+        }();
+        return trace;
+    }
+    void Note(const vk::Semaphore& semaphore, u64 value, u32 binds, bool after_binds) {
+        std::scoped_lock lock{mutex};
+        notes.push_back({&semaphore, value, binds, after_binds, Clock::now()});
+        wake.notify_one();
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Noted {
+        const vk::Semaphore* semaphore;
+        u64 value;
+        u32 binds;
+        bool after_binds;
+        Clock::time_point when;
+    };
+    QueueTrace() {
+        std::thread{[this] {
+            Clock::time_point last{}, reported = Clock::now();
+            u64 calls = 0, binds = 0;
+            double total = 0, longest = 0, busy = 0;
+            while (true) {
+                std::unique_lock lock{mutex};
+                wake.wait(lock, [this] { return !notes.empty(); });
+                const Noted note = notes.front();
+                notes.pop_front();
+                lock.unlock();
+                note.semaphore->Wait(note.value);
+                const auto now = Clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      now - (std::max)(last, note.when))
+                                      .count();
+                last = now;
+                if (note.binds != 0) {
+                    ++calls;
+                    binds += note.binds;
+                    total += ms;
+                    longest = (std::max)(longest, ms);
+                } else {
+                    busy += ms;
+                }
+                if (now - reported > std::chrono::seconds{5}) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Queue, 5 s: {} sparse binds of {} pieces in {:.1f} ms (longest "
+                                "{:.1f}); submissions {:.0f} ms",
+                                calls, binds, total, longest, busy);
+                    calls = binds = 0;
+                    total = longest = busy = 0;
+                    reported = now;
+                }
+                if (ms > 12.0) {
+                    LOG_WARNING(Render_Vulkan, "Queue: {} {} took {:.1f} ms ({} binds{})",
+                                note.binds != 0 ? "sparse bind" : "submission", note.value, ms,
+                                note.binds, note.after_binds ? ", waits for binds" : "");
+                }
+            }
+        }}.detach();
+    }
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<Noted> notes;
+};
+} // Anonymous namespace
+
 VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
                                               vk::CommandBuffer& upload_cmdbuf,
                                               VkSemaphore signal_semaphore,
                                               VkSemaphore wait_semaphore, u64 host_tick) {
+    // Sparse memory bound since the last submit (BindSparse).
+    const bool wait_sparse = sparse_value.load() > std::exchange(sparse_waited, sparse_value.load());
     const VkSemaphore timeline_semaphore = *semaphore;
 
     if (device.HasSynchronization2()) {
@@ -168,28 +256,45 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
             num_signal_semaphores = 2;
         }
 
-        const u32 num_wait_semaphores = wait_semaphore ? 1 : 0;
-        const VkSemaphoreSubmitInfo wait_info{
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .pNext = nullptr,
-            .semaphore = wait_semaphore,
-            .value = 0,
-            .stageMask = static_cast<VkPipelineStageFlags2>(wait_stage_mask),
-            .deviceIndex = 0,
-        };
+        std::array<VkSemaphoreSubmitInfo, 2> wait_infos{};
+        u32 num_wait_semaphores = 0;
+        if (wait_semaphore) {
+            wait_infos[num_wait_semaphores++] = VkSemaphoreSubmitInfo{
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .semaphore = wait_semaphore,
+                .value = 0,
+                .stageMask = static_cast<VkPipelineStageFlags2>(wait_stage_mask),
+                .deviceIndex = 0,
+            };
+        }
+        if (wait_sparse) {
+            wait_infos[num_wait_semaphores++] = VkSemaphoreSubmitInfo{
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .semaphore = *sparse_semaphore,
+                .value = sparse_value.load(),
+                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .deviceIndex = 0,
+            };
+        }
 
         const VkSubmitInfo2 submit_info2{
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             .pNext = nullptr,
             .flags = 0,
             .waitSemaphoreInfoCount = num_wait_semaphores,
-            .pWaitSemaphoreInfos = num_wait_semaphores ? &wait_info : nullptr,
+            .pWaitSemaphoreInfos = num_wait_semaphores ? wait_infos.data() : nullptr,
             .commandBufferInfoCount = num_cmdbuffers,
             .pCommandBufferInfos = cmdbuffer_infos.data(),
             .signalSemaphoreInfoCount = num_signal_semaphores,
             .pSignalSemaphoreInfos = signal_infos.data(),
         };
-        return device.GetGraphicsQueue().Submit2(submit_info2);
+        const VkResult result = device.GetGraphicsQueue().Submit2(submit_info2);
+        if (auto* const trace = QueueTrace::Get(); trace != nullptr && result == VK_SUCCESS) {
+            trace->Note(semaphore, host_tick, 0, wait_sparse);
+        }
+        return result;
     }
 
     const u32 num_signal_semaphores = signal_semaphore ? 2 : 1;
@@ -198,20 +303,31 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
 
     const auto [cmdbuffers, num_cmdbuffers] = MakeCommandBuffers(*cmdbuf, *upload_cmdbuf);
 
-    const u32 num_wait_semaphores = wait_semaphore ? 1 : 0;
+    std::array<VkSemaphore, 2> wait_semaphores{};
+    std::array<VkPipelineStageFlags, 2> wait_masks{};
+    std::array<u64, 2> wait_values{};
+    u32 num_wait_semaphores = 0;
+    if (wait_semaphore) {
+        wait_semaphores[num_wait_semaphores] = wait_semaphore;
+        wait_masks[num_wait_semaphores++] = wait_stage_mask;
+    }
+    if (wait_sparse) {
+        wait_semaphores[num_wait_semaphores] = *sparse_semaphore;
+        wait_values[num_wait_semaphores] = sparse_value;
+        wait_masks[num_wait_semaphores++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
     // Pointers must be null when the count is zero (best-practices)
     const VkSemaphore* p_wait_sems =
-        (num_wait_semaphores > 0) ? &wait_semaphore : nullptr;
+        (num_wait_semaphores > 0) ? wait_semaphores.data() : nullptr;
     const VkPipelineStageFlags* p_wait_masks =
-        (num_wait_semaphores > 0) ? &wait_stage_mask : nullptr;
+        (num_wait_semaphores > 0) ? wait_masks.data() : nullptr;
     const VkSemaphore* p_signal_sems =
         (num_signal_semaphores > 0) ? signal_semaphores.data() : nullptr;
-    const u64 wait_zero = 0; // dummy for binary wait
     const VkTimelineSemaphoreSubmitInfo timeline_si{
         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
         .pNext = nullptr,
         .waitSemaphoreValueCount = num_wait_semaphores,
-        .pWaitSemaphoreValues    = num_wait_semaphores ? &wait_zero : nullptr,
+        .pWaitSemaphoreValues    = num_wait_semaphores ? wait_values.data() : nullptr,
         .signalSemaphoreValueCount = num_signal_semaphores,
         .pSignalSemaphoreValues = signal_values.data(),
     };
@@ -227,7 +343,81 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
         .pSignalSemaphores = p_signal_sems,
     };
 
-    return device.GetGraphicsQueue().Submit(submit_info);
+    const VkResult result = device.GetGraphicsQueue().Submit(submit_info);
+    if (auto* const trace = QueueTrace::Get(); trace != nullptr && result == VK_SUCCESS) {
+        trace->Note(semaphore, host_tick, 0, wait_sparse);
+    }
+    return result;
+}
+
+VkResult MasterSemaphore::BindSparse(VkBindSparseInfo info) {
+    static const bool async = [] {
+        const char* const value = std::getenv("EDEN_NX2_SPARSE_ASYNC");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!async || !device.HasTimelineSemaphore()) {
+        const vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        });
+        const VkResult result = device.GetGraphicsQueue().BindSparse(info, *fence);
+        if (result == VK_SUCCESS) {
+            fence.Wait();
+        }
+        return result;
+    }
+    if (!sparse_semaphore) {
+        static constexpr VkSemaphoreTypeCreateInfo type_ci{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .pNext = nullptr,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0,
+        };
+        static constexpr VkSemaphoreCreateInfo ci{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &type_ci,
+            .flags = 0,
+        };
+        sparse_semaphore = device.GetLogical().CreateSemaphore(ci);
+    }
+    const u64 value = sparse_value + 1;
+    const VkSemaphore handle = *sparse_semaphore;
+    const VkTimelineSemaphoreSubmitInfo timeline{
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .pNext = info.pNext,
+        .waitSemaphoreValueCount = 0,
+        .pWaitSemaphoreValues = nullptr,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &value,
+    };
+    info.pNext = &timeline;
+    info.signalSemaphoreCount = 1;
+    info.pSignalSemaphores = &handle;
+    const VkResult result = device.GetGraphicsQueue().BindSparse(info);
+    if (result == VK_SUCCESS) {
+        sparse_value = value;
+        if (auto* const trace = QueueTrace::Get()) {
+            u32 binds = 0;
+            for (u32 i = 0; i < info.imageBindCount; ++i) {
+                binds += info.pImageBinds[i].bindCount;
+            }
+            for (u32 i = 0; i < info.imageOpaqueBindCount; ++i) {
+                binds += info.pImageOpaqueBinds[i].bindCount;
+            }
+            for (u32 i = 0; i < info.bufferBindCount; ++i) {
+                binds += info.pBufferBinds[i].bindCount;
+            }
+            trace->Note(sparse_semaphore, value, (std::max)(binds, 1U), false);
+        }
+    }
+    return result;
+}
+
+void MasterSemaphore::WaitSparse() {
+    if (const u64 value = sparse_value.load(); value != 0) {
+        sparse_semaphore.Wait(value);
+    }
 }
 
 VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,

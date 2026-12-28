@@ -147,7 +147,8 @@ PresentManager::PresentManager(const vk::Instance& instance_,
         .pNext = nullptr,
         .flags =
             VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = device.GetGraphicsFamily(),
+        .queueFamilyIndex = device.HasSeparatePresentQueue() ? device.GetPresentFamily()
+                                                             : device.GetGraphicsFamily(),
     });
     auto cmdbuffers = cmdpool.Allocate(image_count);
 
@@ -302,6 +303,8 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height,
         storage_usage = VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
+    const bool shared = device.HasSeparatePresentQueue();
+    const std::array<u32, 2> families{device.GetGraphicsFamily(), device.GetPresentFamily()};
     frame->image = (allocator != nullptr ? *allocator : memory_allocator).CreateImage({
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -320,9 +323,9 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | storage_usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
+        .sharingMode = shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = shared ? static_cast<u32>(families.size()) : 0U,
+        .pQueueFamilyIndices = shared ? families.data() : nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     });
 
@@ -698,6 +701,7 @@ void PresentManager::SubmitToSwapchain(Frame* frame) {
 
     const VkImage image{swapchain.CurrentImage()};
     const VkExtent2D extent = swapchain.GetExtent();
+    const bool separate = device.HasSeparatePresentQueue();
     const std::array pre_barriers{
         VkImageMemoryBarrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -720,7 +724,8 @@ void PresentManager::SubmitToSwapchain(Frame* frame) {
         VkImageMemoryBarrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .srcAccessMask = separate ? VK_ACCESS_MEMORY_WRITE_BIT
+                                      : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
             .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
             .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -775,10 +780,13 @@ void PresentManager::SubmitToSwapchain(Frame* frame) {
         },
     };
 
-    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT, {},
-                           {}, {}, pre_barriers);
+    cmdbuf.PipelineBarrier(separate ? VkPipelineStageFlags{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT}
+                                    : vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, {}, {}, {}, pre_barriers);
 
-    if (blit_supported) {
+    // A compute queue can't blit; the frame has the swapchain's format and, but for the frames of a
+    // resize, its size.
+    if (blit_supported && !separate) {
         cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
@@ -789,8 +797,10 @@ void PresentManager::SubmitToSwapchain(Frame* frame) {
                          MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
     }
 
-    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},
-                           {}, {}, post_barriers);
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           separate ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+                                    : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                           {}, {}, {}, post_barriers);
 
     CheckPresentationResult(cmdbuf.TryEnd(), "end swapchain command buffer", *frame);
 
@@ -834,8 +844,20 @@ void PresentManager::SubmitToSwapchain(Frame* frame) {
     // Submit the image copy/blit to the swapchain
     VkResult submit_result;
     {
-        std::scoped_lock submit_lock{scheduler.submit_mutex};
-        submit_result = device.GetGraphicsQueue().Submit(submit_info, *frame->present_done);
+        const auto begin = std::chrono::steady_clock::now();
+        std::scoped_lock submit_lock{separate ? device.PresentQueueMutex() : scheduler.submit_mutex};
+        const auto locked = std::chrono::steady_clock::now();
+        submit_result = (separate ? device.GetPresentQueue() : device.GetGraphicsQueue())
+                            .Submit(submit_info, *frame->present_done);
+        const auto end = std::chrono::steady_clock::now();
+        if (end - begin > std::chrono::milliseconds{4}) {
+            static u32 logged{};
+            if (logged++ < 200) {
+                LOG_INFO(Render_Vulkan, "Swapchain copy: lock {:.1f} ms, submit {:.1f} ms",
+                         std::chrono::duration<double, std::milli>(locked - begin).count(),
+                         std::chrono::duration<double, std::milli>(end - locked).count());
+            }
+        }
     }
     CheckPresentationResult(submit_result, "submit swapchain copy", *frame);
 

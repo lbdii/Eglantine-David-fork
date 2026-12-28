@@ -6,7 +6,7 @@
 
 #include <string_view>
 #include <glad/glad.h>
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 #include "video_core/renderer_opengl/gl_shader_util.h"
 

@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <vector>
 
@@ -166,7 +167,7 @@ VkResult Swapchain::TryCreate(
 VkResult Swapchain::Retire() {
     // Submitted work can still wait on semaphores owned by the old swapchain.
     if (swapchain) {
-        std::scoped_lock lock{scheduler.submit_mutex};
+        std::scoped_lock lock{scheduler.submit_mutex, device.PresentQueueMutex()};
         const VkResult result = device.GetLogical().WaitIdle();
         if (result != VK_SUCCESS) {
             return result;
@@ -327,6 +328,25 @@ VkResult Swapchain::CreateSemaphores() {
             return SwapchainError(result, "create swapchain render semaphore");
         }
     }
+    static const bool acquire_on_cpu = [] {
+        const char* value = std::getenv("EDEN_NX2_ACQUIRE_CPU");
+        return value == nullptr || value[0] != '0';
+    }();
+    acquire_fences.clear();
+    if (acquire_on_cpu) {
+        acquire_fences.resize(image_count);
+        for (vk::Fence& fence : acquire_fences) {
+            static constexpr VkFenceCreateInfo fence_ci{
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+            };
+            if (const VkResult result = device.GetLogical().CreateFence(fence_ci, fence);
+                result != VK_SUCCESS) {
+                return SwapchainError(result, "create swapchain acquire fence");
+            }
+        }
+    }
     // New semaphores: nothing waits on them yet.
     present_semaphore_ticks.Reset(image_count);
     return VK_SUCCESS;
@@ -340,6 +360,7 @@ void Swapchain::Destroy() {
     resource_ticks.clear();
     present_semaphores.clear();
     render_semaphores.clear();
+    acquire_fences.clear();
     swapchain.reset();
 }
 

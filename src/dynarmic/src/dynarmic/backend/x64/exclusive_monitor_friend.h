@@ -14,15 +14,15 @@ inline volatile int* GetExclusiveMonitorLockPointer(ExclusiveMonitor* monitor) {
 }
 
 inline size_t GetExclusiveMonitorProcessorCount(ExclusiveMonitor* monitor) {
-    return monitor->exclusive_addresses.size();
+    return monitor->processor_count;
 }
 
 inline VAddr* GetExclusiveMonitorAddressPointer(ExclusiveMonitor* monitor, size_t index) {
-    return monitor->exclusive_addresses.data() + index;
+    return &monitor->slots[index].address;
 }
 
 inline Vector* GetExclusiveMonitorValuePointer(ExclusiveMonitor* monitor, size_t index) {
-    return monitor->exclusive_values.data() + index;
+    return &monitor->slots[index].value;
 }
 
 }  // namespace Dynarmic

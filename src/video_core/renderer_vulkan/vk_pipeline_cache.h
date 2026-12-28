@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <unordered_map>
@@ -48,6 +49,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/shader_cache.h"
+#include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/stage_cache.h"
 
 namespace Core {
@@ -102,6 +104,7 @@ class ComputePipeline;
 class DescriptorPool;
 class Device;
 class EmulatedBindlessTable;
+class SampledTextureCache;
 class MemoryAllocator;
 class PipelineStatistics;
 class RenderPassCache;
@@ -128,7 +131,11 @@ struct ComputePipelineVariant {
     std::vector<u64> mapped_pointers;
 };
 
+struct ComputeTranslation;
+
 struct ComputePipelineCacheEntry {
+    /// v352: a translation queued on the workers for this program (first build or rebuild).
+    std::shared_ptr<ComputeTranslation> translation;
     std::unique_ptr<ComputePipeline> pipeline;
     /// Replacement pipeline from a stale-slot rebuild, kept here until its worker compile finishes
     std::unique_ptr<ComputePipeline> pending;
@@ -177,6 +184,12 @@ public:
     void TickFrame();
 
     [[nodiscard]] ComputePipeline* CurrentComputePipeline(u64& native_key);
+
+    /// v352: after CurrentComputePipeline gave none: a worker still translates the program (the
+    /// hash is ComputePipeline::ShaderHash's), else 0.
+    [[nodiscard]] u64 ComputeTranslating() const noexcept {
+        return compute_translating;
+    }
 
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback);
@@ -286,6 +299,15 @@ private:
                                                     const ShaderInfo* shader,
                                                     std::span<const u64> keep_pointers = {});
 
+    /// Queues the translation of the current compute program on the workers; null when it can't
+    /// leave the GPU thread.
+    std::shared_ptr<ComputeTranslation> QueueComputeTranslation(
+        const ComputePipelineCacheKey& key, const ShaderInfo* shader,
+        std::span<const u64> keep_pointers);
+    void AdoptComputeTranslations();
+    void ApplyComputeRebuild(const ComputePipelineCacheKey& key, ComputePipelineCacheEntry& entry,
+                             ComputePipelineCacheEntry rebuilt);
+
     ComputePipelineCacheEntry CreateComputePipeline(ShaderPools& pools,
                                                     const ComputePipelineCacheKey& key,
                                                     Shader::Environment& env,
@@ -355,8 +377,13 @@ private:
 
     /// Nx2Perf pipeline_fast_cache: filled only by the slow path, validated by the full key and
     /// cleared whenever pipelines are evicted.
-    static constexpr size_t GraphicsFastCacheSize = 256;
-    std::array<GraphicsPipeline*, GraphicsFastCacheSize> graphics_fast_cache{};
+    static constexpr size_t GraphicsFastCacheSize = 4096;
+    /// Pipelines by the hash of their key (its low bits: the slot).
+    struct GraphicsFastEntry {
+        size_t key_hash{};
+        GraphicsPipeline* pipeline{};
+    };
+    std::array<GraphicsFastEntry, GraphicsFastCacheSize> graphics_fast_cache{};
     u64 graphics_fast_mismatches{};
 
     ShaderPools main_pools;
@@ -370,6 +397,7 @@ private:
     std::unique_ptr<GraphicsPipelineLibraryCache> library_cache;
     /// The emulated bindless table (Settings::EmulatedBindlessTable), when on.
     std::unique_ptr<EmulatedBindlessTable> bindless_table;
+    std::unique_ptr<SampledTextureCache> sampled_textures;
     /// Layouts shared by graphics pipelines with the same descriptor layout (each pipeline holds
     /// its own by shared pointer, so they outlive this map).
     PipelineLayoutCache layout_cache;
@@ -431,6 +459,8 @@ private:
     size_t priority_build_key_count{};
 
     std::filesystem::path vulkan_pipeline_cache_filename;
+    std::unique_ptr<class PipelineBinaryStore> pipeline_binary_store;
+    std::unique_ptr<class PartCacheFile> part_cache_file;
     vk::PipelineCache vulkan_pipeline_cache;
     size_t pipelines_since_flush{};
     std::chrono::steady_clock::time_point last_flush{};
@@ -487,6 +517,32 @@ private:
     /// A marker skips it after it ran to the end for this driver and device.
     void StartShaderPrecache(u64 title_id);
     void StopShaderPrecache();
+    /// The same for the graphics programs (warm-graphics.bin), which name the programs drawn
+    /// together but not the render state: it is taken from a cached pipeline that shares a
+    /// program, else the commonest one. A driver keeps nearly all its work between two states of
+    /// the same programs (NVIDIA: 0 ms median against 230 ms for new ones).
+    /// EDEN_NX2_GRAPHICS_PRECACHE: 0 only reports how the file matches the disk cache (default),
+    /// 1 builds in the background, 2 at the loading screen. Each finished one is written down, so
+    /// an interrupted run goes on where it was.
+    void StartGraphicsPrecache(u64 title_id, std::stop_token stop_loading,
+                               const VideoCore::DiskResourceLoadCallback& callback);
+    /// Builds a set of the game files, the reads it would make guessed.
+    std::unique_ptr<GraphicsPipeline> BuildFromGameFiles(
+        const VideoCommon::ShaderWarm::GraphicsWarmFile& file,
+        const VideoCommon::ShaderWarm::GraphicsVariation& variation,
+        const GraphicsPipelineCacheKey& key);
+    /// Logs what the driver's cache shares between pipelines of the same programs.
+    void ProbeDriverCache(
+        const VideoCommon::ShaderWarm::GraphicsWarmFile& file,
+        std::span<const std::pair<VideoCommon::ShaderWarm::GraphicsVariation,
+                                  GraphicsPipelineCacheKey>>
+            samples,
+        std::stop_token stop);
+    /// Keys read from the disk cache at boot, for the above.
+    std::vector<GraphicsPipelineCacheKey> disk_graphics_keys;
+    std::vector<std::array<u32, 2>> disk_fragment_outputs; ///< Their omap (targets, depth/mask)
+    std::ofstream graphics_done_file; ///< Under precache_mutex
+    std::unique_ptr<Common::ThreadWorker> graphics_precache_workers;
     /// Background builds take turns: run-time translations and driver compiles (or a pipeline
     /// built in the last moments), then disk replays, then the background pipelines, then the
     /// precache. Whether a build of the lowest kinds should wait (count_background: for the
@@ -530,6 +586,9 @@ private:
     std::mutex translated_mutex;
     std::vector<TranslatedGraphicsPipeline> translated_graphics;
     std::atomic<size_t> num_translated{};
+    std::vector<std::shared_ptr<ComputeTranslation>> compute_translations; ///< GPU thread only
+    std::atomic<size_t> num_compute_translated{};
+    u64 compute_translating{};
     std::atomic<u64> parallel_stage_pipelines{}; ///< Pipelines whose stages translated in parallel
     /// Null when asynchronous translation is off. Joined first in the destructor.
     std::unique_ptr<Common::ThreadWorker> translation_workers;

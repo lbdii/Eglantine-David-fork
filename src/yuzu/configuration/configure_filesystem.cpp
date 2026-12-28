@@ -8,6 +8,7 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QProgressDialog>
+#include "qt_common/abstract/frontend.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
@@ -129,10 +130,10 @@ void ConfigureFilesystem::SetDirectory(DirectoryTarget target, QLineEdit* edit) 
 
     QString str;
     if (target == DirectoryTarget::Gamecard) {
-        str = QFileDialog::getOpenFileName(this, caption, QFileInfo(edit->text()).dir().path(),
+        str = QtCommon::Frontend::GetOpenFileName(caption, QFileInfo(edit->text()).dir().path(),
                                            QStringLiteral("NX Gamecard;*.xci"));
     } else {
-        str = QFileDialog::getExistingDirectory(this, caption, edit->text());
+        str = QtCommon::Frontend::GetExistingDirectory(caption, edit->text());
     }
 
     if (str.isNull() || str.isEmpty()) {
@@ -161,8 +162,7 @@ void ConfigureFilesystem::SetSaveDirectory() {
     msgBox.exec();
 
     if (msgBox.clickedButton() == customButton) {
-        QString new_path = QFileDialog::getExistingDirectory(
-            this, tr("Select Save Data Directory..."), current_path);
+        QString new_path = QtCommon::Frontend::GetExistingDirectory(tr("Select Save Data Directory..."), current_path);
 
         if (new_path.isNull() || new_path.isEmpty()) {
             return;

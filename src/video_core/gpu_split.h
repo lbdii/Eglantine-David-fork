@@ -19,7 +19,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/nx2_sched_trace.h"
+#include "common/nx2_wait_address.h"
 #include "common/common_types.h"
+#include "video_core/nx2_target_ahead.h"
 #include "video_core/split_write_tracker.h"
 
 namespace Core {
@@ -35,6 +38,40 @@ class EngineInterface;
 }
 
 namespace VideoCommon {
+
+/// Back ring entries by kind, method and call thunk (Execute path: on with the GPU profile).
+struct Nx2EntryHistogram {
+    static constexpr size_t CallSlots = 509;
+    std::atomic<bool> on{false};
+    std::array<std::atomic<u64>, 8> kind_entries{};
+    std::array<std::atomic<u64>, 8> kind_words{};
+    std::array<std::atomic<u64>, 0x1000> method_count{};
+    std::array<std::atomic<u64>, CallSlots> call_fn{};
+    std::array<std::atomic<u64>, CallSlots> call_count{};
+};
+extern Nx2EntryHistogram g_nx2_entry_hist;
+
+/// PGO: 0 = not an instrumented build, 1 = done. reset clears the counters, else writes the file.
+int Nx2PgoControl(bool reset);
+
+/// Spike frame diagnostics (RendererVulkan::Composite logs a frame over 28 ms with these deltas).
+struct Nx2FrameCounters {
+    std::atomic<u64> back_wait_ns{};
+    std::atomic<u64> back_entries{};
+    std::atomic<u64> front_wait_ns{};
+    std::atomic<u64> draws{};
+    std::atomic<u64> flush_ns{};
+    std::atomic<u64> flush_count{};
+    // v125: the front (GPU thread) out of work: waiting for the game's next command list, and
+    // polling channels suspended on a semaphore the CPU releases (plain stores, front only).
+    std::atomic<u64> front_idle_ns{};
+    std::atomic<u64> front_pending_ns{};
+    /// The back's gaps without work by length (< 20 us, < 100 us, < 1 ms, longer): count, ns.
+    std::array<std::atomic<u64>, 4> gap_count{};
+    std::array<std::atomic<u64>, 4> gap_ns{};
+};
+inline Nx2FrameCounters g_nx2_frame;
+
 
 /// Why the split's front waited for its back (EDEN_NX2_GPU_PROFILE counts each).
 enum class DrainSite : u32 {
@@ -94,6 +131,12 @@ public:
     [[nodiscard]] static bool OnBackThread() {
         return on_back_thread;
     }
+    /// The render thread (nx2_render_thread.h) runs the back's draws: it counts as the back.
+    static void MarkRenderThreadAsBack() {
+        on_back_thread = true;
+    }
+    /// Registers the calling host thread with the emulated system (as the back does).
+    static void RegisterRenderThread();
     /// Marks the calling thread as the GPU thread (the front, or the only one without the split).
     static void MarkGpuThread() {
         on_gpu_thread = true;
@@ -145,6 +188,7 @@ public:
     void Method(Tegra::Engines::EngineInterface *engine, u32 method, u32 argument, bool is_last,
                 const GPUVAddr *segment, Effect effect = Effect::Unknown,
                 u64 kind = AutoMethodKind) {
+        VideoCore::TargetAhead::NoteRegisters(method, &argument, 1);
         SelectEngine(engine);
         const size_t words = segment != nullptr ? 2 : 1;
         u64* const entry = Reserve(words);
@@ -164,6 +208,7 @@ public:
     /// A write made by a macro: CallMethod without the method sink, as the engines' macros do.
     void MacroWrite(Tegra::Engines::EngineInterface *engine, u32 method, u32 argument,
                     Effect effect = Effect::Unknown, u64 kind = AutoMethodKind) {
+        VideoCore::TargetAhead::NoteRegisters(method, &argument, 1);
         SelectEngine(engine);
         u64* const entry = Reserve(1);
         entry[0] =
@@ -258,16 +303,23 @@ public:
 
     /// Runs `func` on the back after everything sent before it. Must be trivially copyable.
     template <typename Func>
-    void Defer(const Func& func, Effect effect = Effect::Unknown) {
+    void Defer(const Func& func, Effect effect = Effect::Unknown, u64 thunk_class = ThunkDrain) {
         static_assert(std::is_trivially_copyable_v<Func> && alignof(Func) <= alignof(u64));
         constexpr size_t payload = (sizeof(Func) + sizeof(u64) - 1) / sizeof(u64);
         u64* const entry = Reserve(2 + payload);
-        entry[0] = static_cast<u64>(Kind::Call) | (u64{payload} << 8);
+        entry[0] = static_cast<u64>(Kind::Call) | (u64{payload} << 8) | (thunk_class << 32);
         entry[1] = reinterpret_cast<u64>(&CallThunk<Func>);
         std::memcpy(entry + 2, &func, sizeof(Func));
         Commit(2 + payload, effect);
     }
     void DeferFunction(std::function<void()>&& func);
+    /// v183 (EDEN_NX2_RENDER_THREAD=3), what a deferred call needs of the render thread:
+    /// ThunkDrain: it uses the rasterizer or memory directly, so the queue drains first;
+    /// ThunkBack: it only reaches the rasterizer through the engines (queued in order) and runs
+    /// on the back without waiting; ThunkRender: it runs on the render thread, in order.
+    static constexpr u64 ThunkDrain = 0;
+    static constexpr u64 ThunkBack = 1;
+    static constexpr u64 ThunkRender = 2;
 
     /// Runs `func` on the back and waits for it: for work on back-owned state, such as a buffer
     /// cache download that records into the Vulkan scheduler. A drained back still submits from
@@ -321,6 +373,8 @@ public:
     /// `synchronous`: the payload lands during the entry; its timestamp remains unknown.
     void NoteRelease(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size, u32 value,
                      bool synchronous);
+    /// A max release the back writes after a fence: the word ends at `value` or more.
+    void NoteMaxRelease(const Tegra::MemoryManager& memory, GPUVAddr address, u32 value);
     /// The entry just sent writes the constant buffer data `words` (`count` of them, the first
     /// `stored` land: the rest fall past the bank) at `address`. With MacroReadCbOverlay the
     /// stored words are kept by device address until the back ran the entry
@@ -360,6 +414,19 @@ public:
             async_writes[AsyncWriteBucket(slot)] = write_position;
         }
         any_async_write = true;
+        recent_async[async_count++ % recent_async.size()] = {begin, begin + size};
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::AsyncWrite, begin, size);
+    }
+    /// Front: false when none of the last async writes touched [begin, end) itself. The slots and
+    /// buckets of HasAsyncWrite and Tegra::Nx2AsyncReportsSettled hold several semaphores: a late
+    /// report beside one held back its acquires. The writes kept here cover several frames.
+    [[nodiscard]] bool RecentAsyncWriteTo(u64 begin, u64 end) const {
+        const size_t count = static_cast<size_t>((std::min<u64>)(async_count, recent_async.size()));
+        bool found = false;
+        for (size_t i = 0; i < count; ++i) {
+            found |= recent_async[i].begin < end && begin < recent_async[i].end;
+        }
+        return found;
     }
     /// Front: the ring position of the newest async write noted to these bytes, or 0. Slots
     /// share buckets, so this may be newer than the bytes' own last write or report one they
@@ -426,8 +493,11 @@ private:
     static_assert(((u64{0xf} | IsLast | HasSegment | Direct) & Repeatable) == 0 &&
                   ((u64{0xffff} << 8) & RepeatMask) == 0);
 
-    static constexpr size_t RingWords = size_t{1} << 20; // 8 MiB
-    static constexpr size_t RingMask = RingWords - 1;
+    static constexpr size_t MaxRingWords = size_t{1} << 20; // 8 MiB
+    /// EDEN_NX2_RING_LOG2=<15 to 20>: log2 of the ring's words (Start). Every word of it goes
+    /// through the caches of both threads and the shared one: a larger ring only makes them older.
+    size_t RingWords{MaxRingWords};
+    size_t RingMask{MaxRingWords - 1};
     static constexpr u32 MaxMultiWords = 8192;
     static constexpr size_t PublishEvery = 256;
 
@@ -449,6 +519,16 @@ private:
     void Commit(size_t words, Effect effect) {
         write_position += words;
         writes.Entry(effect, write_position);
+        if (effect == Effect::Unknown || effect == Effect::Data || effect == Effect::Gpu) {
+            const u64 first = ring[(write_position - words) & RingMask];
+            SplitWriteTracker::Tag& tag =
+                effect == Effect::Gpu ? writes.writer_tag : writes.unknown_tag;
+            tag.engine = front_engine;
+            tag.word = first & 0xffffff;
+            tag.thunk = static_cast<Kind>(first & 0xf) == Kind::Call && words > 1
+                            ? ring[(write_position - words + 1) & RingMask]
+                            : 0;
+        }
         // EagerPublish: while the back has nothing to do, every entry goes out at once instead of
         // waiting for the next 256-word batch (the back idled while the front filled it, then the
         // front waited for the back to catch up).
@@ -483,12 +563,13 @@ private:
     void SleepForBack(u64 target, bool wait_for_idle = false);
     /// The idle hook (deferred submits), timed as its own profiler zone.
     void RunIdleHook();
+    void PublishConsumed(u64 position);
     void NotifyBack();
     /// After the back stored `consumed`: wakes a front sleeping in Backoff.
     void NotifyFront() {
         if (front_waiting.load(std::memory_order_seq_cst)) {
             front_wake.fetch_add(1, std::memory_order_seq_cst);
-            front_wake.notify_one();
+            Common::Nx2WaitAddress::NotifyAll(front_wake);
         }
     }
 
@@ -581,6 +662,11 @@ private:
     }
     alignas(128) std::vector<u64> async_writes = std::vector<u64>(AsyncWriteBuckets);
     bool any_async_write{};
+    struct AsyncRange {
+        u64 begin, end;
+    };
+    std::array<AsyncRange, 1024> recent_async{};
+    u64 async_count{};
     /// A position the front waits for (WaitFor): the back stores `consumed` once past it.
     alignas(128) std::atomic<u64> wait_target{~u64{0}};
     alignas(128) std::atomic<bool> back_waiting{};

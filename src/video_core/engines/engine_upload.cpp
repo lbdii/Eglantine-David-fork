@@ -10,7 +10,7 @@
 #include <cstring>
 
 #include "common/algorithm.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"

@@ -53,7 +53,7 @@ public:
         };
         while (!entries.empty() &&
                (bytes > max_bytes - extra_bytes() || entries.size() >= max_entries)) {
-            Remove(0);
+            Drop(EvictionIndex());
             ++evicted;
         }
         bytes += extra_bytes();
@@ -73,7 +73,21 @@ public:
         Resource resource = std::move(it->resource);
         Remove(static_cast<size_t>(it - entries.begin()));
         ++hits;
+        if (std::find(proven.begin(), proven.end(), key) == proven.end()) {
+            if (proven.size() >= 64) {
+                proven.erase(proven.begin());
+            }
+            proven.push_back(key);
+        }
         return resource;
+    }
+
+    /// The resources dropped from here on are left for the caller to take, not destroyed.
+    void KeepDropped() {
+        keep_dropped = true;
+    }
+    std::vector<Resource>& Dropped() {
+        return dropped;
     }
 
     void Tick(bool pressure) {
@@ -84,7 +98,7 @@ public:
             bytes = allocation_bytes = 0;
         } else {
             while (!entries.empty() && frame - entries.front().frame > max_age) {
-                Remove(0);
+                Drop(0);
             }
         }
     }
@@ -125,7 +139,26 @@ private:
         allocation_bytes -= entry.bytes;
         entries.erase(entries.begin() + index);
     }
+    void Drop(size_t index) {
+        if (keep_dropped) {
+            dropped.push_back(std::move(entries[index].resource));
+        }
+        Remove(index);
+    }
+    /// The oldest one of a size that was never asked for again (a shadow map that has another size
+    /// each frame filled the pool with those, and the others were made again), else the oldest.
+    size_t EvictionIndex() const {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (std::find(proven.begin(), proven.end(), entries[i].key) == proven.end()) {
+                return i;
+            }
+        }
+        return 0;
+    }
     std::vector<Entry> entries;
+    std::vector<ImageAllocationKey> proven;
+    std::vector<Resource> dropped;
+    bool keep_dropped{};
     u64 max_bytes;
     size_t max_entries;
     u64 max_age;

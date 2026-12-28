@@ -17,7 +17,8 @@
 #include <immintrin.h>
 #endif
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
+#include "common/progress_counter.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -28,6 +29,7 @@
 #include "video_core/dma_pusher.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_thread.h"
+#include "video_core/nx2_frame_shadow.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_hazard.h"
 #include "video_core/nx2_job_stats.h"
@@ -61,9 +63,24 @@ void HoldForGpuLatency(const SubmitListCommand& list, const StopToken& stop_toke
         if (until - now > std::chrono::microseconds{1500}) {
             std::this_thread::sleep_for(std::chrono::microseconds{500});
         } else {
-            std::this_thread::yield();
+            Common::CpuRelax(); // not a yield: see the pending loop below
         }
     }
+}
+
+/// v326: a guest CPU write into memory the GPU wrote is collected and reaches the caches at the next
+/// fence of the guest's commands (GPU::InvalidateGPUCache). Once the back had caught up with the
+/// guest, that fence could be one in the middle of the work that was to see the write: Ocarina of
+/// Time resets the counters of its foliage lists on the CPU for every frame; the reset landed after
+/// the culling dispatches had filled them, and the foliage was missing from most frames until
+/// something made the back late again. What was written before a list was submitted now reaches the
+/// caches before the list's first command. EDEN_NX2_LIST_CPU_WRITES=0: at fences only, as before.
+bool CpuWritesBeforeLists() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_LIST_CPU_WRITES");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled && Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
 }
 
 // Tells a CPU thread waiting in PushCommand that its command ran.
@@ -212,6 +229,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     Profile::Scope scope{Profile::Zone::ResumePending};
                     if (scheduler.ResumePending(system.GPU())) {
                         last_progress = std::chrono::steady_clock::now();
+                        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontResumed);
                         if (pending_wake) [[unlikely]] {
                             const s64 latch_ns = Tegra::Nx2PendingWake::last_latch_ns.exchange(
                                 0, std::memory_order_relaxed);
@@ -229,20 +247,45 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     Tegra::Nx2PendingWake::verify_resume = false;
                 }
                 if (!state.queue.TryPop(next)) {
+                    struct PendingClock {
+                        std::chrono::steady_clock::time_point begin =
+                            std::chrono::steady_clock::now();
+                        ~PendingClock() {
+                            auto& c = VideoCommon::g_nx2_frame.front_pending_ns;
+                            c.store(c.load(std::memory_order_relaxed) +
+                                        static_cast<u64>(
+                                            (std::chrono::steady_clock::now() - begin).count()),
+                                    std::memory_order_relaxed);
+                        }
+                    } pending_clock;
+                    Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontSuspended);
                     // The CPU usually releases the semaphore soon after: poll for half a
                     // millisecond before sleeping, or every wait also waits out a host sleep
                     // (title 1 waits ~25 times a second).
                     Profile::Scope scope{Profile::Zone::PendingSleep};
                     if (std::chrono::steady_clock::now() - last_progress <
                         std::chrono::microseconds{100}) {
-#if defined(ARCHITECTURE_x86_64)
+                        // v361: without giving the processor away between polls. A yield lets
+                        // Windows run whatever else is ready there for a whole time slice: with
+                        // the game's lists queued, the front was gone 15 to 19 ms at once, some
+                        // five times a minute, and every guest core waited for it.
                         for (int i = 0; i < 32; ++i) {
-                            _mm_pause();
+                            Common::CpuRelax();
                         }
-#endif
-                        std::this_thread::yield();
                     } else if (pending_wake) [[unlikely]] {
+                        const auto sleep_begin = std::chrono::steady_clock::now();
                         PendingWakeSleep(pending_wake_stats, push_seen, latch_seen);
+                        const auto slept = std::chrono::steady_clock::now() - sleep_begin;
+                        if (slept > std::chrono::milliseconds{3}) [[unlikely]] {
+                            static u32 overslept = 0;
+                            if (++overslept <= 64 || overslept % 64 == 0) {
+                                LOG_WARNING(HW_GPU,
+                                            "The front asked to sleep 0.1 ms and slept {:.1f} ms "
+                                            "({} times over 3 ms)",
+                                            std::chrono::duration<double, std::milli>(slept).count(),
+                                            overslept);
+                            }
+                        }
                     } else {
                         std::this_thread::sleep_for(std::chrono::milliseconds{1});
                     }
@@ -250,7 +293,15 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 }
             } else {
                 Profile::Scope scope{Profile::Zone::Idle};
+                const auto idle_begin = std::chrono::steady_clock::now();
+                Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontIdle);
                 state.queue.PopWait(next, stop_token);
+                Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontCommand);
+                auto& c = VideoCommon::g_nx2_frame.front_idle_ns;
+                c.store(c.load(std::memory_order_relaxed) +
+                            static_cast<u64>(
+                                (std::chrono::steady_clock::now() - idle_begin).count()),
+                        std::memory_order_relaxed);
             }
             if (stop_token.stop_requested()) {
                 break;
@@ -269,14 +320,27 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 auto* const rasterizer_ptr = renderer.ReadRasterizer();
                 if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
                     Profile::Scope scope{Profile::Zone::Push};
-                    if (VideoCommon::Nx2Hazard::Enabled()) {
-                        split.Defer([epoch = submit_list->epoch] {
+                    const bool list_epochs = VideoCommon::Nx2Hazard::Enabled() ||
+                                             VideoCommon::Nx2FrameShadow::Mode() != 0;
+                    if (list_epochs) {
+                        split.Defer([epoch = submit_list->epoch, rasterizer_ptr] {
                             VideoCommon::Nx2Hazard::SetListEpoch(epoch);
+                            if (VideoCommon::Nx2FrameShadow::Mode() != 0) {
+                                rasterizer_ptr->Nx2OnListEpoch(epoch);
+                            }
                         }, VideoCommon::GpuSplit::AcquireKnownReleaseEnabled()
                                ? VideoCommon::GpuSplit::Effect::None
                                : VideoCommon::GpuSplit::Effect::Unknown);
                     }
+                    if (CpuWritesBeforeLists()) {
+                        split.Defer([rasterizer_ptr] { rasterizer_ptr->InvalidateGPUCache(); },
+                                    VideoCommon::GpuSplit::Effect::None);
+                    }
                     const u64 timeline_seq = submit_list->timeline_seq;
+                    if (timeline_seq != 0) [[unlikely]] {
+                        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::FrontList,
+                                                       timeline_seq);
+                    }
                     scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
                     if (timeline_seq != 0) {
                         VideoCommon::Nx2Timeline::OnFront(timeline_seq);
@@ -286,7 +350,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                         : VideoCommon::GpuSplit::Effect::Unknown);
                     }
                 } else if (std::holds_alternative<GPUTickCommand>(next.data)) {
-                    split.Defer([gpu = &system.GPU()] { gpu->TickWork(); });
+                    split.Defer([gpu = &system.GPU()] { gpu->TickWork(); },
+                                VideoCommon::GpuSplit::Effect::Data);
                 } else if (auto* run = std::get_if<RunCommand>(&next.data)) {
                     if (run->before_later_reads) {
                         // GPU memory maps unmap caches (UnmapMemory downloads): the back's state.
@@ -319,13 +384,16 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     [state_ptr = &state, fence = next.fence, block = next.block] {
                         SignalCommand(*state_ptr, fence, block);
                     },
-                    VideoCommon::GpuSplit::Effect::None);
+                    VideoCommon::GpuSplit::Effect::None, VideoCommon::GpuSplit::ThunkRender);
                 split.Publish();
                 continue;
             }
             if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
                 Profile::Scope scope{Profile::Zone::Push};
                 VideoCommon::Nx2Hazard::SetListEpoch(submit_list->epoch);
+                if (CpuWritesBeforeLists()) {
+                    renderer.ReadRasterizer()->InvalidateGPUCache();
+                }
                 const u64 timeline_seq = submit_list->timeline_seq;
                 scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
                 VideoCommon::Nx2Timeline::OnFront(timeline_seq);

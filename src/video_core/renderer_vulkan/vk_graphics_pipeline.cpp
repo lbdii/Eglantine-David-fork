@@ -8,6 +8,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -16,10 +18,13 @@
 #include <boost/container/small_vector.hpp>
 #include <fmt/format.h>
 
+#include "video_core/nx2_hazard.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 
+#include "common/thread.h"
 #include "common/bit_field.h"
 #include "common/cityhash.h"
+#include "common/deferred_work.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "video_core/memory_manager.h"
@@ -33,6 +38,11 @@
 #include "shader_recompiler/bindless_table.h"
 #include "video_core/renderer_vulkan/vk_bindless_table.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/shader_warm/shader_warm_builder.h"
+#include "video_core/renderer_vulkan/pipeline_optimization.h"
+#include "video_core/renderer_vulkan/vk_part_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_binary_store.h"
+#include "video_core/renderer_vulkan/vk_nx2_mesh_args.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -358,7 +368,8 @@ GraphicsPipeline::GraphicsPipeline(
     std::shared_ptr<const GraphicsShaderSet> shader_set_,
     GraphicsPipelineLibraryCache* library_cache_, Common::ThreadWorker* library_part_workers_,
     PipelineLayoutCache* layout_cache, bool fill_library_parts_,
-    EmulatedBindlessTable* bindless_table_)
+    EmulatedBindlessTable* bindless_table_, bool new_at_runtime_,
+    SampledTextureCache* sampled_textures_)
     : key{key_}, device{device_}, texture_cache{texture_cache_}, buffer_cache{buffer_cache_},
       pipeline_cache(pipeline_cache_), scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
@@ -367,6 +378,7 @@ GraphicsPipeline::GraphicsPipeline(
       library_part_workers{library_part_workers_}, build_workers{worker_thread},
       fill_library_parts{fill_library_parts_},
       mesh_emulation{std::move(mesh_emulation_)} {
+    new_at_runtime = new_at_runtime_;
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
         modules[stage] = shader_set ? *shader_set->modules[stage] : *spv_modules[stage];
     }
@@ -405,6 +417,10 @@ GraphicsPipeline::GraphicsPipeline(
                                       return desc.handle_program == ~0U && !desc.has_secondary;
                                   });
                               });
+    sampled_textures = sampled_textures_;
+    BuildSampledSlots();
+    program_bindings_eligible = !direct_sampled_bindings && num_textures != 0 &&
+                                num_textures <= 32 && num_image_elements == num_textures;
     fragment_has_color0_output = stage_infos[NUM_STAGES - 1].stores_frag_color[0];
     selects_viewport = std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
         return info.stores[Shader::IR::Attribute::ViewportIndex] ||
@@ -559,6 +575,9 @@ GraphicsPipeline::GraphicsPipeline(
                           device.GetMaxTessellationPatchSize());
                 return;
             }
+            if (!pipeline && saved_for_later) {
+                return; // The precache's
+            }
             if (!pipeline) {
                 LOG_WARNING(Render_Vulkan, "Graphics pipeline {:016x} has no host pipeline",
                             key.Hash());
@@ -574,30 +593,73 @@ GraphicsPipeline::GraphicsPipeline(
                 }
             }
             // Shared modules belong to the shader set. The driver owns the compiled code.
-            for (vk::ShaderModule& module : spv_modules) {
-                module.reset();
+            // An unoptimized build keeps its own modules for the optimized rebuild.
+            if (!built_unoptimized) {
+                for (vk::ShaderModule& module : spv_modules) {
+                    module.reset();
+                }
             }
             modules = {};
             ReportPipelineBuild("Graphics", key.Hash(), queued_at, started_at);
         }
-        if (compiled_whole_for_library) {
+        if (compiled_whole_for_library && !built_unoptimized) {
             QueueLibraryParts(render_pass_cache);
+        }
+        // v350: a pipeline linked from parts was drawn with until the next start: its shaders were
+        // compiled apart, which the GPU runs slower. The whole one replaces it, in the background.
+        // EDEN_NX2_GPL_REBUILD=0 keeps the linked one.
+        static const bool rebuild_linked = [] {
+            const char* value = std::getenv("EDEN_NX2_GPL_REBUILD");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (built_unoptimized || (rebuild_linked && linked_from_parts && shader_set)) {
+            QueueOptimizedRebuild(render_pass_cache);
         }
     }};
     // Before the build: it frees the modules this looks at.
     configure_func = ConfigureFunc(modules, stage_infos);
+    shaders_key = g_build_shaders;
+    if (shaders_key.set != 0) {
+        // The same part with other descriptors in the layout is other code to the driver.
+        const std::vector<u32> layout =
+            builder.LayoutKey(uses_push_descriptor, uses_descriptor_buffer);
+        const u64 layout_key = Common::CityHash64(reinterpret_cast<const char*>(layout.data()),
+                                                  layout.size() * sizeof(u32));
+        for (u64* const key_part : {&shaders_key.before, &shaders_key.fragment}) {
+            const std::array<u64, 2> words{*key_part, layout_key};
+            *key_part = Common::CityHash64(reinterpret_cast<const char*>(words.data()),
+                                           sizeof(words));
+        }
+    }
     build_task = std::move(func);
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
     }
     if (worker_thread) {
-        worker_thread->QueueWork([this] { RunBuild(); });
+        const u32 cost = g_build_cost;
+        build_cost = cost;
+        worker_thread->QueueWork(
+            [this, cost] {
+                g_build_cost = cost;
+                RunBuild();
+            },
+            cost, this);
     } else {
         RunBuild();
     }
 }
 
 bool GraphicsPipeline::Nx2MayWriteMemory() const noexcept {
+    // v140: computed once (the stages never change), ~0.7% of the back per draw before.
+    if (const s8 known = nx2_may_write_cache.load(std::memory_order_relaxed); known >= 0) {
+        return known != 0;
+    }
+    const bool result = Nx2MayWriteMemoryScan();
+    nx2_may_write_cache.store(result ? 1 : 0, std::memory_order_relaxed);
+    return result;
+}
+
+bool GraphicsPipeline::Nx2MayWriteMemoryScan() const noexcept {
     for (const Shader::Info& info : stage_infos) {
         if (info.stores_global_memory || info.uses_global_increment ||
             info.uses_global_decrement || info.uses_int64_bit_atomics ||
@@ -684,6 +746,62 @@ GraphicsPipeline* GraphicsPipeline::Next(const GraphicsPipelineCacheKey& current
                                        : nullptr;
 }
 
+void GraphicsPipeline::BuildSampledSlots() {
+    if (sampled_textures == nullptr || num_textures == 0 || num_image_elements != num_textures ||
+        num_textures > SampledTextureCache::MAX_TEXTURES) {
+        return;
+    }
+    std::vector<SampledTextureSlot> slots;
+    slots.reserve(num_textures);
+    size_t num_programs = 0;
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        const Shader::Info& info = stage_infos[stage];
+        sampled_first[stage] = static_cast<u8>(slots.size());
+        if (!info.handle_programs.empty()) {
+            handle_groups[stage].Build(info);
+            num_programs += info.handle_programs.size();
+            if (!handle_groups[stage].Usable() ||
+                num_programs > SampledTextureCache::MAX_PROGRAMS) {
+                return;
+            }
+            handle_group_stages |= static_cast<u8>(1U << stage);
+        }
+        for (const auto& desc : info.texture_descriptors) {
+            for (u32 index = 0; index < desc.count; ++index) {
+                SampledTextureSlot& slot = slots.emplace_back();
+                slot.stage = static_cast<u8>(stage);
+                slot.type = static_cast<u8>(static_cast<u32>(desc.type) | (desc.is_depth ? 0x80 : 0));
+                if (desc.handle_program != ~0U) {
+                    if (desc.handle_program >= info.handle_programs.size()) {
+                        return;
+                    }
+                    slot.source = SampledTextureSlot::Source::Program;
+                    slot.second = desc.handle_program;
+                    continue;
+                }
+                const u32 element = Shader::DescriptorElementOffset(desc, index);
+                slot.cbuf = static_cast<u8>(desc.cbuf_index);
+                slot.offset = desc.cbuf_offset + element;
+                if (desc.has_secondary) {
+                    slot.source = SampledTextureSlot::Source::TwoWords;
+                    slot.second_cbuf = static_cast<u8>(desc.secondary_cbuf_index);
+                    slot.second = desc.secondary_cbuf_offset + element;
+                    slot.shift = static_cast<u8>(desc.shift_left);
+                    slot.second_shift = static_cast<u8>(desc.secondary_shift_left);
+                }
+                if (desc.cbuf_index >= Shader::Info::MAX_CBUFS ||
+                    (desc.has_secondary &&
+                     (desc.secondary_cbuf_index >= Shader::Info::MAX_CBUFS ||
+                      desc.shift_left >= 32 || desc.secondary_shift_left >= 32))) {
+                    return;
+                }
+            }
+        }
+    }
+    sampled_first[NUM_STAGES] = static_cast<u8>(slots.size());
+    sampled_slots = std::move(slots);
+}
+
 void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
     if (ReuseTransitionKeys()) {
         if (transitions.size() < 16 &&
@@ -700,10 +818,50 @@ void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
     transitions.push_back(transition);
 }
 
+namespace {
+/// v150: texture handle program reads (constant buffer words, then the storage tables they
+/// point to) through two cached pages instead of a full translation each.
+struct Nx2HandleMemory {
+    const Tegra::MemoryManager& memory;
+    Tegra::MemoryManager::ReadPageCache first{};
+    Tegra::MemoryManager::ReadPageCache second{};
+    static bool Holds(const Tegra::MemoryManager::ReadPageCache& cache, GPUVAddr address) {
+        return cache.pointer != nullptr && address >= cache.page &&
+               address - cache.page < 0x1000;
+    }
+    u32 ReadWord(GPUVAddr address) {
+        if (!Holds(first, address)) {
+            std::swap(first, second);
+            if (!Holds(first, address)) {
+                first = {};
+            }
+        }
+        return memory.ReadU32(address, first);
+    }
+    template <typename T>
+    T Read(GPUVAddr address) {
+        if constexpr (sizeof(T) == sizeof(u32)) {
+            return static_cast<T>(ReadWord(address));
+        } else {
+            static_assert(sizeof(T) == sizeof(u64));
+            if ((address & 3) != 0) {
+                return memory.template Read<T>(address);
+            }
+            const u64 low = ReadWord(address);
+            const u64 high = ReadWord(address + 4);
+            return static_cast<T>(low | (high << 32));
+        }
+    }
+};
+} // Anonymous namespace
+
 template <typename Spec>
 bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices) {
-    boost::container::small_vector<VideoCommon::ImageViewInOut, 160> views;
-    boost::container::small_vector<VideoCommon::SamplerId, 96> samplers;
+    if (VideoCommon::Nx2Hazard::Enabled()) [[unlikely]] {
+        VideoCommon::Nx2Hazard::g_program = key.unique_hashes[5];
+    }
+    boost::container::small_vector<VideoCommon::ImageViewInOut, 48> views;
+    boost::container::small_vector<VideoCommon::SamplerId, 40> samplers;
     views.reserve(num_image_elements);
     samplers.reserve(num_textures);
 
@@ -755,7 +913,12 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
         return value && value[0] == '1' ? ReuseMode::On : ReuseMode::Off;
     }();
     const bool verify_sampled = reuse_mode == ReuseMode::Verify;
-    const bool use_sampled_memo = reuse_mode != ReuseMode::Off &&
+    // v311: SampledTextureCache takes these draws, before the memo of each pipeline's bindings.
+    const bool sampled_eligible =
+        !sampled_slots.empty() && !uses_depth_feedback &&
+        !Settings::values.resolution_info.active && !RecordingSampledTextures() &&
+        !VideoCommon::ResourceTrace::Sampling();
+    const bool use_sampled_memo = !sampled_eligible && reuse_mode != ReuseMode::Off &&
                                   direct_sampled_bindings && gpu_memory->UsesNativeTiling();
     boost::container::small_vector<VideoCommon::SampledBindingInput, 32> sampled_inputs;
     bool reuse_sampled = false;
@@ -779,19 +942,56 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
                                    (sampled_binding_misses & 15) == 0);
     u32 last_sampler_handle = ~0U;
     VideoCommon::SamplerId last_sampler{};
-    const auto config_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
-        const Shader::Info& info{stage_infos[stage]};
+    const auto bind_storage{[&](size_t stage) LAMBDA_FORCEINLINE {
         buffer_cache.UnbindGraphicsStorageBuffers(stage);
         if constexpr (Spec::has_storage_buffers) {
             size_t ssbo_index{};
-            for (const auto& desc : info.storage_buffers_descriptors) {
-                ASSERT(desc.count == 1);
+            for (const auto& desc : stage_infos[stage].storage_buffers_descriptors) {
                 buffer_cache.BindGraphicsStorageBuffer(stage, ssbo_index, desc.cbuf_index,
                                                        desc.cbuf_offset, desc.is_written,
                                                        desc.indirect_offset);
                 ++ssbo_index;
             }
         }
+    }};
+    // v308: a draw's textures through SampledTextureCache; `views` stays empty then.
+    // They are kept outside of the stack: its frame stays below a page, so entering this function
+    // needs no ___chkstk_ms, 1% of the GPU thread for the line it touches.
+    SampledTextureCache::Texture* const sampled =
+        sampled_eligible ? sampled_textures->DrawTextures() : nullptr;
+    bool sampled_done = false;
+    if (sampled_eligible) {
+        Profile::Scope scope{Profile::Zone::ReadHandles};
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (Spec::enabled_stages[stage]) {
+                bind_storage(stage);
+            }
+        }
+        std::array<u32, SampledTextureCache::MAX_PROGRAMS> program_values;
+        std::array<const u32*, NUM_STAGES> stage_programs{};
+        if (handle_group_stages != 0) {
+            u32* values = program_values.data();
+            Nx2HandleMemory handle_memory{*gpu_memory};
+            for (u32 mask = handle_group_stages; mask != 0; mask &= mask - 1) {
+                const size_t stage = static_cast<size_t>(std::countr_zero(mask));
+                const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
+                handle_groups[stage].Evaluate(
+                    handle_memory,
+                    [&cbufs](u32 cbuf) -> GPUVAddr {
+                        return cbuf < cbufs.size() && cbufs[cbuf].enabled ? cbufs[cbuf].address
+                                                                          : GPUVAddr{};
+                    },
+                    device.GetStorageBufferAlignment(), values);
+                stage_programs[stage] = values;
+                values += stage_infos[stage].handle_programs.size();
+            }
+        }
+        sampled_done = sampled_textures->Resolve(sampled_slots, *maxwell3d, *gpu_memory,
+                                                 stage_programs, sampled);
+    }
+    const auto config_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
+        const Shader::Info& info{stage_infos[stage]};
+        bind_storage(stage);
         if (!resolve_sampled) {
             return true;
         }
@@ -800,6 +1000,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
         Tegra::MemoryManager::ReadPageCache handle_page{};
         const bool cache_handles{
             VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::HandlePageCache)};
+        // v150: the handle programs' reads through two cached pages (Nx2HandleMemory).
+        Nx2HandleMemory handle_memory{*gpu_memory};
         const auto read_word{[&](GPUVAddr word_addr) -> u32 {
             if (!cache_handles) {
                 return gpu_memory->Read<u32>(word_addr);
@@ -823,9 +1025,13 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
                                                                   : GPUVAddr{};
                 };
                 const u32 raw = VideoCommon::TextureHandleCache::Enabled()
-                                    ? handle_caches[stage][desc.handle_program].Evaluate(
-                                          info, desc.handle_program, *gpu_memory, cbuf_address,
-                                          device.GetStorageBufferAlignment())
+                                    ? (cache_handles
+                                           ? handle_caches[stage][desc.handle_program].Evaluate(
+                                                 info, desc.handle_program, handle_memory,
+                                                 cbuf_address, device.GetStorageBufferAlignment())
+                                           : handle_caches[stage][desc.handle_program].Evaluate(
+                                                 info, desc.handle_program, *gpu_memory,
+                                                 cbuf_address, device.GetStorageBufferAlignment()))
                                     : VideoCommon::EvaluateTextureHandle(
                                           info, desc.handle_program, *gpu_memory, cbuf_address,
                                           device.GetStorageBufferAlignment());
@@ -897,7 +1103,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
 
         return true;
     }};
-    {
+    if (!sampled_done) {
         Profile::Scope scope{Profile::Zone::ReadHandles};
         if constexpr (Spec::enabled_stages[0]) {
             config_stage(0);
@@ -915,15 +1121,46 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
             config_stage(4);
         }
     }
-    ASSERT(views.size() == num_image_elements);
-    ASSERT(samplers.size() == num_textures);
+    ASSERT(sampled_done ||
+           (views.size() == num_image_elements && samplers.size() == num_textures));
     if (!resolve_sampled) {
         texture_cache.FinishReusedSampledBindings({views.data(), views.size()});
     } else if (!views.empty()) {
         Profile::Scope scope{Profile::Zone::FillImageViews};
         const std::span view_span{views.data(), views.size()};
         const std::span sampler_span{samplers.data(), samplers.size()};
-        texture_cache.FillImageViews(view_span, false, Spec::has_images, !use_sampled_memo);
+        bool program_reused = false;
+        const bool program_memo =
+            program_bindings_eligible && !use_sampled_memo &&
+            VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::ProgramBindings);
+        if (program_memo) {
+            if (texture_cache.ReuseProgramViews(program_bindings, view_span)) {
+                if (verify_sampled) {
+                    boost::container::small_vector<VideoCommon::ImageViewInOut, 32> check(
+                        views.begin(), views.end());
+                    texture_cache.FillImageViews({check.data(), check.size()}, false, false,
+                                                 false);
+                    static u64 mismatches{};
+                    for (size_t i = 0; i < check.size(); ++i) {
+                        if (check[i].id != views[i].id && mismatches++ < 32) {
+                            LOG_ERROR(Render_Vulkan, "Program binding reuse mismatch at slot {}",
+                                      i);
+                        }
+                    }
+                    views.assign(check.begin(), check.end());
+                }
+                texture_cache.FinishReusedSampledBindings(view_span);
+                program_reused = true;
+            } else {
+                texture_cache.FillImageViews(view_span, false, false, false);
+                texture_cache.RememberProgramViews(program_bindings, view_span);
+                texture_cache.FinishReusedSampledBindings(view_span);
+                program_reused = true;
+            }
+        }
+        if (!program_reused) {
+            texture_cache.FillImageViews(view_span, false, Spec::has_images, !use_sampled_memo);
+        }
         if (use_sampled_memo) {
             static thread_local u64 verified_hits{};
             static thread_local u64 eligible{};
@@ -1085,7 +1322,13 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
             buffer_cache.BindHostStageBuffers(stage);
         }
         const auto& info{stage_infos[stage]};
-        if (!info.texture_descriptors.empty() || !info.image_descriptors.empty() ||
+        if (sampled_done) {
+            // No rectangle texture and nothing rescaled: the rescaling words stay zero.
+            Profile::Scope scope{Profile::Zone::PushDescriptors};
+            const size_t first = sampled_first[stage];
+            guest_descriptor_queue.AddSampledImages(sampled + first,
+                                                    sampled_first[stage + 1] - first);
+        } else if (!info.texture_descriptors.empty() || !info.image_descriptors.empty() ||
             !info.texture_buffer_descriptors.empty() || !info.image_buffer_descriptors.empty()) {
             Profile::Scope scope{Profile::Zone::PushDescriptors};
             static constexpr bool specialize = true;
@@ -1147,13 +1390,21 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, bool use_generated_indices
         if (!uses_depth_feedback) {
             texture_cache.UpdateRenderTargets(false);
         }
-        const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
-        if (!view_span.empty()) {
-            texture_cache.CheckFeedbackLoop(view_span);
+        const auto view_span = [&]() -> std::span<const VideoCommon::ImageViewInOut> {
+            if (sampled_done && views.empty()) {
+                for (size_t i = 0; i < sampled_slots.size(); ++i) {
+                    views.push_back({.index = 0, .blacklist = false, .id = sampled[i].View()});
+                }
+            }
+            return {views.data(), views.size()};
+        };
+        const bool samples = sampled_done || !views.empty();
+        if (samples && !texture_cache.FeedbackLoopKnown()) {
+            texture_cache.CheckFeedbackLoop(view_span());
         }
         if (scheduler.HasFragmentBarrier() &&
             (scheduler.RenderPassHasStores() ||
-             (!view_span.empty() && texture_cache.SamplesRenderTarget(view_span)))) {
+             (samples && texture_cache.SamplesRenderTarget(view_span())))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -1174,6 +1425,37 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     static constexpr bool reuse_draw_state = true;
     const void* const descriptor_data{guest_descriptor_queue.UpdateData()};
 
+    {
+        // v222 diagnostics (EDEN_NX2_DRAW_STATS=1): how often a draw repeats the previous
+        // one's pipeline and descriptor payload.
+        static const bool stats = std::getenv("EDEN_NX2_DRAW_STATS") != nullptr;
+        if (stats) [[unlikely]] {
+            static const GraphicsPipeline* prev_pipeline{};
+            static std::vector<DescriptorUpdateEntry> prev_payload;
+            static u64 draws{}, same_pipeline{}, same_payload_global{}, reuse_hits{};
+            static auto last = std::chrono::steady_clock::now();
+            ++draws;
+            reuse_hits += uses_descriptor_buffer;
+            const bool same_pipe = prev_pipeline == this;
+            same_pipeline += same_pipe;
+            if (same_pipe && prev_payload.size() == num_descriptor_entries &&
+                std::memcmp(prev_payload.data(), static_cast<const DescriptorUpdateEntry*>(descriptor_data),
+                            num_descriptor_entries * sizeof(DescriptorUpdateEntry)) == 0) {
+                ++same_payload_global;
+            }
+            prev_pipeline = this;
+            prev_payload.assign(static_cast<const DescriptorUpdateEntry*>(descriptor_data), static_cast<const DescriptorUpdateEntry*>(descriptor_data) + num_descriptor_entries);
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last > std::chrono::seconds{10}) {
+                last = now;
+                LOG_INFO(Render_Vulkan,
+                         "Draw repeats (10 s): {} draws, same pipeline as previous {}, same "
+                         "pipeline+descriptors as previous {}, descriptor-buffer draws {}",
+                         draws, same_pipeline, same_payload_global, reuse_hits);
+                draws = same_pipeline = same_payload_global = reuse_hits = 0;
+            }
+        }
+    }
     VkDeviceSize descriptor_buffer_offset{};
     u32 descriptor_buffer_chunk{};
     if (descriptor_set_layout && uses_descriptor_buffer) {
@@ -1220,6 +1502,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // draw's render pass is already active, the dispatch runs before that pass instead of
         // ending it (unless the pass wrote storage the dispatch could read).
         const bool before_pass{
+            !mesh_indirect &&
             scheduler.CanRecordBeforeRenderPass(texture_cache.GetFramebuffer()->Handle())};
         if (!before_pass) {
             scheduler.RequestOutsideRenderPassOperationContext();
@@ -1230,8 +1513,18 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             const auto wait_built = [this](vk::CommandBuffer) {
                 RunBuild();
                 std::unique_lock lock{build_mutex};
+                const auto nx2_wait_begin = std::chrono::steady_clock::now();
                 build_condvar.wait(lock,
                                    [this] { return is_built.load(std::memory_order::relaxed); });
+                const double nx2_waited = std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - nx2_wait_begin)
+                                              .count();
+                if (nx2_waited > 30.0) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Hitch (pipeline): the Vulkan worker waited {:.0f} ms for a "
+                                "graphics pipeline build (mesh {})",
+                                nx2_waited, IsMeshPipeline());
+                }
             };
             if (before_pass) {
                 scheduler.RecordBeforeRenderPass(mesh_emulation->has_task
@@ -1375,6 +1668,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         } else {
             scheduler.Record([this, descriptor_data, groups = mesh_groups, capacity = mesh_capacity,
                               task_buffers = mesh_task_buffers, set_slot = mesh_set_slot,
+                              indirect = mesh_indirect,
                               rescaling_data = rescaling.Data(), is_rescaling = texture_cache.IsRescaling(),
                               uses_render_area = render_area.uses_render_area,
                               render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
@@ -1429,6 +1723,22 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                                vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                if (!has_task && indirect) {
+                    indirect->pass->Record(cmdbuf, indirect->source, indirect->source_offset,
+                                           indirect->scratch, indirect->scratch_offset,
+                                           MeshEmulationVerticesPerGroup(), indirect->max_groups);
+                    memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+                    cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
+                    bind_program_state();
+                    cmdbuf.DispatchIndirect(indirect->scratch, indirect->scratch_offset);
+                    memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                    return;
+                }
                 if (!has_task) {
                     cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
                     bind_program_state();
@@ -1440,9 +1750,39 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                 }
                 // 1. One task workgroup per draw group writes its payload (mesh workgroup count at
                 //    word 1).
+                if (indirect) {
+                    // This build: the task count is a GPU-written word. The dispatch reads it, and
+                    // the distribution pass a copy of it in its arguments.
+                    memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    cmdbuf.CopyBuffer(
+                        indirect->source, task_buffers[2].buffer,
+                        VkBufferCopy{
+                            .srcOffset = indirect->source_offset,
+                            .dstOffset = task_buffers[2].offset +
+                                         Shader::Backend::SPIRV::MESH_EMULATION_ARGS_TASKS * 4,
+                            .size = sizeof(u32),
+                        });
+                    memory_barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    indirect->pass->Record(cmdbuf, indirect->source, indirect->source_offset,
+                                           indirect->scratch, indirect->scratch_offset, 1,
+                                           indirect->max_groups);
+                    memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+                }
                 cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *task_compute_pipeline);
                 bind_program_state();
-                cmdbuf.Dispatch(groups, 1, 1);
+                if (indirect) {
+                    cmdbuf.DispatchIndirect(indirect->scratch, indirect->scratch_offset);
+                } else {
+                    cmdbuf.Dispatch(groups, 1, 1);
+                }
                 memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -1472,7 +1812,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                 }
                 device.GetLogical().UpdateDescriptorSets(writes, {});
                 const Shader::Backend::SPIRV::MeshEmulationDistributionConstants constants{
-                    .tasks = groups,
+                    .tasks = groups | (indirect ? 0x80000000U : 0U),
                     .payload_words = mesh_emulation->payload_stride,
                     .capacity_words = capacity,
                     .block_words = mesh_emulation->block_words,
@@ -1531,8 +1871,18 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             RunBuild();
             {
                 std::unique_lock lock{build_mutex};
+                const auto nx2_wait_begin = std::chrono::steady_clock::now();
                 build_condvar.wait(lock,
                                    [this] { return is_built.load(std::memory_order::relaxed); });
+                const double nx2_waited = std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - nx2_wait_begin)
+                                              .count();
+                if (nx2_waited > 30.0) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Hitch (pipeline): the Vulkan worker waited {:.0f} ms for a "
+                                "graphics pipeline build (mesh {})",
+                                nx2_waited, IsMeshPipeline());
+                }
             }
             const std::string details = fmt::format(
                 " (rt0={:#x} {}x{} elems={} inst={} {}{} zeta={} rts={}{})", rt0_addr, rt0_w,
@@ -1735,6 +2085,130 @@ GraphicsPipeline::~GraphicsPipeline() {
         std::scoped_lock lock{library_parts_task->mutex};
         library_parts_task->cancelled = true;
     }
+    if (optimize_task) {
+        std::scoped_lock lock{optimize_task->mutex};
+        optimize_task->cancelled = true;
+    }
+}
+
+namespace {
+// v169: AMD's driver appeared to compile one pipeline at a time per VkPipelineCache (other
+// workers sat 13 s in the queue behind a long build). Fast-first builds and their optimized
+// rebuilds skip the shared cache; the binary store keeps the optimized result.
+// EDEN_NX2_FAST_NOCACHE=0 passes the cache as before.
+VkPipelineCache FastFirstCache(VkPipelineCache shared) {
+    static const bool skip = [] {
+        const char* value = std::getenv("EDEN_NX2_FAST_NOCACHE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return skip ? VK_NULL_HANDLE : shared;
+}
+
+Common::ThreadWorker& OptimizeWorkers() {
+    // v499: one thread, on the slower cores where the processor has some. On AMD each rebuild
+    // takes 0.8 s: with three threads (v494) they were busy for the whole session, on the game's
+    // cores and in its driver, while the linked pipelines already draw the right image.
+    static Common::ThreadWorker workers(1, "VkPipelineOptimize", {},
+                                        Common::ThreadPlacement::Background);
+    return workers;
+}
+
+/// Pipelines whose linked version may look wrong on AMD until the whole one replaces it (white
+/// outlines of particles, fog and clouds): the fragment shader drops pixels, or it blends.
+/// Their programs are large, so in order of size they came last, minutes after the area.
+bool RebuildFirst(const GraphicsPipelineCacheKey& key,
+                  const std::array<Shader::Info, 5>& infos) {
+    if (infos[4].uses_demote_to_helper_invocation) {
+        return true;
+    }
+    // Without the blending in the key (dynamic), only the test above.
+    return !key.state.extended_dynamic_state_3_blend &&
+           std::ranges::any_of(key.state.attachments,
+                               [](const auto& attachment) { return attachment.enable != 0; });
+}
+} // Anonymous namespace
+
+void GraphicsPipeline::StopOptimizedRebuilds() {
+    OptimizeWorkers().ClearRequests();
+    OptimizeWorkers().WaitForRequests();
+}
+
+void GraphicsPipeline::QueueOptimizedRebuild(RenderPassCache& render_pass_cache) {
+    optimize_task = std::make_shared<LibraryPartsTask>();
+    const bool first = RebuildFirst(key, stage_infos);
+    OptimizeWorkers().QueueWork([this, task = optimize_task, builds = build_workers, first,
+                                 queued = std::chrono::steady_clock::now(), &render_pass_cache] {
+        // After the first builds draws wait for. v493: 0.5 s at most and not for the ones wanted
+        // first. It was 10 s for each: one foliage compute program (20 s on AMD) held them all.
+        for (int attempt = 0;
+             attempt < 100 && !first && builds && builds->PendingWork() != 0; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        // Nor while an area is being uploaded.
+        for (int attempt = 0; attempt < 100 && Common::DeferredWork::Active(); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        thread_local bool lowered = false;
+        if (!lowered) {
+            // Not low (v513): starved while it held a lock of the driver, it held up the others.
+            Common::SetCurrentThreadPriority(Common::ThreadPriority::Normal);
+            lowered = true;
+        }
+        std::scoped_lock lock{task->mutex};
+        if (task->cancelled) {
+            return;
+        }
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            modules[stage] = shader_set ? *shader_set->modules[stage] : *spv_modules[stage];
+        }
+        const auto begin = std::chrono::steady_clock::now();
+        VkRenderPass render_pass{};
+        if (render_pass_cache.TryGet(MakeRenderPassKey(key.state, device), render_pass) ==
+            VK_SUCCESS) {
+            try {
+                MakePipeline(render_pass, false, true);
+            } catch (const vk::Exception& exception) {
+                LOG_DEBUG(Render_Vulkan, "Optimized graphics pipeline rebuild failed: {}",
+                          exception.what());
+            }
+        }
+        modules = {};
+        for (vk::ShaderModule& module : spv_modules) {
+            module.reset();
+        }
+        static std::atomic<u64> rebuilt{}, total_ms{}, firsts{};
+        static std::array<std::atomic<u64>, 2> longest_ms{};
+        const u64 since_queued =
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - queued)
+                                 .count());
+        firsts.fetch_add(first ? 1 : 0, std::memory_order_relaxed);
+        for (u64 seen = longest_ms[first].load();
+             seen < since_queued && !longest_ms[first].compare_exchange_weak(seen, since_queued);) {
+        }
+        const u64 ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - begin)
+                                            .count());
+        total_ms.fetch_add(ms, std::memory_order_relaxed);
+        const u64 n = rebuilt.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || n % 50 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "Linked or fast-first pipelines: {} rebuilt whole in the background "
+                     "({} ms mean); {} of them first; longest from queue to done since the last "
+                     "line: {} ms for those, {} ms for the others",
+                     n, total_ms.load() / n, firsts.load(), longest_ms[1].exchange(0),
+                     longest_ms[0].exchange(0));
+        }
+    }, first ? 0 : (std::max)(build_cost, 1U));
+}
+
+void GraphicsPipeline::NoteSkippedDraw() {
+    // The interface, plants and fog have large programs: in order of size alone they came last,
+    // up to a minute after the area.
+    const u32 skipped = ++skipped_draws;
+    if ((skipped == 16 || skipped == 128 || skipped == 1024) && build_workers != nullptr) {
+        build_workers->ChangeCost(this, build_cost / (skipped == 16 ? 4 : skipped == 128 ? 16 : 64));
+    }
 }
 
 void GraphicsPipeline::QueueLibraryParts(RenderPassCache& render_pass_cache) {
@@ -1775,9 +2249,52 @@ void GraphicsPipeline::QueueLibraryParts(RenderPassCache& render_pass_cache) {
     });
 }
 
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only,
+                                    bool optimized_rebuild) {
     if (IsMeshPipeline() && !device.IsExtMeshShaderSupported() && !mesh_emulation) {
         return;
+    }
+    // A driver can crash in its compiler: the crash handler then writes down the set this thread
+    // builds, and the next start goes another way with it. The precache names its sets itself.
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    auto& building = ShaderWarm::CurrentBuildingSet();
+    const bool named_here = building.set == 0;
+    u32 avoid = 0;
+    if (named_here) {
+        const auto& hashes = key.unique_hashes;
+        building.hashes = {hashes[1], hashes[2], hashes[3], hashes[4], hashes[5], 0, 0};
+        if (IsMeshPipeline()) {
+            building.hashes = {0, 0, 0, 0, hashes[5], hashes[3] != 0 ? hashes[1] : 0,
+                               hashes[3] != 0 ? hashes[3] : hashes[1]};
+        }
+        building.driver = device.GetDriverVersion();
+        building.state = optimized_rebuild ? ShaderWarm::RuntimeRebuildState
+                                           : ShaderWarm::RuntimePartsState;
+        building.set = ShaderWarm::GraphicsSetId(building.hashes);
+        avoid = ShaderWarm::FindCrashedBuild(building.set);
+    }
+    SCOPE_EXIT {
+        if (named_here) {
+            building.set = 0;
+        }
+    };
+    if ((optimized_rebuild && (avoid & ShaderWarm::AvoidRebuild) != 0) ||
+        (parts_only && (avoid & ShaderWarm::AvoidParts) != 0)) {
+        return;
+    }
+    if (mesh_emulation && (avoid & ShaderWarm::AvoidParts) != 0) {
+        LOG_WARNING(Render_Vulkan, "Mesh pipeline {:016x} left out, the driver crashed on it",
+                    key.Hash());
+        return;
+    }
+    // EDEN_NX2_RUNTIME_CRASH=<n> (tests): crashes on the n-th build of the game.
+    static const int crash_at = [] {
+        const char* const value = std::getenv("EDEN_NX2_RUNTIME_CRASH");
+        return value ? std::atoi(value) : 0;
+    }();
+    static std::atomic<int> crash_count{};
+    if (crash_at != 0 && named_here && ++crash_count == crash_at) {
+        *reinterpret_cast<volatile int*>(0x28) = 0;
     }
     if (mesh_emulation) {
         // The mesh program (stage 0, or mesh_stage after a task program in stage 0) is built as
@@ -1799,8 +2316,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
                                               info->uses_quad_shuffles || info->uses_fswzadd)};
             const bool force_warp_size{uses_warp_ops && device.IsExtSubgroupSizeControlSupported() &&
                                        device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT)};
-            return device.GetLogical().CreateComputePipeline(
-                VkComputePipelineCreateInfo{
+            const VkComputePipelineCreateInfo compute_ci{
                     .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                     .pNext = nullptr,
                     .flags = 0,
@@ -1816,8 +2332,11 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
                     .layout = layout,
                     .basePipelineHandle = nullptr,
                     .basePipelineIndex = 0,
-                },
-                *pipeline_cache);
+            };
+            if (auto* const binaries = PipelineBinaryStore::Instance()) {
+                return binaries->CreateCompute(compute_ci, *pipeline_cache);
+            }
+            return device.GetLogical().CreateComputePipeline(compute_ci, *pipeline_cache);
         };
         mesh_vertex_module = BuildShader(device, mesh_emulation->vertex_spirv);
         mesh_compute_pipeline = make_compute(modules[mesh_emulation->mesh_stage],
@@ -2365,6 +2884,9 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
     if (uses_descriptor_buffer) {
         flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     }
+    if (BuildsAllUnoptimized(device.GetDriverID(), true)) {
+        flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    }
 
     const auto build_begin = std::chrono::steady_clock::now();
     const VkGraphicsPipelineCreateInfo pipeline_ci{
@@ -2396,14 +2918,60 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
     // ms). Otherwise they compile whole, which the driver's cache serves like with the library
     // off: compiling missing parts first took up to a second for passes a frame waits for.
     // Parts for later pipelines come from QueueLibraryParts.
-    if (library_cache && shader_set && !mesh_emulation) {
+    if (optimized_rebuild) {
+        // v167: the same pipeline with the driver's optimizations; draws switch to it when done.
+        if (auto* const binaries = PipelineBinaryStore::Current()) {
+            optimized_pipeline = binaries->CreateGraphics(pipeline_ci, FastFirstCache(*pipeline_cache));
+        } else {
+            optimized_pipeline = device.GetLogical().CreateGraphicsPipeline(
+                pipeline_ci, FastFirstCache(*pipeline_cache));
+        }
+        optimized_handle.store(*optimized_pipeline, std::memory_order_release);
+        return;
+    }
+    const auto& probe = DriverBuildReport::CurrentProbe();
+    if (DriverBuildReport::OnPrecacheThread() && !probe.runtime && !probe.library &&
+        !probe.capture && (probe.salt == 0 || probe.save_parts)) {
+        // On AMD a whole pipeline found in the driver's cache still takes 52 ms, and one with
+        // another blending or format 270. The two shader parts don't depend on those, and take
+        // 0.2 ms from the driver's cache with the link. What can't be made from parts is saved
+        // whole in our own file (0.1 ms).
+        // The parts go in a file of ours too (PartCacheFile).
+        auto* const binaries = PipelineBinaryStore::Instance();
+        if (binaries != nullptr || PartCacheFile::Instance() != nullptr) {
+            if (!(library_cache && shader_set && !mesh_emulation &&
+                  library_cache->SaveParts(pipeline_ci, shaders_key))) {
+                pipeline = binaries != nullptr
+                               ? binaries->CreateGraphics(pipeline_ci, VK_NULL_HANDLE)
+                               : device.GetLogical().CreateGraphicsPipeline(pipeline_ci);
+            }
+            DriverBuildReport::Record(DriverBuildReport::Kind::Graphics,
+                                      std::chrono::steady_clock::now() - build_begin);
+            saved_for_later = true;
+            return;
+        }
+    }
+    auto* const saved_binaries = PipelineBinaryStore::Instance();
+    const bool saved_whole = saved_binaries != nullptr && !parts_only && !probe.library &&
+                             saved_binaries->Has(pipeline_ci);
+    if (library_cache && shader_set && !mesh_emulation && !saved_whole &&
+        (avoid & ShaderWarm::AvoidParts) == 0) {
         try {
             if (parts_only) {
                 static_cast<void>(
-                    library_cache->Link(pipeline_ci, *pipeline_cache, shader_set, false));
+                    library_cache->Link(pipeline_ci, *pipeline_cache, shader_set, false, nullptr,
+                                        shaders_key));
                 return;
             }
-            pipeline = library_cache->Link(pipeline_ci, *pipeline_cache, shader_set, true);
+            const bool compile_parts =
+                probe.library ||
+                ((saved_binaries != nullptr || PartCacheFile::Instance() != nullptr) &&
+                 !GraphicsPipelineLibraryCache::PartBinaries() &&
+                 GraphicsPipelineLibraryCache::parts_compiled_ahead.load(
+                     std::memory_order_relaxed));
+            pipeline = library_cache->Link(
+                pipeline_ci, compile_parts ? FastFirstCache(*pipeline_cache) : *pipeline_cache,
+                shader_set, !compile_parts, nullptr, shaders_key);
         } catch (const vk::Exception& exception) {
             LOG_WARNING(Render_Vulkan, "Graphics pipeline library link failed ({}), compiling whole",
                         exception.what());
@@ -2414,6 +2982,14 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
     }
     const bool linked = static_cast<bool>(pipeline);
     linked_from_parts = linked;
+    if (!linked && named_here) {
+        building.state = ShaderWarm::RuntimeWholeState;
+        if ((avoid & ShaderWarm::AvoidWhole) != 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Graphics pipeline {:016x} left out, the driver crashed on it", key.Hash());
+            return;
+        }
+    }
     const bool can_fill_parts = !linked && fill_library_parts && library_cache && shader_set &&
                                 library_part_workers && !mesh_emulation;
     // Parts are keyed by the shader set, so a set no other pipeline uses would compile four
@@ -2422,7 +2998,53 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool parts_only) {
         can_fill_parts && shader_set->pipelines.load(std::memory_order_relaxed) > 1;
     compiled_whole_for_library = can_fill_parts && shared_set;
     if (!linked) {
-        pipeline = device.GetLogical().CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+        static const bool fast_first = [] {
+            const char* value = std::getenv("EDEN_NX2_FAST_FIRST");
+            return value != nullptr && value[0] == '1';
+        }();
+        auto* const binaries = PipelineBinaryStore::Current();
+        if (fast_first && new_at_runtime && !mesh_emulation &&
+            (pipeline_ci.flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT) == 0) {
+            // v167: a pipeline the disk cache didn't have: build it without driver optimizations
+            // now (AMD took 1-40 s for OoT's new shaders), the optimized one in the background.
+            // v168: also with the binary store (the optimized rebuild is the one it saves).
+            VkGraphicsPipelineCreateInfo fast_ci = pipeline_ci;
+            fast_ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+            const auto fast_begin = std::chrono::steady_clock::now();
+            pipeline =
+                device.GetLogical().CreateGraphicsPipeline(fast_ci, FastFirstCache(*pipeline_cache));
+            built_unoptimized = true;
+            static std::atomic<u64> fast_count{}, fast_us{}, fast_max_us{};
+            const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - fast_begin)
+                                                .count());
+            fast_us.fetch_add(us, std::memory_order_relaxed);
+            u64 prev_max = fast_max_us.load(std::memory_order_relaxed);
+            while (us > prev_max && !fast_max_us.compare_exchange_weak(prev_max, us)) {
+            }
+            const u64 n = fast_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4 || n % 25 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Fast-first pipelines: {} built without optimizations ({:.1f} ms mean, "
+                         "{:.1f} ms max)",
+                         n, fast_us.load() / 1000.0 / n, fast_max_us.load() / 1000.0);
+            }
+        } else {
+            // v170: pipelines new in this run skip the shared VkPipelineCache too (optimized
+            // builds took 334 ms with it, 73 ms without on AMD); the binary store keeps them.
+            // The precache's as well on AMD: thousands of builds would fill the shared cache, in
+            // memory, for nothing, since the driver keeps its own files.
+            const bool precache_on_amd =
+                DriverBuildReport::OnPrecacheThread() &&
+                device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY;
+            const VkPipelineCache cache =
+                new_at_runtime || precache_on_amd ? FastFirstCache(*pipeline_cache) : *pipeline_cache;
+            if (binaries != nullptr) {
+                pipeline = binaries->CreateGraphics(pipeline_ci, cache);
+            } else {
+                pipeline = device.GetLogical().CreateGraphicsPipeline(pipeline_ci, cache);
+            }
+        }
     }
     const auto build_time = std::chrono::steady_clock::now() - build_begin;
     DriverBuildReport::Record(DriverBuildReport::Kind::Graphics, build_time);

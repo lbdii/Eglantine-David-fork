@@ -16,7 +16,7 @@
 #include <array>
 #include <vector>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/cityhash.h"
 #include "common/settings.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
@@ -129,6 +129,11 @@ u64 ShaderCache::MeshStateHash() const {
     const auto& regs{maxwell3d->regs};
     std::array<u32, 3 + 20> state{regs.reg_array[Regs::MeshShaderA], regs.reg_array[Regs::MeshShaderB],
                                   regs.reg_array[Regs::MeshInitShader]};
+    if (!regs.IsShaderConfigEnabled(Regs::ShaderType::Tessellation)) {
+        // A mesh program alone: the register keeps what the last task program was set up with,
+        // which made one pipeline many, none of them the one built from the game's files.
+        state[2] = 0;
+    }
     if (regs.IsShaderConfigEnabled(Regs::ShaderType::Geometry)) {
         const auto& geometry{regs.pipelines[static_cast<size_t>(Regs::ShaderType::Geometry)]};
         const GPUVAddr address{(static_cast<u64>(geometry.reserved[0] & 0xff) << 32) |
@@ -159,7 +164,7 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     bool code_ranges_known = true;
     for (size_t index = 0; index < Tegra::Engines::Maxwell3D::Regs::MaxShaderProgram; ++index) {
         if (!maxwell3d->regs.IsShaderConfigEnabled(index)) {
-            shader_infos[index].reset();
+            shader_infos[index] = nullptr;
             unique_hashes[index] = 0;
             continue;
         }
@@ -167,13 +172,13 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
         const auto program{static_cast<Tegra::Engines::Maxwell3D::Regs::ShaderType>(index)};
         if (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Pixel &&
             !maxwell3d->regs.rasterize_enable) {
-            shader_infos[index].reset();
+            shader_infos[index] = nullptr;
             unique_hashes[index] = 0;
             continue;
         }
         if (mesh && program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Geometry) {
             // A header without code: the mesh program's environment reads its output map.
-            shader_infos[index].reset();
+            shader_infos[index] = nullptr;
             unique_hashes[index] = 0;
             continue;
         }
@@ -181,8 +186,15 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
             ? (static_cast<u64>(shader_config.reserved[0] & 0xff) << 32) | shader_config.reserved[1]
             : base_addr + shader_config.offset};
         std::optional<VAddr> cpu_shader_addr;
-        auto shader_info =
-            TryGetResolved(shader_addr, memory_id, map_serial, inv_serial, cpu_shader_addr);
+        std::shared_ptr<const ShaderInfo> found;
+        const ShaderInfo* shader_info = nullptr;
+        if (const auto* known = PeekResolved(shader_addr, memory_id, map_serial, inv_serial))
+            [[likely]] {
+            shader_info = known->get();
+        } else {
+            found = TryGetResolved(shader_addr, memory_id, map_serial, inv_serial, cpu_shader_addr);
+            shader_info = found.get();
+        }
         if (!shader_info && !cpu_shader_addr) {
             LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
             last_shaders_valid = false;
@@ -205,8 +217,8 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
                 RethrowIfRejected(*cpu_shader_addr);
                 GraphicsEnvironment env{*maxwell3d, *gpu_memory, program, program_address,
                                         start_address, {}, legacy};
-                shader_info = MakeShaderInfo(env, *cpu_shader_addr);
-                CacheResolved(shader_addr, memory_id, map_serial, inv_serial, shader_info);
+                found = MakeShaderInfo(env, *cpu_shader_addr);
+                CacheResolved(shader_addr, memory_id, map_serial, inv_serial, found);
             } catch (const Shader::Exception&) {
                 const bool vertex{
                     program == Tegra::Engines::Maxwell3D::Regs::ShaderType::VertexB};
@@ -221,8 +233,8 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
                     try {
                         GraphicsEnvironment env{*maxwell3d, *gpu_memory, program,
                                                 program_address, start_address, {}, true};
-                        shader_info = MakeShaderInfo(env, *cpu_shader_addr);
-                        CacheResolved(shader_addr, memory_id, map_serial, inv_serial, shader_info);
+                        found = MakeShaderInfo(env, *cpu_shader_addr);
+                        CacheResolved(shader_addr, memory_id, map_serial, inv_serial, found);
                     } catch (const Shader::Exception&) {
                         RememberRejection(*cpu_shader_addr);
                         throw;
@@ -244,6 +256,9 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
                 }
             }
         }
+        if (!shader_info) {
+            shader_info = found.get();
+        }
         unique_hashes[index] = shader_info->unique_hash;
         if (mesh && (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::VertexB ||
                      program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Tessellation)) {
@@ -262,7 +277,7 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
             nx2_code_ranges[index] = {code ? *code : 0,
                                       code ? (std::max<u64>)(shader_info->size_bytes, 1) : 0};
         }
-        shader_infos[index] = std::move(shader_info);
+        shader_infos[index] = shader_info;
     }
     last_shaders_valid = true;
     if (VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::MacroReadWriterSet) &&
@@ -421,11 +436,22 @@ std::shared_ptr<const ShaderInfo> ShaderCache::TryGet(VAddr addr) const {
     return it->second->data;
 }
 
+const std::shared_ptr<const ShaderInfo>* ShaderCache::PeekResolved(
+    GPUVAddr shader_addr, size_t memory_id, u64 map_serial, u64 inv_serial) const noexcept {
+    const size_t slot = ResolvedSlot(shader_addr, memory_id);
+    const auto& entry = resolved_shader_cache[slot];
+    if (entry.shader_addr == shader_addr && entry.memory_id == memory_id &&
+        entry.map_serial == map_serial && entry.invalidation_serial == inv_serial &&
+        entry.info != nullptr) {
+        return &entry.info;
+    }
+    return nullptr;
+}
+
 std::shared_ptr<const ShaderInfo> ShaderCache::TryGetResolved(
     GPUVAddr shader_addr, size_t memory_id, u64 map_serial, u64 inv_serial,
     std::optional<VAddr>& out_cpu_addr) {
-    const size_t slot = ((shader_addr >> 4) ^ (shader_addr >> 16) ^ memory_id) &
-                        (ResolvedShaderCacheSize - 1);
+    const size_t slot = ResolvedSlot(shader_addr, memory_id);
     auto& entry = resolved_shader_cache[slot];
     if (entry.shader_addr == shader_addr && entry.memory_id == memory_id &&
         entry.map_serial == map_serial && entry.invalidation_serial == inv_serial &&
@@ -446,8 +472,7 @@ void ShaderCache::CacheResolved(GPUVAddr shader_addr, size_t memory_id, u64 map_
     if (!info) {
         return;
     }
-    const size_t slot = ((shader_addr >> 4) ^ (shader_addr >> 16) ^ memory_id) &
-                        (ResolvedShaderCacheSize - 1);
+    const size_t slot = ResolvedSlot(shader_addr, memory_id);
     auto& entry = resolved_shader_cache[slot];
     entry.shader_addr = shader_addr;
     entry.memory_id = memory_id;
@@ -507,7 +532,11 @@ void ShaderCache::RemovePendingShaders() {
     for (Entry* const entry : marked_for_removal) {
         auto const it = lookup_cache.find(entry->addr_start);
         ASSERT(it != lookup_cache.end());
+        retired_infos.push_back(std::move(it->second->data));
         lookup_cache.erase(it);
+    }
+    while (retired_infos.size() > MAX_RETIRED_INFOS) {
+        retired_infos.pop_front();
     }
     marked_for_removal.clear();
     invalidation_serial.fetch_add(1, std::memory_order_release);

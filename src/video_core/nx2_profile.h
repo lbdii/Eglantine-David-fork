@@ -71,6 +71,9 @@ enum class Zone : u32 {
     BindStorage,       ///< Of bind stage buffers: storage buffers (touch, sync, usage, bind)
     BackReplay,   ///< Split back: decoding ring entries (Execute) outside the zones it calls
     BackIdleHook, ///< Split back: the idle hook (deferred submits) outside the zones it calls
+    ListWriters,  ///< Front: waiting for the dispatches that write a command list (WaitForWriters)
+    ListSync,     ///< Front: waiting for the host GPU before reading a GPU-written list
+    CacheLock,    ///< Back: waiting for the buffer and texture cache locks (draws, dispatches)
     Count,
 };
 
@@ -84,7 +87,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "fence skipped", "method", "split drain", "split wait", "signal ordering",
     "list copy wait",
     "bind uniform bank", "bind uniform stream", "bind uniform cached", "bind storage",
-    "back replay", "back idle hook",
+    "back replay", "back idle hook", "list writers wait", "list sync wait", "cache lock wait",
 };
 
 // On from startup with EDEN_NX2_GPU_PROFILE; the MCP server can toggle it. Enabled() runs several
@@ -93,9 +96,25 @@ inline std::atomic<bool> g_enabled{std::getenv("EDEN_NX2_GPU_PROFILE") != nullpt
 /// Report window (each thread logs and publishes its totals this often).
 inline std::atomic<u64> g_window_ns{10'000'000'000ULL};
 
+/// v261: the zones are compiled out unless EDEN_NX2_PROFILE_BUILD is defined: switched off, they
+/// still cost ~300,000 tests a frame in Ocarina of Time. The live sampler (cpu_layout.cpp) needs none.
+#ifndef EDEN_NX2_PROFILE_BUILD
+constexpr bool Enabled() {
+    return false;
+}
+#else
 inline bool Enabled() {
+    // nx2_switches.txt sets the variable after static initialisation: look again once, later.
+    static const bool from_switches = [] {
+        if (std::getenv("EDEN_NX2_GPU_PROFILE") != nullptr) {
+            g_enabled.store(true, std::memory_order_relaxed);
+        }
+        return true;
+    }();
+    static_cast<void>(from_switches);
     return g_enabled.load(std::memory_order_relaxed);
 }
+#endif
 
 /// Bumped on every toggle: threads drop totals from before it (thread_local, so they reset
 /// themselves at their next Report).
@@ -338,6 +357,9 @@ enum class Counter : u32 {
     IndirectRecords,
     /// Of those, drawn after storage writes no barrier ordered yet (RasterizerVulkan::DrawIndirect)
     IndirectRecordsUnordered,
+    UniformStreamBinds,  ///< Uniform binds that took the stream path
+    UniformStreamBytes,  ///< Bytes those copied into the stream buffer
+    UniformStreamReused, ///< Of UniformStreamBinds: the previous allocation bound again
     Count,
 };
 
@@ -646,6 +668,9 @@ inline void Report(const char* thread_name = "GPU thread") {
                  std::pair{"same_executable_writes", Counter::SameExecutableWrites},
                  std::pair{"cb_words", Counter::CbWords},
                  std::pair{"dropped_same_first", Counter::DroppedSameFirst},
+                 std::pair{"uniform_stream_binds", Counter::UniformStreamBinds},
+                 std::pair{"uniform_stream_bytes", Counter::UniformStreamBytes},
+                 std::pair{"uniform_stream_reused", Counter::UniformStreamReused},
              }) {
             snap.counters.emplace_back(
                 name, static_cast<double>(data.counters[static_cast<size_t>(counter)]) * per_s);

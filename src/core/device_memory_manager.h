@@ -83,6 +83,11 @@ public:
     template <typename T>
     const T* GetPointer(DAddr address) const;
 
+    /// What GetPointer(address) reads, only to prefetch it.
+    [[nodiscard]] const void* PointerEntry(DAddr address) const noexcept {
+        return &tracked_entries.GetUnchecked(address >> page_bits);
+    }
+
     template <typename Func>
     void ApplyOpOnPAddr(PAddr address, Common::ScratchBuffer<u32>& buffer, Func&& operation) {
         DAddr subbits = DAddr(address & page_mask);

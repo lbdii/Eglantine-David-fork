@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -50,6 +51,18 @@ public:
      * @param length The length (in bytes) of the range to invalidate.
      */
     void InvalidateCacheRange(std::uint64_t start_address, std::size_t length);
+
+    /**
+     * Compiles the blocks of `descriptors` (IR::LocationDescriptor values) from `start` that
+     * aren't compiled yet, until all are, `*stop` is set, or `budget_ns` have passed. Returns the
+     * index to continue from. Only while this Jit isn't running (from its own host thread).
+     */
+    std::size_t Precompile(const std::uint64_t* descriptors, std::size_t count, std::size_t start,
+                           const std::atomic<bool>* stop, std::uint64_t budget_ns);
+
+    /// Eglantine v342: how many entries (as a power of 2) the table of recent indirect branch
+    /// targets has. Only while this Jit isn't running.
+    void Nx2SetDispatchLog2(std::size_t log2);
 
     /**
      * Reset CPU state to state at startup. Does not clear code cache.

@@ -8,8 +8,10 @@
 // SPDX-FileCopyrightText: 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_fast_titles.h"
 #include <atomic>
 #include <chrono>
+#include "common/nx2_cache_stats.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -27,13 +29,16 @@
 #include "common/common_types.h"
 #include "common/heap_tracker.h"
 #include "common/logging.h"
+#include "common/nx2_sched_trace.h"
 #include "common/page_table.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/game_ids.h"
 #include "common/swap.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/gpu_dirty_memory_manager.h"
+#include "video_core/nx2_frame_shadow.h"
 #include "video_core/nx2_hazard.h"
 #include "video_core/nx2_spikes.h"
 #include "core/hardware_properties.h"
@@ -330,25 +335,29 @@ struct Memory::Impl final : PageClaimSink {
     }
 
     [[nodiscard]] inline const u8* GetSpan(const VAddr addr, const std::size_t size) const noexcept {
-        const auto first = current_page_table->entries[addr >> YUZU_PAGEBITS].Block();
-        const auto last = current_page_table->entries[(addr + size) >> YUZU_PAGEBITS].Block();
-        if (Common::PageTable::PageEntryData::CanFastSpan(first, last)) {
+        const auto [first_ptr, first_type, first] =
+            current_page_table->entries[addr >> YUZU_PAGEBITS].PointerTypeBlock(true);
+        const auto [last_ptr, last_type, last] =
+            current_page_table->entries[(addr + size) >> YUZU_PAGEBITS].PointerTypeBlock(true);
+        if (Common::PageTable::PageEntryData::CanFastSpan(first, last) && first_ptr == last_ptr) {
             return GetPointerSilent(addr);
         }
         if (first != Common::PageTable::PageEntryData::INVALID_BLOCK_ID &&
-            last != Common::PageTable::PageEntryData::INVALID_BLOCK_ID) {
+            last != Common::PageTable::PageEntryData::INVALID_BLOCK_ID && first != last) {
             return nullptr;
         }
         return GetContiguousSpan(addr, size);
     }
     [[nodiscard]] inline u8* GetSpan(const VAddr addr, const std::size_t size) noexcept {
-        const auto first = current_page_table->entries[addr >> YUZU_PAGEBITS].Block();
-        const auto last = current_page_table->entries[(addr + size) >> YUZU_PAGEBITS].Block();
-        if (Common::PageTable::PageEntryData::CanFastSpan(first, last)) {
+        const auto [first_ptr, first_type, first] =
+            current_page_table->entries[addr >> YUZU_PAGEBITS].PointerTypeBlock(true);
+        const auto [last_ptr, last_type, last] =
+            current_page_table->entries[(addr + size) >> YUZU_PAGEBITS].PointerTypeBlock(true);
+        if (Common::PageTable::PageEntryData::CanFastSpan(first, last) && first_ptr == last_ptr) {
             return GetPointerSilent(addr);
         }
         if (first != Common::PageTable::PageEntryData::INVALID_BLOCK_ID &&
-            last != Common::PageTable::PageEntryData::INVALID_BLOCK_ID) {
+            last != Common::PageTable::PageEntryData::INVALID_BLOCK_ID && first != last) {
             return nullptr;
         }
         return GetContiguousSpan(addr, size);
@@ -522,6 +531,38 @@ struct Memory::Impl final : PageClaimSink {
         if (vaddr == 0 || !AddressSpaceContains(*current_page_table, vaddr, size)) {
             return;
         }
+        {
+            // v219 diagnostics (EDEN_NX2_CACHE_STATS=1): calls and pages that change cached
+            // state, to size the page protection churn.
+            static const bool stats = std::getenv("EDEN_NX2_CACHE_STATS") != nullptr;
+            if (stats) [[unlikely]] {
+                static std::atomic<u64> calls[2]{}, pages[2]{};
+                static std::atomic<s64> last{};
+                calls[cached].fetch_add(1, std::memory_order_relaxed);
+                pages[cached].fetch_add((size + YUZU_PAGESIZE - 1) >> YUZU_PAGEBITS,
+                                        std::memory_order_relaxed);
+                const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+                s64 prev = last.load(std::memory_order_relaxed);
+                if (now - prev >= 10 && last.compare_exchange_strong(prev, now)) {
+                    namespace S = Common::Nx2CacheStats;
+                    LOG_INFO(HW_Memory, "Cached marks (10 s): cache {} calls {} pages, uncache {} calls {} pages; "
+                             "images track {} ({} KiB) untrack {} ({} KiB); buffer ranges track {} ({} KiB) untrack {} ({} KiB)",
+                             calls[1].exchange(0), pages[1].exchange(0), calls[0].exchange(0),
+                             pages[0].exchange(0), S::image_track[1].exchange(0),
+                             S::image_bytes[1].exchange(0) / 1024, S::image_track[0].exchange(0),
+                             S::image_bytes[0].exchange(0) / 1024, S::buffer_ranges[1].exchange(0),
+                             S::buffer_bytes[1].exchange(0) / 1024, S::buffer_ranges[0].exchange(0),
+                             S::buffer_bytes[0].exchange(0) / 1024);
+                    LOG_INFO(HW_Memory, "Volatile flaps (10 s): 1:{} 2:{} 3:{} 4:{} 5:{} 6:{} 7+:{}; volatile pages kept {}",
+                             S::flap_hist[1].exchange(0), S::flap_hist[2].exchange(0),
+                             S::flap_hist[3].exchange(0), S::flap_hist[4].exchange(0),
+                             S::flap_hist[5].exchange(0), S::flap_hist[6].exchange(0),
+                             S::flap_hist[7].exchange(0), S::volatile_kept.exchange(0));
+                }
+            }
+        }
         if (!page_tracker_enabled.load(std::memory_order_relaxed)) [[likely]] {
             MarkRegionClaim(vaddr, size, PageClaim{.device = cached}, false);
             return;
@@ -688,10 +729,15 @@ struct Memory::Impl final : PageClaimSink {
     /// (EDEN_NX2_READ_TRAPS=0 turns them off). Under NCE every fault is taken as a write, so they
     /// are not used there.
     bool ReadTrapsEnabled() const {
-        static const bool disabled = [] {
+        static const bool disabled_by_switch = [] {
             const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
             return value != nullptr && value[0] == '0';
         }();
+        // This build: EDEN_NX2_READ_TRAPS=0 applies to Mario Kart World only (the arming made
+        // ~10% of the GPU back thread's work there, page protection changes and their TLB
+        // shootdowns on every core); the other titles keep them.
+        const bool disabled =
+            disabled_by_switch && Common::Nx2Fast::ForTitle(Common::Nx2Fast::ReadTraps);
         return !disabled && current_page_table->fastmem_arena &&
                !Settings::values.use_reactive_flushing.GetValue() &&
                Settings::values.cpu_backend.GetValue() != Settings::CpuBackend::Nce;
@@ -808,19 +854,13 @@ struct Memory::Impl final : PageClaimSink {
                 current_block = last_mapped_block;
                 last_mapped_end = end;
             } else {
-                u64 mapping_id = block_count.load(std::memory_order_relaxed);
-                constexpr u64 exhausted_count =
-                    u64{Common::PageTable::PageEntryData::INVALID_BLOCK_ID} + 1;
-                while (mapping_id < exhausted_count &&
-                       !block_count.compare_exchange_weak(mapping_id, mapping_id + 1,
-                                                          std::memory_order_relaxed)) {
-                }
-                current_block =
-                    Common::PageTable::PageEntryData::BlockIdForMapping(mapping_id);
-                if (mapping_id == Common::PageTable::PageEntryData::INVALID_BLOCK_ID) {
-                    LOG_WARNING(HW_Memory,
-                                "Page table block ids are exhausted; validating spans page by page");
-                }
+                // v359: the ids go round. A game that maps memory all the time (Ocarina of Time, after
+                // 6 to 17 minutes) used up the 65,535 of them, and every span over what it mapped
+                // from then on was checked page by page. GetSpan compares the pointers too, so an id
+                // met again can't join two mappings.
+                const u64 mapping_id = block_count.fetch_add(1, std::memory_order_relaxed);
+                current_block = static_cast<u16>(
+                    mapping_id % Common::PageTable::PageEntryData::INVALID_BLOCK_ID);
                 last_mapped_table = &page_table;
                 last_mapped_end = end;
                 last_mapped_host_ptr = first_host_ptr;
@@ -1094,6 +1134,7 @@ struct Memory::Impl final : PageClaimSink {
                 return;
             }
         }
+        const Common::Nx2SchedTrace::HoldScope hold{Common::Nx2SchedTrace::Hold::Read, v_address};
         const auto* p = GetPointerImpl(
             v_address, []() {}, []() {});
         if (!gpu_device_memory) [[unlikely]] {
@@ -1131,6 +1172,7 @@ struct Memory::Impl final : PageClaimSink {
     }
 
     void HandleRasterizerWrite(VAddr v_address, size_t size) {
+        const Common::Nx2SchedTrace::HoldScope hold{Common::Nx2SchedTrace::Hold::Write, v_address};
         VideoCommon::Nx2Spikes::Note(VideoCommon::Nx2Spikes::Event::CpuWriteSlowPath, {}, size);
         const auto* p = GetPointerImpl(
             v_address, []() {}, []() {});
@@ -1168,6 +1210,7 @@ struct Memory::Impl final : PageClaimSink {
                 }
             }
             VideoCommon::Nx2Hazard::NoteGuestWrite(address, size);
+            VideoCommon::Nx2FrameShadow::NoteGuestWrite(address, size);
             gpu_dirty_managers[core].Collect(address, size);
         });
     }
@@ -1177,6 +1220,8 @@ struct Memory::Impl final : PageClaimSink {
     };
 
     void InvalidateGPUMemory(u8* p, size_t size) {
+        const Common::Nx2SchedTrace::HoldScope hold{Common::Nx2SchedTrace::Hold::Write,
+                                                    reinterpret_cast<u64>(p)};
         constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
         const size_t core = (std::min)(system.GetCurrentHostThreadID(),
                                      sys_core); // any other calls threads go to syscore.
@@ -1358,6 +1403,43 @@ bool Memory::ReadBlock(const Common::ProcessAddress src_addr, void* dest_buffer,
 bool Memory::ReadBlockUnsafe(const Common::ProcessAddress src_addr, void* dest_buffer,
                              const std::size_t size) {
     return impl->ReadBlockImpl(src_addr, dest_buffer, size, true);
+}
+
+u8* Memory::GetHostSpan(u64 addr, std::size_t size, bool& cached) {
+    u8* base = nullptr;
+    const u64 first = addr >> YUZU_PAGEBITS;
+    const u64 last = (addr + (size != 0 ? size - 1 : 0)) >> YUZU_PAGEBITS;
+    const auto& entries = impl->current_page_table->entries;
+    if (last < first || last >= entries.size()) {
+        return nullptr;
+    }
+    for (u64 page = first; page <= last; ++page) {
+        u8* const at = impl->GetPointerSilent(page << YUZU_PAGEBITS);
+        if (at == nullptr) {
+            return nullptr;
+        }
+        if (page == first) {
+            base = at;
+        } else if (at != base + ((page - first) << YUZU_PAGEBITS)) {
+            return nullptr;
+        }
+        cached |= entries[page].Type() != Common::PageType::Memory;
+    }
+    return base + (addr & YUZU_PAGEMASK);
+}
+
+void Memory::NoteHostSpanWrite(u64 addr, std::size_t size) {
+    const auto& entries = impl->current_page_table->entries;
+    while (size != 0) {
+        const std::size_t amount =
+            (std::min)(size, static_cast<std::size_t>(YUZU_PAGESIZE - (addr & YUZU_PAGEMASK)));
+        if (entries[addr >> YUZU_PAGEBITS].Type() == Common::PageType::RasterizerCachedMemory) {
+            impl->RasterizerPreWrite(addr, amount);
+            impl->NotifyHostWrite(addr, amount);
+        }
+        addr += amount;
+        size -= amount;
+    }
 }
 
 const u8* Memory::GetSpan(const VAddr src_addr, const std::size_t size) const {

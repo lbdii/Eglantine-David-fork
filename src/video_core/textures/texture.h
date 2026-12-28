@@ -10,7 +10,7 @@
 #pragma once
 
 #include <array>
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
 

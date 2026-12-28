@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/x64/xbyak.h"
@@ -82,6 +83,51 @@ public:
 
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);
+
+    /// Eglantine v243 (EDEN_JIT_NZCV_REUSE=1): where the last store of the guest NZCV ended and
+    /// the register it was stored from. A conditional branch or select emitted right after it
+    /// takes eax from that register instead of reloading the value just stored.
+    const void* nx2_nzcv_store_end = nullptr;
+    int nx2_nzcv_store_reg = -1;
+    static bool Nx2NzcvReuseEnabled();
+    /// True if eax already holds the guest NZCV (nothing emitted since its store from eax).
+    bool Nx2NzcvInEax() const {
+        return Nx2NzcvReuseEnabled() && nx2_nzcv_store_end == getCurr() && nx2_nzcv_store_reg == 0;
+    }
+
+    /// Eglantine v304: flags left by a fused compare (A64Nx2Compare) for the terminal emitted right
+    /// after it.
+    struct Nx2Branch {
+        bool valid = false;
+        u8 cc = 0;     ///< x86 condition code of the taken side
+        u8 parity = 0; ///< floats: 1 = and not PF (equal), 2 = or PF (not equal)
+        // ccmp: where the compares before it go when they settle the branch: not taken, taken.
+        std::array<Xbyak::Label*, 2> early{};
+    } nx2_branch;
+
+    /// Eglantine v304: code that rarely runs (fault paths, unlinked exits) goes to its own part of
+    /// the code space, so that the code that runs is not spread out by it.
+    void Nx2SwitchToCold();
+    /// Bytes used by the code that runs (and what is before it) and by the cold part.
+    [[nodiscard]] std::pair<size_t, size_t> Nx2CodeBytes() const {
+        if (nx2_cold_begin == 0) {
+            return {size_, 0};
+        }
+        return {nx2_in_cold ? nx2_hot_size : size_, (nx2_in_cold ? size_ : nx2_cold_size) - nx2_cold_begin};
+    }
+    void Nx2SwitchToHot();
+    /// Takes `size` bytes of data from the code space, out of the way of code (nullptr: no room).
+    [[nodiscard]] void* Nx2ReserveData(size_t size);
+    [[nodiscard]] bool Nx2HasCold() const noexcept {
+        return nx2_cold_begin != 0;
+    }
+    [[nodiscard]] bool Nx2InCold() const noexcept {
+        return nx2_in_cold;
+    }
+    /// Whether an offset in the code space is in its cold part.
+    [[nodiscard]] bool Nx2IsCold(size_t offset) const noexcept {
+        return nx2_cold_begin != 0 && offset >= nx2_cold_begin;
+    }
 
     /// @brief Code emitter: Calls the function
     template<typename F>
@@ -173,6 +219,19 @@ private:
     static constexpr size_t MXCSR_ALREADY_EXITED = 1 << 0;
     static constexpr size_t FORCE_RETURN = 1 << 1;
 
+    // (Before constant_pool: its constructor asks for committed memory. Declared after it, these held
+    // whatever the heap had when the pool was made: fine for the first code space of a run, a crash
+    // for a later one.)
+#ifdef _WIN32
+    size_t committed_size = 0;
+    size_t nx2_cold_committed = 0; ///< End of the committed part of the cold space
+#endif
+    size_t nx2_cold_begin = 0; ///< Offset of the cold space, 0 when unused
+    size_t nx2_hot_end = 0;    ///< Offset of what follows the code that runs: data, cold space
+    size_t nx2_cold_size = 0;  ///< Offset where the next cold code goes
+    size_t nx2_hot_size = 0;   ///< Saved size_ while emitting cold code
+    bool nx2_in_cold = false;
+
     ConstantPool constant_pool;
     JitStateInfo jsi;
     std::array<const void*, 4> return_from_run_code;
@@ -180,9 +239,6 @@ private:
     RunCodeFuncType step_code = nullptr;
     RunCodeCallbacks cb;
     CodePtr code_begin = nullptr;
-#ifdef _WIN32
-    size_t committed_size = 0;
-#endif
     bool prelude_complete = false;
 
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);

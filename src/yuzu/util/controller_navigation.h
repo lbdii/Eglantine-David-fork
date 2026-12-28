@@ -27,6 +27,9 @@ public:
     /// Disables events from the emulated controller
     void UnloadController();
 
+    /// The direction held down now, for lists that go on by themselves; 0 for none.
+    [[nodiscard]] int HeldDirection() const;
+
 signals:
     void TriggerKeyboardEvent(Qt::Key key);
 
@@ -44,6 +47,7 @@ private:
     int player1_callback_key{};
     int handheld_callback_key{};
     bool is_controller_set{};
+    bool home_alone{true}; ///< No other button since Home was pressed
     mutable std::mutex mutex;
     Core::HID::EmulatedController* player1_controller;
     Core::HID::EmulatedController* handheld_controller;

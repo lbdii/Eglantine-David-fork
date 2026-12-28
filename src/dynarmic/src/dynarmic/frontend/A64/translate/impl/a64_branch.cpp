@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -28,6 +31,18 @@ bool TranslatorVisitor::B_uncond(Imm<26> imm26) {
         ir.SetTerm(IR::Term::LinkBlock{ir.current_location->SetPC(target)});
         return false;
     }
+    if (Nx2CanFollow(target, false)) {
+        nx2_follow_target = target;
+        return true;
+    }
+    // Eglantine v337: a branch back checks for halt requests. With EDEN_JIT_FAST_FORWARD_LINK the
+    // conditional branches forward don't, and a loop closed by a plain B had no check at all: a
+    // guest thread polling a flag that way could never be interrupted, for ever when what it
+    // waited for needed its core.
+    if (target <= LocationDescriptor{ir.block.Location()}.PC()) {
+        ir.SetTerm(IR::Term::LinkBlock{ir.current_location->SetPC(target)});
+        return false;
+    }
     ir.SetTerm(IR::Term::LinkBlockFast{ir.current_location->SetPC(target)});
     return false;
 }
@@ -39,6 +54,10 @@ bool TranslatorVisitor::BL(Imm<26> imm26) {
     ir.PushRSB(ir.current_location->AdvancePC(4));
 
     const u64 target = ir.PC() + offset;
+    if (Nx2CanFollow(target, true)) {
+        nx2_follow_target = target;
+        return true;
+    }
     ir.SetTerm(IR::Term::LinkBlockFast{ir.current_location->SetPC(target)});
     return false;
 }

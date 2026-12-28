@@ -21,6 +21,7 @@
 #include "common/container/unordered_map.h"
 #include "common/thread.h"
 #include "video_core/nx2_perf.h"
+#include "video_core/nx2_relaxed_ticks.h"
 
 namespace Tegra {
 
@@ -325,6 +326,12 @@ inline std::array<std::atomic<u64>, Nx2MaxSemaphoreRegions> g_nx2_semaphore_regi
 inline std::array<std::array<std::atomic<u64>, 0x1000 / 4 / 64>, Nx2MaxSemaphoreRegions>
     g_nx2_semaphore_direct{};
 
+/// v308: the span of all regions added so far and the number of slots ever used, so that a release
+/// elsewhere (one or two per draw) doesn't look at every slot.
+inline std::atomic<u64> g_nx2_semaphore_low{~u64{0}};
+inline std::atomic<u64> g_nx2_semaphore_high{0};
+inline std::atomic<size_t> g_nx2_semaphore_used{0};
+
 inline void Nx2ClearSemaphoreDirect(size_t region) {
     for (auto& bits : g_nx2_semaphore_direct[region]) {
         bits.store(0, std::memory_order_relaxed);
@@ -337,12 +344,23 @@ inline void Nx2AddSemaphoreRegion(u64 start) {
             return;
         }
     }
+    // Widened first: no release may miss a region that is in the table.
+    u64 low = g_nx2_semaphore_low.load();
+    while (start < low && !g_nx2_semaphore_low.compare_exchange_weak(low, start)) {
+    }
+    u64 high = g_nx2_semaphore_high.load();
+    while (start + 0x1000 > high &&
+           !g_nx2_semaphore_high.compare_exchange_weak(high, start + 0x1000)) {
+    }
     for (size_t i = 0; i < g_nx2_semaphore_regions.size(); ++i) {
         if (g_nx2_semaphore_regions[i].load() != 0) {
             continue;
         }
         // A free slot: forget the words of the region it held before.
         Nx2ClearSemaphoreDirect(i);
+        size_t used = g_nx2_semaphore_used.load();
+        while (i + 1 > used && !g_nx2_semaphore_used.compare_exchange_weak(used, i + 1)) {
+        }
         u64 expected = 0;
         if (g_nx2_semaphore_regions[i].compare_exchange_strong(expected, start)) {
             return;
@@ -364,6 +382,8 @@ inline void Nx2ClearSemaphoreRegions() {
         g_nx2_semaphore_regions[i].store(0);
         Nx2ClearSemaphoreDirect(i);
     }
+    g_nx2_semaphore_low.store(~u64{0});
+    g_nx2_semaphore_high.store(0);
 }
 
 /// Set while the puller writes a mirror copy, so the copy doesn't count as a direct release.
@@ -374,7 +394,12 @@ inline thread_local bool g_nx2_writing_mirror = false;
 /// calls it for its own releases before choosing their mirror, and the back again when it runs
 /// them, with every other engine's release.
 inline bool Nx2NoteSemaphoreRelease(u64 address, u64 size) {
-    for (size_t i = 0; i < g_nx2_semaphore_regions.size(); ++i) {
+    if (address + size <= g_nx2_semaphore_low.load(std::memory_order_relaxed) ||
+        address >= g_nx2_semaphore_high.load(std::memory_order_relaxed)) [[likely]] {
+        return false;
+    }
+    const size_t used = g_nx2_semaphore_used.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < used; ++i) {
         const u64 start = g_nx2_semaphore_regions[i].load(std::memory_order_relaxed);
         if (start == 0 || address + size <= start || address >= start + 0x1000) {
             continue;
@@ -689,6 +714,7 @@ public:
         std::scoped_lock lk{mutex};
         std::erase_if(waiters, [owner](const Waiter& w) { return w.owner == owner; });
         waiters.push_back({owner, device_address, value, operation, latched});
+        StoreAddressBits();
         count.store(waiters.size(), std::memory_order_release);
     }
 
@@ -698,6 +724,7 @@ public:
         }
         std::scoped_lock lk{mutex};
         std::erase_if(waiters, [owner](const Waiter& w) { return w.owner == owner; });
+        StoreAddressBits();
         count.store(waiters.size(), std::memory_order_release);
     }
 
@@ -715,15 +742,17 @@ public:
 
     /// Records a release queued behind a fence, or one dropped before its write.
     void Note(u64 device_address, u32 value, Event event) {
-        const u64 index = history_head.fetch_add(1, std::memory_order_relaxed) % history.size();
+        // A diagnostic ring: a plain increment (a locked add stalled the GPU back thread, 2.7%).
+        // Two threads noting at once may share a slot; the report only needs recent events.
+        const u64 head = history_head.load(std::memory_order_relaxed);
+        history_head.store(head + 1, std::memory_order_relaxed);
+        const u64 index = head % history.size();
         auto& slot = history[index];
         slot.address.store(device_address, std::memory_order_relaxed);
         slot.value.store(value, std::memory_order_relaxed);
         slot.event.store(static_cast<u32>(event), std::memory_order_relaxed);
-        slot.ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::steady_clock::now().time_since_epoch())
-                                           .count()),
-                      std::memory_order_relaxed);
+        // v308: the cycle counter instead of a clock call (Describe converts it).
+        slot.tsc.store(VideoCommon::Nx2ReadTsc(), std::memory_order_relaxed);
     }
 
     /// The recent events on the 16 bytes around `device_address`, newest first.
@@ -733,6 +762,11 @@ public:
     void OnWrite(u64 device_address, u32 value) {
         Note(device_address, value, Event::Written);
         if (count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        // v150: no waiter on a word with this address's bit: skip the lock (a write per draw
+        // took it while any channel waited elsewhere).
+        if ((address_bits.load(std::memory_order_acquire) & AddressBit(device_address)) == 0) {
             return;
         }
         bool latched = false;
@@ -773,18 +807,34 @@ private:
         }
     }
 
+    static constexpr u64 AddressBit(u64 address) {
+        return u64{1} << ((address >> 2) & 63);
+    }
+    /// Under the mutex: the bits of every waiter's address.
+    void StoreAddressBits() {
+        u64 bits = 0;
+        for (const auto& w : waiters) {
+            bits |= AddressBit(w.address);
+        }
+        address_bits.store(bits, std::memory_order_release);
+    }
+
     std::mutex mutex;
     std::vector<Waiter> waiters;
     std::atomic<size_t> count{};
+    std::atomic<u64> address_bits{};
 
     struct HistorySlot {
         std::atomic<u64> address{};
-        std::atomic<u64> ns{};
+        std::atomic<u64> tsc{};
         std::atomic<u32> value{};
         std::atomic<u32> event{};
     };
     std::array<HistorySlot, 512> history{};
     std::atomic<u64> history_head{};
+    /// Both clocks when the first release was noted, to convert the slots' cycle counts.
+    const u64 start_tsc{VideoCommon::Nx2ReadTsc()};
+    const std::chrono::steady_clock::time_point start_time{std::chrono::steady_clock::now()};
 };
 
 } // namespace Tegra

@@ -11,7 +11,10 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
+#include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <vector>
@@ -116,6 +119,80 @@ inline CommandHeader BuildCommandHeader(BufferMethods method, u32 arg_count, Sub
     return result;
 }
 
+/// v277: memory of the copies of submitted command lists. The lists of a frame come and go all the
+/// time: their blocks are kept (new ones cost a page fault per 4 KiB), and not cleared before the
+/// copy that fills them.
+class SubmittedWordsPool {
+public:
+    static void* Take(size_t bytes) {
+        const size_t order = Order(bytes);
+        if (order < Orders) {
+            auto& pool = Get();
+            std::scoped_lock lock{pool.mutex};
+            if (auto& free = pool.blocks[order]; !free.empty()) {
+                void* const block = free.back();
+                free.pop_back();
+                return block;
+            }
+        }
+        return ::operator new(order < Orders ? MinBytes << order : bytes);
+    }
+    static void Give(void* block, size_t bytes) noexcept {
+        const size_t order = Order(bytes);
+        if (order < Orders) {
+            auto& pool = Get();
+            std::scoped_lock lock{pool.mutex};
+            if (auto& free = pool.blocks[order]; free.size() < Kept) {
+                free.push_back(block); // Reserved: never allocates.
+                return;
+            }
+        }
+        ::operator delete(block);
+    }
+
+private:
+    static constexpr size_t MinBytes = 4096, Orders = 11, Kept = 32; // Up to 4 MiB
+    SubmittedWordsPool() {
+        for (auto& free : blocks) {
+            free.reserve(Kept);
+        }
+    }
+    static SubmittedWordsPool& Get() {
+        static SubmittedWordsPool* const pool = new SubmittedWordsPool; // Outlives every list.
+        return *pool;
+    }
+    static size_t Order(size_t bytes) {
+        return bytes <= MinBytes ? 0 : std::bit_width((bytes - 1) / MinBytes);
+    }
+    std::mutex mutex;
+    std::array<std::vector<void*>, Orders> blocks;
+};
+template <typename T>
+struct SubmittedWordsAllocator {
+    using value_type = T;
+    SubmittedWordsAllocator() = default;
+    template <typename U>
+    SubmittedWordsAllocator(const SubmittedWordsAllocator<U>&) noexcept {}
+    T* allocate(size_t count) {
+        return static_cast<T*>(SubmittedWordsPool::Take(count * sizeof(T)));
+    }
+    void deallocate(T* block, size_t count) noexcept {
+        SubmittedWordsPool::Give(block, count * sizeof(T));
+    }
+    template <typename U>
+    void construct(U* place) noexcept {
+        ::new (static_cast<void*>(place)) U; // Not cleared.
+    }
+    template <typename U, typename... Args>
+    void construct(U* place, Args&&... args) {
+        ::new (static_cast<void*>(place)) U(std::forward<Args>(args)...);
+    }
+    template <typename U>
+    bool operator==(const SubmittedWordsAllocator<U>&) const noexcept {
+        return true;
+    }
+};
+
 struct CommandList final {
     CommandList() = default;
     explicit CommandList(std::size_t size) : command_lists(size) {}
@@ -128,7 +205,7 @@ struct CommandList final {
     std::vector<u64> submit_hashes;
     /// The entries' words when they were submitted (NX2), each entry's at submitted_offsets[i]:
     /// executed instead of the memory, which the game may already be refilling for a later frame.
-    std::vector<CommandHeader> submitted_words;
+    std::vector<CommandHeader, SubmittedWordsAllocator<CommandHeader>> submitted_words;
     std::vector<u32> submitted_offsets;
     /// Entries (ascending) not copied when submitted, because a GPU map still queued covers them:
     /// DmaPusher::Push copies them after the map, and until then they read memory.
@@ -137,6 +214,7 @@ struct CommandList final {
     /// that waited behind one, reads memory instead: games write the commands it runs before they
     /// release the acquire.
     u64 snapshot_suspensions = 0;
+    u64 guest_frame{}; ///< The game's frame that submitted it
     size_t front_deferred_cursor{};
     u32 front_deferred_index{};
 
@@ -220,6 +298,7 @@ private:
     GPUVAddr written_gpu_page{~GPUVAddr{0}};
     u64 written_map_serial{~u64{0}};
     std::optional<u64> written_device_page;
+    const u8* written_host_page{}; ///< The same page's memory (null: not in one piece)
     /// Returns how many words were processed: fewer than given when a semaphore acquire
     /// suspended the channel.
     size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0,
@@ -247,23 +326,26 @@ public:
     void RecordParsedEntry(const CommandListHeader& header, std::span<const CommandHeader> commands);
     /// Whether the entry lies on device pages the GPU has written (NX2).
     bool IsGpuWrittenCommands(GPUVAddr address, size_t size);
-    /// Copies the list's words from memory again, as of suspension count `now`.
-    void RefreshSnapshot(CommandList& list, u64 now);
+    /// Copies the list's words from memory again, from entry `first` on, as of suspension count
+    /// `now`.
+    void RefreshSnapshot(CommandList& list, u64 now, size_t first = 0);
     /// Copies the list's deferred entries (CommandList::deferred_entries) from memory.
     void RefreshDeferredEntries(CommandList& list);
 
-    /// EDEN_NX2_RESNAPSHOT=0 turns snapshot refreshes off.
-    static bool ResnapshotEnabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("EDEN_NX2_RESNAPSHOT");
-            return value == nullptr || value[0] != '0';
-        }();
-        return enabled;
-    }
+    /// EDEN_NX2_RESNAPSHOT=0 turns snapshot refreshes off, =1 keeps them for every title. v319: off
+    /// for Ocarina of Time, whose graphics channel resumes several times a frame with thousands of
+    /// entries queued: the lists behind a suspension are parsed from memory, which the game does
+    /// not reuse before the fence at their end (0.6 ms a frame).
+    static bool ResnapshotEnabled();
     /// Reads a command list on pages the GPU wrote into command_headers, from the copies the
     /// buffer cache made after the work that wrote them or from guest memory for pages flushed
     /// since. False when not all are current (or the list isn't GPU-written): the caller drains,
     /// flushes and reads guest memory.
+    void Nx2NoteGpuWrittenList(GPUVAddr address, std::span<const CommandHeader> words);
+    bool Nx2SpeculateList(GPUVAddr address, u32 count);
+    u64 parsed_guest_frame{}; ///< Of the list being parsed
+    void Nx2NoteSpeculatedList(GPUVAddr address, std::span<const CommandHeader> words);
+    bool list_words_late{}; ///< The last ReadGpuWrittenCommands gave a former read's words.
     bool ReadGpuWrittenCommands(GPUVAddr address, u32 count);
     /// Brings command list words the GPU wrote (still only in host buffers) to guest memory.
     void FlushGpuWrittenCommands(GPUVAddr address, size_t size);

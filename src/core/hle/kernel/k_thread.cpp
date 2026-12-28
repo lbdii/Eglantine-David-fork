@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include <cinttypes>
 #include <condition_variable>
@@ -14,11 +15,16 @@
 #include <array>
 
 #include "common/assert.h"
+#include "common/nx2_sched_trace.h"
 #include "common/bit_util.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "common/fiber.h"
 #include "common/logging.h"
+#include "common/nx2_wake_trace.h"
+#ifdef _WIN32
+#include <intrin.h>
+#endif
 #include "common/settings.h"
 #include "common/random.h"
 #include "core/core.h"
@@ -33,6 +39,7 @@
 #include "core/hle/kernel/k_scoped_scheduler_lock_and_sleep.h"
 #include "core/hle/kernel/k_system_control.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/nx2_wake_stats.h"
 #include "core/hle/kernel/k_thread_queue.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
@@ -113,6 +120,22 @@ namespace Kernel {
         : KAutoObjectWithSlabHeapAndContainer{kernel}, m_activity_pause_lock{kernel} {}
     KThread::~KThread() = default;
 
+
+namespace {
+/// v232 (Zelda: Ocarina of Time): EDEN_NX2_WIDE_AFFINITY=1 lets the game's threads run on any of
+/// the process's cores (the guest still sees the mask it set). OoT pins its job workers to cores;
+/// ~0.8 s/s of runnable time was spent waiting for a busy core while others idled.
+u64 Nx2WideAffinity(const KProcess* owner) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_WIDE_AFFINITY");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled || owner == nullptr || owner->GetProgramId() != 0x0400486024DEC000ULL) {
+        return 0;
+    }
+    return owner->GetCoreMask();
+}
+} // namespace
     Result KThread::Initialize(KernelCore& kernel, KThreadFunction func, uintptr_t arg, KProcessAddress user_stack_top,
                                s32 prio, s32 virt_core, KProcess* owner, ThreadType type) {
         // Assert parameters are valid.
@@ -156,6 +179,11 @@ namespace Kernel {
         m_physical_ideal_core_id = phys_core;
         m_virtual_affinity_mask = 1ULL << virt_core;
         m_physical_affinity_mask.SetAffinity(phys_core, true);
+        if (type == ThreadType::User) {
+            if (const u64 wide = Nx2WideAffinity(owner); wide != 0) {
+                m_physical_affinity_mask.SetAffinityMask(wide | (1ULL << phys_core));
+            }
+        }
 
         // Set the thread state.
         m_thread_state = (type == ThreadType::Main || type == ThreadType::Dummy)
@@ -650,6 +678,10 @@ namespace Kernel {
                 const u64 next = std::countr_zero(v_affinity_mask);
                 v_affinity_mask &= ~(1ULL << next);
                 p_affinity_mask |= (1ULL << Core::Hardware::VirtualToPhysicalCoreMap[next]);
+            }
+
+            if (const u64 wide = Nx2WideAffinity(m_parent); wide != 0) {
+                p_affinity_mask |= wide;
             }
 
             // If we haven't disabled migration, perform an affinity change.
@@ -1386,13 +1418,57 @@ namespace Kernel {
 
     void KThread::SetState(KernelCore& kernel, ThreadState state) {
         KScopedSchedulerLock sl{kernel};
+        const ThreadState old_state = m_thread_state.load(std::memory_order_relaxed);
+        if (Common::Nx2WakeTrace::Enabled()) [[unlikely]] {
+            const auto from = old_state & ThreadState::Mask;
+            const auto to = state & ThreadState::Mask;
+            if (from == ThreadState::Runnable && to == ThreadState::Waiting) {
+                Common::Nx2WakeTrace::NoteWait(static_cast<u32>(m_thread_id));
+            } else if (from == ThreadState::Waiting && to == ThreadState::Runnable) {
+                const KThread* const waker = GetCurrentThreadPointer(kernel);
+#ifdef _WIN32
+                const u32 tid = __readgsdword(0x48);
+#else
+                const u32 tid = 0;
+#endif
+                Common::Nx2WakeTrace::NoteWake(
+                    static_cast<u32>(m_thread_id),
+                    waker != nullptr ? static_cast<u32>(waker->GetThreadId()) : 0, tid,
+                    static_cast<u32>(m_wait_reason_for_debugging), m_priority, m_core_id);
+            }
+        }
+        if (Common::Nx2SchedTrace::On()) [[unlikely]] {
+            const ThreadState from = old_state & ThreadState::Mask;
+            const ThreadState to = state & ThreadState::Mask;
+            const KThread* const current = GetCurrentThreadPointer(kernel);
+            const u32 by = current != nullptr ? static_cast<u32>(current->GetThreadId()) : 0;
+#ifdef _WIN32
+            const u32 tid = __readgsdword(0x48);
+#else
+            const u32 tid = 0;
+#endif
+            const u32 core = static_cast<u32>(kernel.CurrentPhysicalCoreIndex());
+            if (from == ThreadState::Runnable && to == ThreadState::Waiting) {
+                Common::Nx2SchedTrace::Note(Common::Nx2SchedTrace::Type::Wait, core,
+                                            static_cast<u32>(m_thread_id),
+                                            static_cast<u16>(m_wait_reason_for_debugging), by, tid);
+            } else if (from != ThreadState::Runnable && to == ThreadState::Runnable) {
+                Common::Nx2SchedTrace::Note(Common::Nx2SchedTrace::Type::Wake, core,
+                                            static_cast<u32>(m_thread_id),
+                                            static_cast<u16>(m_wait_reason_for_debugging), by, tid);
+            }
+        }
         // Clear debugging state
         this->SetWaitReasonForDebugging({});
-        const ThreadState old_state = m_thread_state.load(std::memory_order_relaxed);
         m_thread_state.store(
             static_cast<ThreadState>((old_state & ~ThreadState::Mask) | (state & ThreadState::Mask)),
             std::memory_order_relaxed);
         if (m_thread_state.load(std::memory_order_relaxed) != old_state) {
+            if (Nx2WakeStatsEnabled() && (old_state & ThreadState::Mask) == ThreadState::Waiting &&
+                (state & ThreadState::Mask) == ThreadState::Runnable) {
+                nx2_ready_ns = static_cast<u64>(
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+            }
             KScheduler::OnThreadStateChanged(kernel, this, old_state);
         }
     }

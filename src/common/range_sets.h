@@ -7,6 +7,8 @@
 #pragma once
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 
@@ -26,6 +28,11 @@ public:
 
     void Add(AddressType base_address, size_t size);
     void Subtract(AddressType base_address, size_t size);
+    /// Subtracts every [first, second) of `cuts` (any order, may overlap) in one pass: a
+    /// Subtract per range moves the rest of the array each time (quadratic for thousands).
+    void SubtractMany(std::vector<std::pair<AddressType, AddressType>>& cuts);
+    /// Adds every [first, second) of `adds` (any order, may overlap) in one pass.
+    void AddMany(std::vector<std::pair<AddressType, AddressType>>& adds);
     void Clear();
     bool Empty() const;
 

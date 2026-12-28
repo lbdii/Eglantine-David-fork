@@ -119,6 +119,10 @@ constexpr bool IsSharedMemoryWrite(const Opcode op) noexcept {
     case Opcode::A64WriteMemory32:
     case Opcode::A64WriteMemory64:
     case Opcode::A64WriteMemory128:
+    case Opcode::A64AtomicCAS32:
+    case Opcode::A64AtomicCAS64:
+    case Opcode::A64AtomicRMW32:
+    case Opcode::A64AtomicRMW64:
         return true;
 
     default:
@@ -616,6 +620,8 @@ constexpr bool MayHaveSideEffects(const Opcode op) noexcept {
         || WritesToFPSR(op)
         || AltersExclusiveState(op)
         || IsMemoryWrite(op)
+        || op == Opcode::A64Nx2Compare
+        || op == Opcode::A64Nx2Step
         || IsCoprocessorInstruction(op);
 }
 

@@ -213,6 +213,9 @@ struct Values {
                                                              Category::Core,
                                                              Specialization::Default,
                                                              true};
+    /// Frames a second asked for, 0: the game's own (common/frame_rate_modes.h).
+    SwitchableSetting<u32> nx2_frame_rate{linkage, 0U,   "nx2_frame_rate", Category::Core,
+                                          Specialization::Default, true, true};
     SwitchableSetting<bool> use_speed_limit{
                                             linkage, true, "use_speed_limit", Category::Core, Specialization::Paired, true, true};
 

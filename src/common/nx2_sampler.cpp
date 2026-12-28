@@ -455,3 +455,124 @@ void NotePresent() {}
 } // namespace Nx2Sampler
 
 #endif
+
+#include "common/nx2_sched_trace.h"
+
+namespace Common::Nx2SchedTrace {
+u64 ThreadCycles() {
+#ifdef _WIN32
+    ULONG64 cycles{};
+    if (QueryThreadCycleTime(GetCurrentThread(), &cycles) != 0) {
+        return cycles;
+    }
+#endif
+    return 0;
+}
+} // namespace Common::Nx2SchedTrace
+
+#ifdef _WIN32
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <stop_token>
+#include <thread>
+
+#include "common/logging.h"
+#include "common/thread.h"
+
+namespace Common::Nx2GpuSensors {
+namespace {
+// AMD Display Library (atiadlxx.dll, part of the driver), read only: what the driver itself says
+// of the GPU's load, the figure its overlay and fan control go by. Windows' per-process counters
+// show a Vulkan game on AMD as idle.
+struct SensorData {
+    int supported;
+    int value;
+};
+struct PmLogData {
+    int size;
+    SensorData sensors[256];
+};
+constexpr int GfxClock = 1, MemoryClock = 2, EdgeTemperature = 8, FanRpm = 14, GfxActivity = 19,
+              AsicPower = 23;
+
+void* __stdcall AdlAllocate(int size) {
+    return std::malloc(static_cast<size_t>(size));
+}
+
+void Run(std::stop_token stop) {
+    using Create = int (*)(void*(__stdcall*)(int), int, void**);
+    using Count = int (*)(void*, int*);
+    using Query = int (*)(void*, int, PmLogData*);
+    const HMODULE library = LoadLibraryW(L"atiadlxx.dll");
+    if (library == nullptr) {
+        LOG_INFO(HW_GPU, "GPU sensors: no AMD driver library");
+        return;
+    }
+    const auto create =
+        reinterpret_cast<Create>(GetProcAddress(library, "ADL2_Main_Control_Create"));
+    const auto count =
+        reinterpret_cast<Count>(GetProcAddress(library, "ADL2_Adapter_NumberOfAdapters_Get"));
+    const auto query =
+        reinterpret_cast<Query>(GetProcAddress(library, "ADL2_New_QueryPMLogData_Get"));
+    void* context = nullptr;
+    int adapters = 0;
+    if (create == nullptr || count == nullptr || query == nullptr ||
+        create(AdlAllocate, 1, &context) != 0 || count(context, &adapters) != 0) {
+        LOG_INFO(HW_GPU, "GPU sensors: the AMD driver library doesn't answer");
+        return;
+    }
+    int adapter = -1;
+    PmLogData data{};
+    for (int index = 0; index < adapters && adapter < 0; ++index) {
+        data = {};
+        if (query(context, index, &data) == 0 && data.sensors[GfxActivity].supported != 0) {
+            adapter = index;
+        }
+    }
+    if (adapter < 0) {
+        LOG_INFO(HW_GPU, "GPU sensors: no adapter with them ({} looked at)", adapters);
+        return;
+    }
+    long long activity = 0, clock = 0, power = 0;
+    int samples = 0;
+    while (!stop.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        data = {};
+        if (query(context, adapter, &data) != 0) {
+            continue;
+        }
+        activity += data.sensors[GfxActivity].value;
+        clock += data.sensors[GfxClock].value;
+        power += data.sensors[AsicPower].value;
+        if (++samples == 10) {
+            LOG_INFO(HW_GPU,
+                     "GPU sensors (5 s): {}% busy, {} MHz, {} W, memory {} MHz, {} C, fan {} rpm",
+                     activity / samples, clock / samples, power / samples,
+                     data.sensors[MemoryClock].value, data.sensors[EdgeTemperature].value,
+                     data.sensors[FanRpm].value);
+            activity = clock = power = 0;
+            samples = 0;
+        }
+    }
+}
+} // Anonymous namespace
+
+void Start() {
+    static const bool wanted = [] {
+        const char* const value = std::getenv("EDEN_NX2_GPU_SENSORS");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (wanted) {
+        static std::jthread thread{[](std::stop_token stop) {
+            Common::SetCurrentThreadName("GpuSensors");
+            Run(stop);
+        }};
+    }
+}
+} // namespace Common::Nx2GpuSensors
+#else
+namespace Common::Nx2GpuSensors {
+void Start() {}
+} // namespace Common::Nx2GpuSensors
+#endif

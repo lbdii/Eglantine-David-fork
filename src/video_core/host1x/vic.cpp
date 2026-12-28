@@ -24,7 +24,7 @@ extern "C" {
 }
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_field.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"

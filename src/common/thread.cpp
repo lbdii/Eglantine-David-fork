@@ -956,7 +956,10 @@ void SetCurrentThreadName(const char* name) {
     pthread_setname_np(pthread_self(), name);
 #endif
 #ifdef _WIN32
-    if (std::strcmp(name, "GPUBack") == 0) {
+    // Titles without the split GPU thread never name a GPUBack thread: start the layout from the
+    // emulated cores too (EDEN_NX2_CPU_LAYOUT; the default layout only acts on X3D CPUs).
+    if (std::strcmp(name, "GPUBack") == 0 ||
+        (std::strncmp(name, "CPUCore_", 8) == 0 && std::getenv("EDEN_NX2_CPU_LAYOUT") != nullptr)) {
         Windows::StartNx2CpuLayout();
     }
 #endif

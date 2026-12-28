@@ -22,7 +22,9 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/div_ceil.h"
+#include "common/late_protect.h"
 #include "common/logging.h"
+#include "common/parallel_slices.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/device_memory.h"
@@ -184,6 +186,9 @@ DeviceMemoryManager<Traits>::DeviceMemoryManager(const DeviceMemory& device_memo
 {
     impl = std::make_unique<DeviceMemoryManagerAllocator<Traits>>();
     cached_pages = std::make_unique<CachedPages>();
+    // 256 MiB and 32 MiB of address space: read many times per draw.
+    tracked_entries.CommitAll();
+    compressed_device_addr.CommitAll();
 }
 
 template <typename Traits>
@@ -581,6 +586,14 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
             return;
         }
     }
+    constexpr size_t ParallelMin = 0x100000;
+    if (size >= ParallelMin) {
+        // Large buffers, when an area loads: slices under the limit, on several threads.
+        Common::ParallelBytes(size, [&](size_t begin, size_t bytes) {
+            ReadBlockUnsafe(address + begin, static_cast<u8*>(dest_pointer) + begin, bytes);
+        });
+        return;
+    }
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
@@ -678,6 +691,10 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
         }
     };
     size_t old_vpage = (base_vaddress >> Memory::YUZU_PAGEBITS) - 1;
+    // Pages another cache has already: whoever tracks them now relies on their protection.
+    const bool late_protection = delta > 0 && Common::LateProtect::Pending();
+    size_t shared_begin = ~size_t{};
+    size_t shared_end = 0;
     for (; page != page_end; ++page) {
         CounterAtomicType& count = cached_pages->at(page >> subentries_shift).Count(page);
         auto [asid_2, vpage] = ExtractCPUBacking(page);
@@ -702,6 +719,11 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
         // Adds or subtracts 1, as count is a unsigned 8-bit value
         count.fetch_add(static_cast<CounterType>(delta), std::memory_order_release);
 
+        if (late_protection && count.load(std::memory_order::relaxed) > 1) [[unlikely]] {
+            shared_begin = std::min(shared_begin, vpage);
+            shared_end = std::max(shared_end, vpage + 1);
+        }
+
         // Assume delta is either -1 or 1
         if (count.load(std::memory_order::relaxed) == 0) {
             if (uncache_bytes == 0) {
@@ -725,6 +747,10 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
         }
     }
     release_pending();
+    if (shared_begin < shared_end) [[unlikely]] {
+        Common::LateProtect::Settle(shared_begin << Memory::YUZU_PAGEBITS,
+                                    (shared_end - shared_begin) << Memory::YUZU_PAGEBITS);
+    }
 }
 
 template <typename Traits>

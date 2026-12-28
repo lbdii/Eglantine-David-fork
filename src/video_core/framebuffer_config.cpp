@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/framebuffer_config.h"
 
 namespace Tegra {

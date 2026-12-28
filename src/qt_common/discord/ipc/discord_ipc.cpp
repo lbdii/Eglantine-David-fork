@@ -59,6 +59,9 @@ nlohmann::json ActivityToJson(const Activity& activity) {
     }
 
     nlohmann::json result;
+    if (!activity.name.empty()) { // In place of the registered application's, where Discord allows it
+        result["name"] = activity.name;
+    }
     if (!activity.state.empty()) {
         result["state"] = activity.state;
     }

@@ -55,6 +55,29 @@ public:
 
     /// Waits for a tick to be hit on the GPU
     void Wait(u64 tick) { vk::Check(TryWait(tick)); }
+
+    /// Waits at most `timeout_ns`: whether the GPU is done with the tick.
+    [[nodiscard]] bool WaitFor(u64 tick, u64 timeout_ns) {
+        if (IsFree(tick)) {
+            return true;
+        }
+        if (!semaphore) {
+            Wait(tick);
+            return true;
+        }
+        vk::Check(TryRefresh());
+        if (IsFree(tick)) {
+            return true;
+        }
+        if (timeout_ns != 0) {
+            const VkResult result = semaphore.WaitResult(tick, timeout_ns);
+            if (result != VK_SUCCESS && result != VK_TIMEOUT) {
+                vk::Check(result);
+            }
+            vk::Check(TryRefresh());
+        }
+        return IsFree(tick);
+    }
     [[nodiscard]] VkResult TryWait(u64 tick);
 
     Nx2Sync::ImportWarmup& HostImportWarmup() {
@@ -62,6 +85,15 @@ public:
     }
 
     /// Submits the device graphics queue, updating the tick as necessary
+    /// Binds sparse memory on the graphics queue. The next submit waits for it on the host GPU, so
+    /// the caller goes on at once (the binds of Mario Kart World's terrain textures took 30 to
+    /// 150 ms, the wait for them on the CPU more than the binds). The caller holds the scheduler's
+    /// submit mutex. EDEN_NX2_SPARSE_ASYNC=0: returns once they are bound.
+    VkResult BindSparse(VkBindSparseInfo info);
+
+    /// Waits on the CPU for every sparse bind so far, before memory they replaced is freed.
+    void WaitSparse();
+
     VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
                          VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 host_tick);
 
@@ -82,6 +114,9 @@ private:
     Nx2Sync::TimelineWaits timeline_waits;
     const Device& device;             ///< Device.
     vk::Semaphore semaphore;          ///< Timeline semaphore.
+    vk::Semaphore sparse_semaphore;   ///< Timeline signalled by the sparse binds.
+    std::atomic<u64> sparse_value{};  ///< Its value once the last bind is done (submit mutex).
+    u64 sparse_waited{};              ///< The value the last submit waited for.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
     std::mutex wait_mutex;

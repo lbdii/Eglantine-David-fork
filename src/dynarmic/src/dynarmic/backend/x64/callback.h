@@ -58,9 +58,22 @@ public:
     void EmitCall(BlockOfCode& code, std::function<void(RegList)> fn) const override;
     void EmitCallWithReturnPointer(BlockOfCode& code, std::function<void(Xbyak::Reg64, RegList)> fn) const override;
 
+    /// The same function, its argument read from the JIT state (at `offset`) when it is called:
+    /// for code that several emulated cores run (Eglantine v337).
+    [[nodiscard]] ArgCallback Nx2FromState(s32 offset) const {
+        ArgCallback result = *this;
+        result.from_state = true;
+        result.state_offset = offset;
+        return result;
+    }
+
 private:
+    void EmitArgument(BlockOfCode& code, const Xbyak::Reg64& reg) const;
+
     void (*fn)();
     u64 arg;
+    s32 state_offset = 0;
+    bool from_state = false;
 };
 
 }  // namespace Dynarmic::Backend::X64

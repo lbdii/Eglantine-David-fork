@@ -70,6 +70,10 @@ public:
         return m_state.prev_thread;
     }
 
+    /// v248 diagnostics: the thread this core will switch to next (racy read).
+    KThread* Nx2HighestPriorityThread() const {
+        return m_state.highest_priority_thread;
+    }
     KThread* GetSchedulerCurrentThread() const {
         return m_current_thread.load();
     }

@@ -32,10 +32,12 @@ Id EmitUndefU1(EmitContext& ctx) {
 }
 
 Id EmitUndefU8(EmitContext& ctx) {
+    if (Sirit::ValidId(ctx.U8)) return ctx.ConstantNull(ctx.U8);
     return ctx.RejectUnsupportedInstruction();
 }
 
 Id EmitUndefU16(EmitContext& ctx) {
+    if (Sirit::ValidId(ctx.U16)) return ctx.ConstantNull(ctx.U16);
     return ctx.RejectUnsupportedInstruction();
 }
 
@@ -44,6 +46,8 @@ Id EmitUndefU32(EmitContext& ctx) {
 }
 
 Id EmitUndefU64(EmitContext& ctx) {
+    // Z-A: lowered native programs can read a 64-bit register pair before writing it.
+    if (Sirit::ValidId(ctx.U64)) return ctx.ConstantNull(ctx.U64);
     return ctx.RejectUnsupportedInstruction();
 }
 

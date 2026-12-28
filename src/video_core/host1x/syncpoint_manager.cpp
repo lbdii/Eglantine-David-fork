@@ -7,6 +7,7 @@
 // SPDX-FileCopyrightText: 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "common/nx2_sched_trace.h"
 #include "video_core/host1x/syncpoint_manager.h"
 
 namespace Tegra {
@@ -92,6 +93,10 @@ void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_var
         guest_mirror(*mirrored_id, syncpoint.load(std::memory_order_relaxed) + 1);
     }
     const u32 new_value{syncpoint.fetch_add(1, std::memory_order_acq_rel) + 1};
+    if (mirrored_id) {
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::Syncpoint, *mirrored_id,
+                                       new_value);
+    }
     auto it = action_storage.begin();
     while (it != action_storage.end()) {
         if (it->expected_value > new_value) {

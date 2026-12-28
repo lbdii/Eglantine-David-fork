@@ -8,13 +8,17 @@
 #include <set>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include "common/alignment.h"
+#include "common/div_ceil.h"
 #include "common/literals.h"
+#include "common/parallel_slices.h"
 #include "common/scratch_buffer.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/engines/sw_blitter/converter.h"
+#include "video_core/engines/sw_blitter/gob_copy.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/surface.h"
@@ -173,6 +177,86 @@ SubSurface CoveredRows(const Fermi2D::Surface& surface, u32 bytes_per_pixel, s32
     return part.offset + part.size <= surface_size ? part : whole;
 }
 
+/// v502: a copy as it is, between block linear surfaces and from the first texel of GOBs: moved GOB by GOB on
+/// several threads. Mario Kart World copies the textures of a piece of its world this way as it
+/// loads (48 MiB at a time, 92 ms texel by texel on one thread). EDEN_NX2_GOB_BLIT=0: never.
+bool CopyWholeGobs(MemoryManager& memory_manager, const Fermi2D::Surface& src,
+                   const SubSurface& src_part, const Fermi2D::Surface& dst,
+                   const SubSurface& dst_part, const Fermi2D::Config& config, u32 bytes_per_pixel) {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_GOB_BLIT");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled || src.linear != Fermi2D::MemoryLayout::BlockLinear ||
+        dst.linear != Fermi2D::MemoryLayout::BlockLinear || src.depth != 1 || dst.depth != 1 ||
+        src.block_depth != 0 || dst.block_depth != 0 || config.src_x0 < 0 || config.src_y0 < 0 ||
+        config.dst_x0 < 0 || config.dst_y0 < 0 || config.dst_x1 <= config.dst_x0 ||
+        config.dst_y1 <= config.dst_y0 || static_cast<u32>(config.src_x1) > src.width ||
+        static_cast<u32>(config.src_y1) > src.height ||
+        static_cast<u32>(config.dst_x1) > dst.width ||
+        static_cast<u32>(config.dst_y1) > dst.height) {
+        return false;
+    }
+    const u32 dst_begin = static_cast<u32>(config.dst_x0) * bytes_per_pixel;
+    const u32 dst_end = static_cast<u32>(config.dst_x1) * bytes_per_pixel;
+    const u32 src_begin = static_cast<u32>(config.src_x0) * bytes_per_pixel;
+    if (dst_begin % GOB_SIZE_X != 0 || src_begin % GOB_SIZE_X != 0 ||
+        config.dst_y0 % GOB_SIZE_Y != 0 || config.src_y0 % GOB_SIZE_Y != 0) {
+        return false;
+    }
+    // The copy may end inside GOBs. Where the surface ends there too, the rest is padding.
+    const u32 last_bytes = dst_end % GOB_SIZE_X == 0 || static_cast<u32>(config.dst_x1) == dst.width
+                               ? GOB_SIZE_X
+                               : dst_end % GOB_SIZE_X;
+    const u32 last_lines =
+        config.dst_y1 % GOB_SIZE_Y == 0 || static_cast<u32>(config.dst_y1) == dst.height
+            ? GOB_SIZE_Y
+            : static_cast<u32>(config.dst_y1) % GOB_SIZE_Y;
+    const auto stride_of = [bytes_per_pixel](const Fermi2D::Surface& surface) {
+        return Common::DivCeilLog2(surface.width * bytes_per_pixel, GOB_SIZE_X_SHIFT);
+    };
+    const GobSurface from{stride_of(src), src.block_height, src_begin / GOB_SIZE_X,
+                          src_part.origin_y / GOB_SIZE_Y};
+    const GobSurface to{stride_of(dst), dst.block_height, dst_begin / GOB_SIZE_X,
+                        dst_part.origin_y / GOB_SIZE_Y};
+    const u32 width = Common::DivCeilLog2(dst_end - dst_begin, GOB_SIZE_X_SHIFT);
+    const u32 lines = Common::DivCeilLog2(static_cast<u32>(config.dst_y1 - config.dst_y0),
+                                          GOB_SIZE_Y_SHIFT);
+    const size_t bytes = size_t{width} * lines * GOB_SIZE;
+    if (from.Offset(width - 1, lines - 1) + GOB_SIZE > src_part.size ||
+        to.Offset(width - 1, lines - 1) + GOB_SIZE > dst_part.size) {
+        return false;
+    }
+    // One pair for all 2D engines, kept between copies: getting this much memory from Windows
+    // again for each took as long as the copy.
+    static std::mutex mutex;
+    static Common::ScratchBuffer<u8> src_memory, dst_memory;
+    std::scoped_lock lock{mutex};
+    src_memory.resize_destructive(src_part.size);
+    dst_memory.resize_destructive(dst_part.size);
+    memory_manager.ReadBlock(src.Address() + src_part.offset, src_memory.data(), src_part.size);
+    if (bytes != dst_part.size || last_bytes != GOB_SIZE_X || last_lines != GOB_SIZE_Y) {
+        // Not all of what is written back is part of the copy.
+        memory_manager.ReadBlock(dst.Address() + dst_part.offset, dst_memory.data(),
+                                 dst_part.size);
+    }
+    const u32 slice = (std::max)(static_cast<u32>(256_KiB / (size_t{width} * GOB_SIZE)), 1U);
+    Common::ParallelSlices(Common::DivCeil(lines, slice), [&](size_t index) {
+        const u32 begin = static_cast<u32>(index) * slice;
+        CopyGobsPartial(dst_memory.data(), to, src_memory.data(), from, width, lines, last_bytes,
+                        last_lines, begin, (std::min)(begin + slice, lines));
+    });
+    memory_manager.WriteBlockLarge(dst.Address() + dst_part.offset, dst_memory.data(),
+                                   dst_part.size);
+    constexpr size_t Kept = 64_MiB;
+    for (auto* const buffer : {&src_memory, &dst_memory}) {
+        if (buffer->capacity() > Kept) {
+            buffer->release();
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 struct SoftwareBlitEngine::BlitEngineImpl {
@@ -252,6 +336,16 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     const size_t src_size = get_surface_size(src, src_bytes_per_pixel);
     const SubSurface src_part = CoveredRows(src, src_bytes_per_pixel, config.src_x0, config.src_y0,
                                             src_extent_x, src_extent_y, src_size);
+
+    if (src.format == dst.format && src_extent_x == dst_extent_x && src_extent_y == dst_extent_y) {
+        const size_t whole_dst = get_surface_size(dst, dst_bytes_per_pixel);
+        if (CopyWholeGobs(memory_manager, src, src_part, dst,
+                          CoveredRows(dst, dst_bytes_per_pixel, config.dst_x0, config.dst_y0,
+                                      dst_extent_x, dst_extent_y, whole_dst),
+                          config, src_bytes_per_pixel)) {
+            return true;
+        }
+    }
 
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_buffer(
         memory_manager, src.Address() + src_part.offset, src_part.size, &impl->tmp_buffer);

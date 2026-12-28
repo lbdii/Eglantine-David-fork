@@ -78,6 +78,7 @@ add_library(dynarmic STATIC
     interface/jit_creation.cpp
     interface/jit_creation.h
     interface/jit_stats.h
+    interface/nx2_jit_options.h
     interface/exclusive_monitor.h
     interface/optimization_flags.h
     ir/acc_type.h
@@ -92,6 +93,8 @@ add_library(dynarmic STATIC
     ir/opcodes.cpp
     ir/opcodes.h
     ir/opcodes.inc
+    ir/nx2_late_passes.cpp
+    ir/nx2_late_passes.h
     ir/opt_passes.cpp
     ir/opt_passes.h
     ir/terminal.h

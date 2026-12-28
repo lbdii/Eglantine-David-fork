@@ -28,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
+#include "video_core/nx2_debug_control.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
@@ -56,6 +57,7 @@ class Maxwell3D;
 } // namespace Tegra
 
 namespace Vulkan {
+class Nx2MeshArgsPass;
 
 struct FramebufferTextureInfo;
 
@@ -101,12 +103,29 @@ public:
     void DrawTexture() override;
     void Clear(u32 layer_count) override;
     void DispatchCompute() override;
+    bool Nx2DispatchComputeOn(Tegra::Engines::KeplerCompute& engine) override;
+    /// v352: dispatches skipped while their program was built, run again once it is, when the game
+    /// did not dispatch the program again itself (tables it makes once: without them the lights of
+    /// Kokiri Forest's fireflies had white rings until the next start).
+    void KeepSkippedDispatch(u64 program);
+    void ReplaySkippedDispatches();
+    struct SkippedDispatches;
+    std::unique_ptr<SkippedDispatches> skipped_dispatches;
+    bool replaying_dispatch{};
+
+    [[nodiscard]] bool Nx2LastDispatchPlain() const override {
+        return !nx2_dispatch_special;
+    }
     void ResetCounter(VideoCommon::QueryType type) override;
     void Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
                VideoCommon::QueryPropertiesFlags flags, u32 payload, u32 subreport) override;
+    void PrefetchGeometry(GPUVAddr gpu_addr, bool buffer) const noexcept override {
+        buffer_cache.PrefetchGeometry(gpu_addr, buffer);
+    }
     void BindGraphicsUniformBuffer(size_t stage, u32 index, GPUVAddr gpu_addr, u32 size) override;
     void DisableGraphicsUniformBuffer(size_t stage, u32 index) override;
     void FlushAll() override;
+    std::function<void()> FlushRegionForReader(DAddr addr, u64 size) override;
     void FlushRegion(DAddr addr, u64 size,
                      VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
     void FlushQueryResults(DAddr addr, u64 size) override;
@@ -146,6 +165,25 @@ public:
                                const Tegra::Engines::Fermi2D::Config& copy_config) override;
     bool SupportsGameDlssNetwork() const override;
     bool UsesNvidiaDlss() const override;
+    bool UsesNvidiaDlssOnly() const;
+    /// This build: DrawArrays(count, first) records turned into VkDrawIndirectCommand.
+    vk::Buffer arrays_scratch;
+    u32 arrays_scratch_slot{};
+    /// This build: an emulated mesh draw whose workgroup count is a GPU-written word.
+    struct MeshIndirectDraw {
+        VkBuffer source{};
+        VkDeviceSize source_offset{};
+        VkBuffer scratch{};
+        VkDeviceSize scratch_offset{};
+    };
+    std::optional<MeshIndirectDraw> mesh_indirect_draw;
+    void RecordNativeMeshCount(const MeshIndirectDraw& indirect);
+    std::unique_ptr<Nx2MeshArgsPass> mesh_args_pass;
+    vk::Buffer mesh_args_scratch;
+    u32 mesh_args_slot{};
+    static constexpr u32 MeshArgsSlots = 16384;
+    bool mesh_indirect_active{};
+    bool mesh_indirect_task{};
     bool CanProbeGameDlssOutput() const override {
         return true;
     }
@@ -161,6 +199,9 @@ public:
     bool AccelerateCameraMotionUpscale(const Tegra::Engines::Fermi2D::Surface& src,
                                        const Tegra::Engines::Fermi2D::Surface& dst) override;
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
+    bool Nx2InlineWriteGuest(GPUVAddr address, size_t copy_size, std::span<const u8> memory) override;
+    void Nx2InlineCaches(GPUVAddr address, size_t copy_size, std::span<const u8> memory) override;
+    void Nx2OnListEpoch(u64 epoch) override;
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                   std::span<const u8> memory) override;
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
@@ -270,12 +311,17 @@ private:
         boost::container::static_vector<VkVertexInputBindingDescription2EXT, 32> bindings;
         boost::container::static_vector<VkVertexInputAttributeDescription2EXT, 32> attributes;
     };
-    /// Builds the state from the attribute formats, vertex streams and repacked bindings (the
-    /// registers VideoCommon::VertexInputKey holds).
-    void BuildVertexInput(const Tegra::Engines::Maxwell3D::Regs& regs, u32 max_attributes,
-                          u32 max_bindings, VertexInputState& state);
+    /// Builds the state from the attribute formats, strides and divisors `key` holds.
+    void BuildVertexInput(const VideoCommon::VertexInputKey& key, VertexInputState& state);
     /// Dynamic vertex input states built before, by the registers they were built from.
     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
+    // v307: the vertex input state recorded last, the registers it came from, and the recording
+    // epoch in which it holds (nx2_vertex_input_valid: nothing replaced it since).
+    bool nx2_vertex_input_valid = false;
+    u64 nx2_vertex_input_epoch = 0;
+    const VertexInputState* nx2_vertex_input_state = nullptr;
+    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> nx2_vertex_input_words{};
+    VideoCommon::VertexInputKey nx2_vertex_input_key{};
 
     Tegra::GPU& gpu;
     Tegra::MaxwellDeviceMemoryManager& device_memory;
@@ -295,6 +341,9 @@ private:
     RenderPassCache render_pass_cache;
 
     TextureCacheRuntime texture_cache_runtime;
+    /// v307: the pages of the texture cache, the shader cache and the buffers the GPU wrote
+    /// (VideoCommon::g_inner_invalidation_filter).
+    VideoCommon::PageFilter inner_invalidation_filter;
     TextureCache texture_cache;
     BufferCacheRuntime buffer_cache_runtime;
     BufferCache buffer_cache;
@@ -303,9 +352,16 @@ private:
     PipelineCache pipeline_cache;
     Tegra::Nx2DrawPrograms last_non_writer_programs{};
     u64 last_non_writer_epoch{};
+    /// v311: programs proven lately, by their 64-bit hash.
+    struct KnownNonWriter {
+        u64 hash{};
+        u64 epoch{};
+    };
+    std::array<KnownNonWriter, 1024> known_non_writers{};
     AccelerateDMA accelerate_dma;
     FenceManager fence_manager;
     FrameDump frame_dump;
+    std::optional<VideoCore::Nx2Debug::CaptureRequest> text_capture;
 
     vk::Event wfi_event; // Only used when EGLANTINE_SYNC_FIX=0
 
@@ -442,6 +498,8 @@ private:
     u32 trace_captures{};
     u32 trace_capture_dropped{};
     u32 trace_failure_details{};
+    /// v225: the last DispatchCompute returned early (no pipeline, special pass, skipped).
+    bool nx2_dispatch_special{};
 };
 
 } // namespace Vulkan

@@ -118,7 +118,10 @@ private:
 
     std::unique_ptr<httplib::Server> http;
     std::thread http_thread;
+    std::thread bridge_thread; ///< v125: file requests in <eden dir>/bridge (BridgeLoop)
     std::atomic<bool> running{false};
+
+    void BridgeLoop();
 };
 
 /// Registers every built-in tool.

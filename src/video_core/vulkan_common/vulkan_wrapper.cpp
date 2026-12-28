@@ -7,17 +7,25 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <condition_variable>
+#include <cstdlib>
+#include <thread>
 #include <algorithm>
+#include <cstdlib>
+#include <deque>
+#include <mutex>
 #include <future>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "common/thread.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
+#include "video_core/vulkan_common/nx2_vram_plan.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan::vk {
@@ -274,7 +282,13 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkGetMemoryWin32HandleKHR);
 #endif
     X(vkGetQueryPoolResults);
+    X(vkGetDeviceFaultInfoEXT);
     X(vkGetPipelineExecutablePropertiesKHR);
+    X(vkGetPipelineKeyKHR);
+    X(vkCreatePipelineBinariesKHR);
+    X(vkDestroyPipelineBinaryKHR);
+    X(vkGetPipelineBinaryDataKHR);
+    X(vkReleaseCapturedPipelineDataKHR);
     X(vkGetPipelineExecutableStatisticsKHR);
     X(vkGetSemaphoreCounterValue);
     X(vkMapMemory);
@@ -588,13 +602,235 @@ void Image::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_IMAGE, name);
 }
 
+namespace ImageRecycler {
+namespace {
+struct Entry {
+    u64 key;
+    VkImage handle;
+    VmaAllocation allocation;
+    VmaAllocator allocator;
+    u64 bytes;
+};
+struct Pool {
+    std::mutex mutex;
+    std::deque<Entry> entries;
+    u64 bytes = 0;
+    u64 reused = 0;
+    u64 recycled = 0;
+    u64 evicted = 0;
+};
+Pool& GetPool() {
+    static Pool* const pool = new Pool; // never destroyed: images may be released at exit
+    return *pool;
+}
+// Ocarina of Time recreates render targets by the hundred in a second (JoinImages): with 1 GiB /
+// 512 the pool overflowed and each burst asked the driver for ~1.2 GB (a freeze).
+// v391: VramPlan sizes it (2.5 GiB before).
+constexpr size_t MaxEntries = 1024;
+
+/// v519: destroys large images on a thread of its own. The driver takes its time to free their
+/// memory: 37 ms for one frame's images in Mario Kart World, on the GPU back thread.
+/// EDEN_NX2_IMAGE_REAPER=0: at once.
+struct Reaper {
+    struct Dead {
+        VmaAllocator allocator;
+        VkImage handle;
+        VmaAllocation allocation;
+    };
+    static constexpr VkDeviceSize Smallest = VkDeviceSize{8} << 20;
+    std::mutex mutex;
+    std::condition_variable wake, idle;
+    std::deque<Dead> dead;
+    bool busy = false;
+
+    Reaper() {
+        std::thread([this] {
+            Common::SetCurrentThreadName("ImageReaper");
+            std::unique_lock lock{mutex};
+            for (;;) {
+                wake.wait(lock, [this] { return !dead.empty(); });
+                const Dead image = dead.front();
+                dead.pop_front();
+                busy = true;
+                lock.unlock();
+                vmaDestroyImage(image.allocator, image.handle, image.allocation);
+                lock.lock();
+                busy = false;
+                if (dead.empty()) {
+                    idle.notify_all();
+                }
+            }
+        }).detach();
+    }
+    static Reaper& Get() {
+        static Reaper* const reaper = new Reaper; // never destroyed, as the pool
+        return *reaper;
+    }
+    void Drain() {
+        std::unique_lock lock{mutex};
+        idle.wait(lock, [this] { return dead.empty() && !busy; });
+    }
+    static void Destroy(VmaAllocator allocator, VkImage handle, VmaAllocation allocation) {
+        static const bool enabled = [] {
+            const char* const value = std::getenv("EDEN_NX2_IMAGE_REAPER");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (enabled && handle != VK_NULL_HANDLE) {
+            // Without memory of its own: a sparse image, the slowest to destroy (up to 69 ms).
+            VmaAllocationInfo info{.size = Smallest};
+            if (allocation != nullptr) {
+                vmaGetAllocationInfo(allocator, allocation, &info);
+            }
+            if (info.size >= Smallest) {
+                Reaper& reaper = Get();
+                {
+                    std::scoped_lock lock{reaper.mutex};
+                    reaper.dead.push_back({allocator, handle, allocation});
+                }
+                reaper.wake.notify_one();
+                return;
+            }
+        }
+        vmaDestroyImage(allocator, handle, allocation);
+    }
+};
+
+void MaybeLog(Pool& pool) {
+    if ((pool.reused + pool.recycled) % 2048 == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Image recycling: {} images reused, {} recycled, {} evicted, {} waiting ({} MiB)",
+                 pool.reused, pool.recycled, pool.evicted, pool.entries.size(), pool.bytes >> 20);
+    }
+}
+} // namespace
+
+bool Enabled() {
+    static const bool value = [] {
+        const char* env = std::getenv("EDEN_NX2_IMAGE_RECYCLE");
+        return env == nullptr || env[0] != '0';
+    }();
+    return value;
+}
+
+u64 Key(const VkImageCreateInfo& ci) {
+    u64 h = 1469598103934665603ULL;
+    const auto mix = [&h](u64 v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h *= 1099511628211ULL;
+    };
+    for (const auto* next = static_cast<const VkBaseInStructure*>(ci.pNext); next != nullptr;
+         next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            return 0;
+        }
+        const auto& list = *reinterpret_cast<const VkImageFormatListCreateInfo*>(next);
+        mix(0xF0F0F0F0ULL + list.viewFormatCount);
+        for (u32 i = 0; i < list.viewFormatCount; ++i) {
+            mix(static_cast<u64>(list.pViewFormats[i]));
+        }
+    }
+    if (ci.sharingMode != VK_SHARING_MODE_EXCLUSIVE) {
+        return 0;
+    }
+    mix(ci.flags);
+    mix(ci.imageType);
+    mix(ci.format);
+    mix(ci.extent.width);
+    mix(ci.extent.height);
+    mix(ci.extent.depth);
+    mix(ci.mipLevels);
+    mix(ci.arrayLayers);
+    mix(ci.samples);
+    mix(ci.tiling);
+    mix(ci.usage);
+    mix(ci.initialLayout);
+    return h == 0 ? 1 : h;
+}
+
+bool Take(VmaAllocator allocator, u64 key, VkImage& handle, VmaAllocation& allocation,
+          u64& bytes) {
+    Pool& pool = GetPool();
+    std::scoped_lock lock{pool.mutex};
+    for (auto it = pool.entries.rbegin(); it != pool.entries.rend(); ++it) {
+        if (it->key == key && it->allocator == allocator) {
+            handle = it->handle;
+            allocation = it->allocation;
+            bytes = it->bytes;
+            pool.bytes -= it->bytes;
+            pool.entries.erase(std::next(it).base());
+            ++pool.reused;
+            MaybeLog(pool);
+            return true;
+        }
+    }
+    return false;
+}
+
+u64 WaitingBytes() {
+    Pool& pool = GetPool();
+    std::scoped_lock lock{pool.mutex};
+    return pool.bytes;
+}
+
+void Flush(VmaAllocator allocator) {
+    Reaper::Get().Drain();
+    Pool& pool = GetPool();
+    std::scoped_lock lock{pool.mutex};
+    for (auto it = pool.entries.begin(); it != pool.entries.end();) {
+        if (it->allocator == allocator) {
+            vmaDestroyImage(it->allocator, it->handle, it->allocation);
+            pool.bytes -= it->bytes;
+            it = pool.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+namespace {
+bool Recycle(const Entry& entry) {
+    Pool& pool = GetPool();
+    std::scoped_lock lock{pool.mutex};
+    pool.entries.push_back(entry);
+    pool.bytes += entry.bytes;
+    ++pool.recycled;
+    while (pool.bytes > (u64{VramPlan::Get().recycle_mib} << 20) || pool.entries.size() > MaxEntries) {
+        const Entry& old = pool.entries.front();
+        Reaper::Destroy(old.allocator, old.handle, old.allocation);
+        pool.bytes -= old.bytes;
+        pool.entries.pop_front();
+        ++pool.evicted;
+    }
+    MaybeLog(pool);
+    return true;
+}
+} // namespace
+} // namespace ImageRecycler
+
 void Image::Release() const noexcept {
     if (handle) {
-        vmaDestroyImage(allocator, handle, allocation);
+        if (recycle_key != 0 && allocation != nullptr &&
+            ImageRecycler::Recycle({recycle_key, handle, allocation, allocator, recycle_bytes})) {
+            return;
+        }
+        ImageRecycler::Reaper::Destroy(allocator, handle, allocation);
     }
 }
 
 Image::MemoryBlock Image::GetMemoryBlock() const noexcept {
+    if (allocation == nullptr) {
+        return {};
+    }
+    VmaAllocationInfo2 info{};
+    vmaGetAllocationInfo2(allocator, allocation, &info);
+    if (info.dedicatedMemory) {
+        return {0, info.blockSize, info.allocationInfo.size};
+    }
+    return {reinterpret_cast<u64>(info.allocationInfo.deviceMemory), info.blockSize,
+            info.allocationInfo.size};
+}
+
+Buffer::MemoryBlock Buffer::GetMemoryBlock() const noexcept {
     if (allocation == nullptr) {
         return {};
     }

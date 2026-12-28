@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "video_core/nx2_profile.h"
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <type_traits>
 
 #include "common/common_types.h"
+#include "common/logging.h"
 #include "video_core/buffer_cache/buffer_bytes_equal.h"
 #include "video_core/nx2_draw_stats.h"
 
@@ -101,6 +103,18 @@ inline void ResetUniformStreamReuse() noexcept {
     }
 }
 
+/// v150: guest bytes into the stream buffer: inline copy from the contiguous span when there is one.
+template <class DeviceMemory>
+inline void CopyUniformSource(DeviceMemory& device_memory, u64 device_addr, u8* dst, u32 size) {
+    if constexpr (requires { device_memory.GetSpan(device_addr, size); }) {
+        if (const u8* const source = device_memory.GetSpan(device_addr, size)) {
+            CopyBytes(dst, source, size);
+            return;
+        }
+    }
+    device_memory.ReadBlockUnsafe(device_addr, dst, size);
+}
+
 /// Binds the small uniform buffer at `device_addr` for (stage, cbuf `index`) through the stream
 /// buffer, reusing the slot's previous allocation when the bytes and the command buffer are the
 /// same. Returns false (nothing bound) when the buffer does not qualify, so the caller binds it
@@ -119,8 +133,9 @@ template <class Runtime, class DeviceMemory>
     const bool adaptive = AdaptiveUniformStreamEnabled();
     if (adaptive && slot.cooldown != 0) {
         --slot.cooldown;
+        Nx2Profile::Add(Nx2Profile::Counter::UniformStreamBytes, size);
         const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-        device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
+        CopyUniformSource(device_memory, device_addr, span.data(), size);
         return true;
     }
     u8* const scratch = reuse.scratch.data();
@@ -153,15 +168,17 @@ template <class Runtime, class DeviceMemory>
     if (same_tick) {
         slot.misses = 0;
         runtime.RebindStreamUniform(slot.ref, size);
+        Nx2Profile::Add(Nx2Profile::Counter::UniformStreamReused, 1);
         return true;
     }
+    Nx2Profile::Add(Nx2Profile::Counter::UniformStreamBytes, size);
     // Two failed probes: stream once per bind, then try reuse again after 32 binds.
     if (adaptive && !same_bytes && ++slot.misses == 2) {
         slot.misses = 0;
         slot.cooldown = 32;
         slot.size = 0;
         const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-        std::memcpy(span.data(), source, size);
+        CopyBytes(span.data(), source, size);
         return true;
     }
     if (same_bytes) {
@@ -169,10 +186,10 @@ template <class Runtime, class DeviceMemory>
     }
     if (direct && !same_bytes) {
         slot.size = size;
-        std::memcpy(slot.bytes.data(), source, size);
+        CopyBytes(slot.bytes.data(), source, size);
     }
     const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-    std::memcpy(span.data(), direct ? slot.bytes.data() : scratch, size);
+    CopyBytes(span.data(), direct ? slot.bytes.data() : scratch, size);
     slot.ref = runtime.LastStreamUniformRef();
     // After the allocation: the tick the stream region is tagged with is the one current now.
     slot.tick = runtime.CurrentTick();

@@ -70,6 +70,67 @@ enum class ImageFlagBits : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
+/// Flags with which TextureCache::PrepareImage has something to do before the image is sampled.
+constexpr u32 IMAGE_SAMPLING_WORK{static_cast<u32>(ImageFlagBits::CpuModified) |
+                                  static_cast<u32>(ImageFlagBits::Alias) |
+                                  static_cast<u32>(ImageFlagBits::SparseTilesUnmapped)};
+
+/// v308: an image's flags. Setting one of IMAGE_SAMPLING_WORK also clears the image's mark
+/// (TextureCache::SampledMarks), which draws check instead of the image itself.
+class ImageFlags {
+public:
+    constexpr ImageFlags(ImageFlagBits bits_) noexcept : bits{bits_} {}
+
+    constexpr operator ImageFlagBits() const noexcept {
+        return bits;
+    }
+    constexpr explicit operator u32() const noexcept {
+        return static_cast<u32>(bits);
+    }
+
+    ImageFlags& operator=(ImageFlagBits value) noexcept {
+        bits = value;
+        ClearMarkFor(value);
+        return *this;
+    }
+    ImageFlags& operator|=(ImageFlagBits value) noexcept {
+        bits |= value;
+        ClearMarkFor(value);
+        return *this;
+    }
+    ImageFlags& operator&=(ImageFlagBits value) noexcept {
+        if ((static_cast<u32>(bits & ~value) & static_cast<u32>(ImageFlagBits::GpuModified)) != 0) {
+            // The next draw into it has to set it again (TextureCache::TargetsStillPrepared).
+            ClearMark();
+        }
+        bits &= value;
+        return *this;
+    }
+
+    void LinkMark(u32* mark_) noexcept {
+        mark = mark_;
+        ClearMark();
+    }
+    [[nodiscard]] const u32* Mark() const noexcept {
+        return mark;
+    }
+    void ClearMark() noexcept {
+        if (mark != nullptr) {
+            *mark = 0;
+        }
+    }
+
+private:
+    void ClearMarkFor(ImageFlagBits value) noexcept {
+        if ((static_cast<u32>(value) & IMAGE_SAMPLING_WORK) != 0) {
+            ClearMark();
+        }
+    }
+
+    ImageFlagBits bits;
+    u32* mark{};
+};
+
 struct ImageViewInfo;
 
 struct AliasedImage {
@@ -128,7 +189,7 @@ struct ImageBase {
 
     size_t channel = 0;
 
-    ImageFlagBits flags = ImageFlagBits::CpuModified;
+    ImageFlags flags = ImageFlagBits::CpuModified;
 
     GPUVAddr gpu_addr = 0;
     VAddr cpu_addr = 0;
@@ -152,8 +213,18 @@ struct ImageBase {
     boost::container::small_vector<SubresourceBase, 16> slice_subresources;
 
     std::vector<AliasedImage> aliased_images;
+    /// Where the cache stood when no alias was found newer (TextureCache::SynchronizeAliases).
+    u64 aliases_checked_tick = ~u64{0};
+    u64 aliases_checked_serial = ~u64{0};
     std::vector<ImageId> overlapping_images;
     ImageMapId map_view_id{};
+
+    /// v260: a plain render target the collector may park (TextureCache::ParkImage) and the flags
+    /// its constructor gave it, for when it comes back at another address.
+    bool nx2_parkable = false;
+    bool nx2_unwatched{}; ///< Tracked without counting its pages (TrackImage)
+    u32 nx2_transient_index = ~0U; ///< In TextureCache::nx2_transients while registered.
+    ImageFlagBits nx2_initial_flags = ImageFlagBits::CpuModified;
 };
 
 struct ImageMapView {

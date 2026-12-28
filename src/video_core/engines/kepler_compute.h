@@ -45,6 +45,8 @@ class RasterizerInterface;
 }
 
 namespace Tegra::Engines {
+/// Diagnostics (EDEN_NX2_CMACRO_TRACE): the next compute macro call takes GPU-written words.
+inline std::atomic<bool> g_cmacro_gpu_list{};
 
 /// Draws left to trace after an upscale fallback (debug aid).
 extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
@@ -263,9 +265,20 @@ public:
     void CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount,
                          u32 methods_pending) override;
 
+    /// v352: what a dispatch reads of the engine, to run it again later. Swaps, so the second call
+    /// restores.
+    struct SavedDispatch;
+    [[nodiscard]] std::shared_ptr<SavedDispatch> SaveDispatch() const;
+    void SwapDispatch(SavedDispatch& saved);
+
     std::optional<GPUVAddr> GetIndirectComputeAddress() const {
         return indirect_compute;
     }
+    /// Split front, at a fresh 3-word macro call whose parameters GPU work wrote: when the macro
+    /// is NVN's indirect dispatch (it only copies them to the inline QMD's grid and launches it),
+    /// the host GPU reads the grid from `address` instead and the front doesn't wait for the
+    /// words (EDEN_NX2_INDIRECT_DISPATCH, Mario Kart World).
+    bool FrontTakeIndirectGrid(u32 method, GPUVAddr address);
 
     bool IsNativeMode() const {
         return native_mode;
@@ -281,6 +294,20 @@ public:
     bool IsDlssDispatch() const {
         return native_mode && dlss_chain.active;
     }
+
+    /// v225 (render thread mode 3): this channel's compute twin. A dispatch of a program that
+    /// already went the plain way twice is posted to the render thread with a snapshot of what
+    /// the dispatch reads, instead of the back waiting for the render thread and dispatching.
+    bool qmd_sched_trace{}; ///< native_qmd.trace feeds the scheduler trace
+    KeplerCompute* nx2_render_twin{};
+    VideoCore::RasterizerInterface* nx2_render_rasterizer{};
+    /// Posts the current dispatch when its program qualifies. True when posted.
+    bool Nx2TryPostDispatch() {
+        return nx2_render_twin != nullptr && Nx2PostDispatch();
+    }
+    [[gnu::noinline]] bool Nx2PostDispatch(); ///< 13 KiB of snapshot on the stack
+    /// After a dispatch run on the back: counts plain runs of the program toward posting.
+    void Nx2NoteSyncDispatch(bool plain);
     /// Whether the matrix multiplies (tensor-core instructions) of the program being dispatched
     /// are emulated: in a game DLSS evaluation when the game's own network may draw, and always
     /// for Donkey Kong Bananza and Ocarina of Time.
@@ -314,12 +341,23 @@ private:
     /// After sending it: the memory it writes, for the front's reads.
     void FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     std::unique_ptr<FrontState> front;
+    /// Back: the grid address the next inline QMD dispatch reads (FrontTakeIndirectGrid).
+    std::optional<GPUVAddr> pending_indirect_grid;
     bool front_macros{}; ///< The front owns the macro code and bindings (the back skips them)
 
     bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor);
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
     bool RememberDlssMotionVectors();
+    /// Pokemon Z-A's network preprocess pass: its jitter, motion vector scale and motion vectors.
+    void RememberZaDlss();
+    std::optional<Texture::TICEntry> za_motion_vectors;
+    std::optional<Texture::TICEntry> za_depth;
+    std::array<f32, 2> za_jitter{};
+    std::array<f32, 2> za_motion_scale{};
+    u32 za_render_w{};
+    u32 za_render_h{};
+    bool za_dlss_seen{};
     bool IsDlssOutputPass();
     bool FinishDlssEvaluation();
     void CheckDlssNetwork();
@@ -437,7 +475,9 @@ private:
     void ConsumeSinkImpl(Core::System& system) override;
 
     /// Retrieves information about a specific TIC entry from the TIC buffer.
+public:
     Texture::TICEntry GetTICEntry(u32 tic_index) const;
+private:
 
     /// Retrieves information about a specific TSC entry from the TSC buffer.
     Texture::TSCEntry GetTSCEntry(u32 tsc_index) const;

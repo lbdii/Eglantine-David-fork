@@ -277,6 +277,8 @@ public:
     }
 
     void SetState(KernelCore& kernel, ThreadState state);
+    /// v178 (EDEN_NX2_WAKE_STATS=1): when the thread last became runnable after a wait (ns).
+    u64 nx2_ready_ns{};
 
     StepState GetStepState() const {
         return m_step_state;
@@ -365,6 +367,15 @@ public:
     Result SetActivity(KernelCore& kernel, Svc::ThreadActivity activity);
 
     Result Sleep(KernelCore& kernel, s64 timeout);
+
+    /// EDEN_NX2_YIELD_COALESCE: host time of this thread's last yield and the yields skipped
+    /// since the last one that went through the scheduler.
+    u64 nx2_last_yield_ns{};
+    u32 nx2_yield_skips{};
+    bool nx2_yield_real{}; ///< The JIT callback already chose the real yield for this call
+    s32 nx2_present_priority{}; ///< The presentation thread's own priority, once found
+    s32 nx2_present_boost{};
+    u32 nx2_boost_svcs{};  ///< EDEN_NX2_OOT_MAIN_BOOST: SVCs seen before the name check
 
     s64 GetYieldScheduleCount() const {
         return m_schedule_count;

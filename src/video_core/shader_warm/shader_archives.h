@@ -48,6 +48,14 @@ struct ShaderRecord {
     ProgramStage stage{};
     std::span<const u8> code;
     std::span<const u8> control;
+    /// Programs of one variation (bound together by the game) have the same number, unique within
+    /// a WalkArchive call; NoGroup when the container doesn't say which go together.
+    u32 group{NoGroup};
+
+    /// Compute: the compiler's own constants (jump tables), which follow the code.
+    std::span<const u8> constants{};
+
+    static constexpr u32 NoGroup = ~u32{0};
 };
 
 /// The game's Zstandard dictionaries (Pack/ZsDic.pack.zs), by dictionary ID.
@@ -69,6 +77,17 @@ public:
 private:
     std::unordered_map<u32, ZSTD_DDict_s*> dictionaries;
 };
+
+/// One pack of the Trinity engine's data.trpfs (Pokémon Legends: Z-A, Scarlet and Violet).
+struct TrinityPack {
+    std::string name; ///< "arc/....trpak", the '/' of the paths inside left out
+    u64 offset{};     ///< In data.trpfs
+    u64 size{};
+};
+/// The packs that may hold shaders. `descriptor` is data.trpfd whole, `index` the end of
+/// data.trpfs from the offset at its byte 8. Throws ArchiveError.
+std::vector<TrinityPack> ListTrinityPacks(std::span<const u8> descriptor,
+                                          std::span<const u8> index);
 
 /// What the precache builder does with a RomFS file.
 enum class GameFileKind : u8 {

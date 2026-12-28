@@ -22,6 +22,10 @@ inline constexpr u64 HyruleWarriorsProgramId = 0x04003F40232DE000ULL;
 inline constexpr u64 DonkeyKongBananzaProgramId = 0x040074A01BF12000ULL;
 inline constexpr u64 SplatoonRaidersProgramId = 0x0400380020056000ULL;
 inline constexpr u64 YoshiProgramId = 0x0400245021D2C000ULL;
+// Pokemon Legends: Z-A - Nintendo Switch 2 Edition (Z-A build of Eglantine)
+inline constexpr u64 PokemonZAProgramId = 0x0400F43008C44000ULL;
+inline constexpr u64 PokemonZAUpdateProgramId = 0x0400F43008C44001ULL;
+[[nodiscard]] constexpr bool IsPokemonZA(u64 id) noexcept { return (id & ~0xFFFULL) == PokemonZAProgramId; }
 inline constexpr u64 StarFoxProgramId = 0x0400E88025B1A000ULL;
 inline constexpr u64 SwitchSportsResortProgramId = 0x0400000000000849ULL;
 inline constexpr u64 XenobladeChronicles2ProgramId = 0x0400E95004038001ULL;

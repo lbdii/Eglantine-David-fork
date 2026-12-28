@@ -9,14 +9,19 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
+#include "common/deferred_work.h"
 #include "common/common_types.h"
 #include "common/multi_level_page_table.h"
 #include "common/range_map.h"
@@ -74,10 +79,96 @@ public:
 
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) const;
 
+    /// v307: what GpuToCpuAddress returns, NoDevice instead of nothing: two loads from the page
+    /// tables, small enough to be inlined where every binding of every draw is translated.
+    static constexpr DAddr NoDevice = ~DAddr{0};
+    [[nodiscard]] DAddr Translate(GPUVAddr gpu_addr) const noexcept {
+        if (gpu_addr >= address_space_size) [[unlikely]] {
+            return NoDevice;
+        }
+        const std::size_t big_page = gpu_addr >> big_page_bits;
+        const auto big_entry =
+            static_cast<EntryType>((big_entries[big_page / 32] >> (2 * (big_page % 32))) & 3);
+        DAddr device;
+        if (big_entry == EntryType::Mapped) [[likely]] {
+            device = (DAddr{big_page_table_dev[big_page]} << cpu_page_bits) +
+                     (gpu_addr & big_page_mask);
+        } else {
+            const std::size_t page = gpu_addr >> page_bits;
+            const auto entry =
+                static_cast<EntryType>((entries[page / 32] >> (2 * (page % 32))) & 3);
+            if (entry != EntryType::Mapped) {
+                return NoDevice;
+            }
+            device = (DAddr{page_table[page]} << cpu_page_bits) + (gpu_addr & page_mask);
+        }
+        return (device >> MaxwellDeviceMemoryManager::AS_BITS) == 0 ? device : NoDevice;
+    }
+
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr, std::size_t size) const;
+
+    /// v311: brings in what Translate(gpu_addr) reads, whichever page size it is.
+    void PrefetchTranslation(GPUVAddr gpu_addr) const noexcept {
+        if (gpu_addr >= address_space_size) {
+            return;
+        }
+        const std::size_t big_page = gpu_addr >> big_page_bits;
+        const std::size_t page = gpu_addr >> page_bits;
+        __builtin_prefetch(&big_entries[big_page / 32]);
+        __builtin_prefetch(&big_page_table_dev[big_page]);
+        __builtin_prefetch(&entries[page / 32]);
+        __builtin_prefetch(&page_table[page]);
+    }
+
+    /// Then what the device address, returned or NoDevice, is found in host memory with.
+    [[nodiscard]] DAddr PrefetchPointer(GPUVAddr gpu_addr) const noexcept {
+        const DAddr device = Translate(gpu_addr);
+        if (device != NoDevice) {
+            __builtin_prefetch(memory.PointerEntry(device));
+        }
+        return device;
+    }
+
+    /// Then the data itself, up to the end of its page.
+    void PrefetchData(DAddr device, u32 size) const noexcept {
+        if (const u8* const source = memory.GetPointer<u8>(device)) {
+            const u32 page_left = static_cast<u32>(page_size - (device & page_mask));
+            const u32 bytes = (std::min)(size, page_left);
+            for (u32 offset = 0; offset < bytes; offset += 64) {
+                __builtin_prefetch(source + offset);
+            }
+        }
+    }
 
     template <typename T>
     [[nodiscard]] T Read(GPUVAddr addr) const;
+
+    /// v352: 4 KiB pages as they were earlier, read instead of guest memory by one thread while a
+    /// dispatch skipped then runs again (RasterizerVulkan::ReplaySkippedDispatches).
+    struct PageOverlay {
+        std::vector<std::pair<GPUVAddr, std::unique_ptr<std::array<u8, 0x1000>>>> pages;
+        std::thread::id thread;
+
+        [[nodiscard]] u8* Find(GPUVAddr addr) const {
+            for (const auto& [page, bytes] : pages) {
+                if (page == (addr & ~GPUVAddr{0xfff})) {
+                    return bytes->data() + (addr & 0xfff);
+                }
+            }
+            return nullptr;
+        }
+    };
+    void SetPageOverlay(const PageOverlay* overlay) {
+        page_overlay.store(overlay, std::memory_order_release);
+    }
+    /// The overlay's bytes for the address, null without one (or on another thread).
+    [[nodiscard]] u8* OverlayPointer(GPUVAddr addr) const {
+        const PageOverlay* const overlay = page_overlay.load(std::memory_order_relaxed);
+        if (overlay == nullptr) [[likely]] {
+            return nullptr;
+        }
+        return overlay->thread == std::this_thread::get_id() ? overlay->Find(addr) : nullptr;
+    }
 
     /// One 4 KiB page's host pointer for repeated small reads (ReadU32). Valid only while the
     /// mappings cannot change, e.g. within one draw's setup on the GPU thread.
@@ -129,7 +220,14 @@ public:
      * being flushed.
      */
     void ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size) const;
+
+    using HostPiece = Common::DeferredWork::Piece;
+    /// Where [gpu_addr, gpu_addr + size) is in host memory now, in order. The pointers stay valid
+    /// (guest memory is never given back while a title runs). False for what needs ReadBlock.
+    bool HostPieces(GPUVAddr gpu_addr, std::size_t size, std::vector<HostPiece>& pieces) const;
     void WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+    /// WriteBlock for megabytes: the bytes are copied by several threads.
+    void WriteBlockLarge(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
 
     /// Reads `count` consecutive words as Read<u32> would (Switch 2 syncpoint shim included),
     /// without a translation per word.
@@ -213,12 +311,20 @@ public:
     /// GetMemoryLayoutSize from the kind map under its lock (the answer with Nx2Perf off).
     size_t GetMemoryLayoutSizeUncached(GPUVAddr gpu_addr) const;
 
-    void FlushCaching();
+    /// Hands the caches the ranges the GPU's cached writes left behind (WriteBlockCached...).
+    void FlushCaching() {
+        // v307: most draws' constant buffer writes leave none (WriteCachedShort).
+        if (accumulator.Empty() && device_invalidations.empty() && !Nx2AccumLocking()) [[likely]] {
+            return;
+        }
+        FlushCachingSlow();
+    }
 
     /// Leaves the caches' invalidation of a range already written for the next FlushCaching
     /// (before every draw, dispatch, clear and copy), merged with neighbouring ranges.
     void AccumulateInvalidation(GPUVAddr gpu_addr, std::size_t size) {
         NoteDeferredCodeWrite(gpu_addr, size);
+        Nx2AccumLock lock{accum_lock};
         accumulator.Add(gpu_addr, size);
     }
     /// Nx2Perf MacroReadWriterSet: an invalidation left for FlushCaching reaches proven code.
@@ -228,6 +334,12 @@ public:
     u8* GetSpan(const GPUVAddr src_addr, const std::size_t size);
 
 private:
+    std::atomic<const PageOverlay*> page_overlay{};
+    void FlushCachingSlow();
+    /// v307: WriteBlockCached within one 4 KiB page of plain memory. False: not such a write,
+    /// nothing done.
+    bool WriteCachedShort(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+
     template <typename FuncMapped, typename FuncReserved, typename FuncUnmapped>
     inline void MemoryOperation(GPUVAddr gpu_src_addr, std::size_t size, bool is_big_page, FuncMapped&& func_mapped, FuncReserved&& func_reserved, FuncUnmapped&& func_unmapped) const;
 
@@ -245,12 +357,8 @@ private:
 
     /// The segments GetSubmappedRangeImpl walks to, from the snapshot's runs: each run is one
     /// segment, clipped to the range. Returns false if Bounds opt is off or out of range.
-    template <bool is_gpu_address>
-    bool SubmappedRangeFromRuns(
-        GPUVAddr gpu_addr, std::size_t size,
-        boost::container::small_vector<
-            std::pair<std::conditional_t<is_gpu_address, GPUVAddr, DAddr>, std::size_t>, 32>&
-            result) const;
+    template <bool is_gpu_address, typename Result>
+    bool SubmappedRangeFromRuns(GPUVAddr gpu_addr, std::size_t size, Result& result) const;
 
     /// Rebuilds the runs through the big pages a page table operation touched.
     void UpdateContinuousRuns(GPUVAddr gpu_addr, size_t size);
@@ -270,10 +378,8 @@ private:
     inline bool IsBigPageContinuous(size_t big_page_index) const;
     inline void SetBigPageContinuous(size_t big_page_index, bool value);
 
-    template <bool is_gpu_address>
-    void GetSubmappedRangeImpl(
-        GPUVAddr gpu_addr, std::size_t size,
-        boost::container::small_vector<std::pair<std::conditional_t<is_gpu_address, GPUVAddr, DAddr>, std::size_t>, 32>& result) const;
+    template <bool is_gpu_address, typename Result>
+    void GetSubmappedRangeImpl(GPUVAddr gpu_addr, std::size_t size, Result& result) const;
 
     std::atomic<GPUVAddr> native_syncpoint_shim{};
     Core::System& system;
@@ -316,7 +422,9 @@ private:
 
     std::vector<u64> big_page_continuous;
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash{};
-    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
+    // v307: a plain vector: FlushCaching hands it over and takes its storage back (swapping
+    // small_vectors copied 32 elements and allocated, with every draw).
+    std::vector<std::pair<DAddr, std::size_t>> page_stash2{};
 
     bool native_tiling{};
     mutable std::mutex guard;
@@ -337,7 +445,39 @@ private:
     static constexpr size_t continuous_bits = 64;
 
     const size_t unique_identifier;
+    /// v203: the back (writes) and the render thread (FlushCaching) share the accumulator in
+    /// render-thread mode 3; an uncontended spin lock costs a few ns.
+    /// v228: only in mode 3 (it cost ~0.7% of the back in mode 0, where one thread owns it).
+    static bool Nx2AccumLocking() {
+        static const bool locking = [] {
+            const char* value = std::getenv("EDEN_NX2_RENDER_THREAD");
+            return value != nullptr && value[0] == '3';
+        }();
+        return locking;
+    }
+    struct Nx2AccumLock {
+        explicit Nx2AccumLock(std::atomic_flag& f_) : f{f_}, active{Nx2AccumLocking()} {
+            if (!active) [[likely]] {
+                return;
+            }
+            while (f.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+        ~Nx2AccumLock() {
+            if (active) {
+                f.clear(std::memory_order_release);
+            }
+        }
+        std::atomic_flag& f;
+        bool active;
+    };
+    mutable std::atomic_flag accum_lock{};
     VideoCommon::InvalidationAccumulator accumulator;
+    /// What WriteCachedShort left for FlushCaching: device ranges.
+    std::vector<std::pair<DAddr, std::size_t>> device_invalidations;
 
     static std::atomic<size_t> unique_identifier_generator;
 

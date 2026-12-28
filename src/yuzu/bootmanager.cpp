@@ -834,8 +834,10 @@ void GRenderWindow::CaptureScreenshot(const QString& screenshot_path) {
             if (screenshot_image.mirrored(false, invert_y).save(screenshot_path)) {
 #endif
                 LOG_INFO(Frontend, "Screenshot saved to \"{}\"", std_screenshot_path);
+                emit ScreenshotSaved(screenshot_path);
             } else {
                 LOG_ERROR(Frontend, "Failed to save screenshot to \"{}\"", std_screenshot_path);
+                emit ScreenshotSaved({});
             }
         },
         layout);

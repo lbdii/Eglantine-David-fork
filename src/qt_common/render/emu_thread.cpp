@@ -49,12 +49,24 @@ void EmuThread::run() {
                 emit LoadProgress(stage, value, total);
             });
     }
-    emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
+    const bool precompile = VideoCommon::ShaderWarm::CurrentPrecompile().mode.load() !=
+                            VideoCommon::ShaderWarm::PrecompileMode::None;
+    if (!precompile) {
+        emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
+    }
 
     gpu.ReleaseContext();
     gpu.Start();
 
     QtCommon::system->GetCpuManager().OnGpuReady();
+    if (precompile && !stop_token.stop_requested()) {
+        // Only the shaders were asked for. The system services can't be closed before they
+        // started (that never ended, or crashed), so the game starts behind the loading screen
+        // and the window closes it at once, like any game.
+        QtCommon::system->Run();
+        std::this_thread::sleep_for(std::chrono::milliseconds{1500});
+        emit PrecompileFinished();
+    }
 
     if (QtCommon::system->DebuggerEnabled()) {
         QtCommon::system->InitializeDebugger();

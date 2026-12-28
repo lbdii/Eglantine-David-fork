@@ -132,6 +132,8 @@ add_library(video_core STATIC
     buffer_cache/raw_global_table.h
     gpu_timestamp.h
     gpu_split.cpp
+    nx2_render_queue.cpp
+    nx2_render_queue.h
     gpu_split.h
     gpu_thread.cpp
     gpu_thread.h
@@ -187,6 +189,8 @@ add_library(video_core STATIC
     nx2_timeline.cpp
     nx2_timeline.h
     nx2_perf.cpp
+    nx2_frame_shadow.cpp
+    nx2_frame_shadow.h
     nx2_perf.h
     ocarina_upscale.h
     present.h
@@ -350,6 +354,8 @@ add_library(video_core STATIC
     renderer_vulkan/renderer_vulkan.cpp
     renderer_vulkan/vk_bindless_table.cpp
     renderer_vulkan/vk_bindless_table.h
+    renderer_vulkan/vk_sampled_textures.cpp
+    renderer_vulkan/vk_sampled_textures.h
     renderer_vulkan/vk_blit_screen.cpp
     renderer_vulkan/vk_blit_screen.h
     renderer_vulkan/vk_buffer_cache_base.cpp
@@ -361,6 +367,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_compute_pass.h
     renderer_vulkan/vk_fsr3_upscaler.cpp
     renderer_vulkan/vk_fsr3_upscaler.h
+    renderer_vulkan/vk_ffx_upscaler.cpp
+    renderer_vulkan/vk_ffx_upscaler.h
     renderer_vulkan/vk_dlss_network_probe.cpp
     renderer_vulkan/vk_dlss_network_probe.h
     renderer_vulkan/vk_camera_motion_pass.cpp
@@ -386,6 +394,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_master_semaphore.cpp
     renderer_vulkan/vk_master_semaphore_init.cpp
     renderer_vulkan/vk_master_semaphore.h
+    renderer_vulkan/vk_part_cache.cpp
+    renderer_vulkan/vk_part_cache.h
     renderer_vulkan/vk_pipeline_cache.cpp
     renderer_vulkan/vk_pipeline_cache.h
     renderer_vulkan/vk_pipeline_library.cpp
@@ -416,6 +426,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_swapchain_legacy.cpp
     renderer_vulkan/vk_swapchain_present.cpp
     renderer_vulkan/vk_swapchain.h
+    renderer_vulkan/vk_target_ahead.cpp
+    renderer_vulkan/vk_target_ahead.h
     renderer_vulkan/vk_texture_cache.cpp
     renderer_vulkan/vk_texture_cache.h
     renderer_vulkan/vk_texture_cache_base.cpp
@@ -425,6 +437,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_update_descriptor.h
     vulkan_common/vulkan_debug_callback.cpp
     vulkan_common/vulkan_debug_callback.h
+    vulkan_common/nx2_vram_stash.cpp
+    vulkan_common/nx2_vram_stash.h
     vulkan_common/vulkan_device.cpp
     vulkan_common/vulkan_device.h
     vulkan_common/vulkan_instance.cpp
@@ -454,6 +468,9 @@ add_library(video_core STATIC
     shader_handle_program.h
     shader_notify.cpp
     shader_notify.h
+    shader_warm/oodle.cpp
+    shader_warm/oodle.h
+    shader_warm/ooz.inc
     shader_warm/shader_archives.cpp
     shader_warm/shader_archives.h
     shader_warm/shader_warm_builder.cpp
@@ -778,3 +795,5 @@ if (ENABLE_NVIDIA_DLSS)
 endif()
 
 create_target_directory_groups(video_core)
+target_compile_options(video_core PRIVATE -gline-tables-only -march=x86-64-v3 -mtune=alderlake -flto=thin -fprofile-use=/home/claude/xbuild/vc.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+target_link_options(video_core INTERFACE -Wl,--thinlto-cache-dir=/home/claude/xbuild/ltocache -Wl,--thinlto-jobs=2 -Wl,-mllvm,-mcpu=alderlake)

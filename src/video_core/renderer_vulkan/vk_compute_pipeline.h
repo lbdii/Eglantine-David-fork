@@ -122,6 +122,7 @@ private:
     DescriptorBufferRing& descriptor_buffer_ring;
     Shader::Info info;
     u64 shader_hash{};
+    u64 file_key{}; ///< Names its SPIR-V and layout, for PartCacheFile
     u32 num_descriptor_entries{};
     bool has_image_resources{false};
     bool has_rescaling_push_constants{false};

@@ -64,7 +64,12 @@ private:
     void CreateStandIns(MemoryAllocator& memory_allocator);
     void CreateSet();
     void PrepareStandIn();
-    void Resolve(TextureCache& texture_cache);
+    /// Looks up the views of `retries`, or of all entries without a valid one, and the samplers.
+    void Resolve(TextureCache& texture_cache, bool all, bool samplers);
+    /// Adds a few entries without a view to `retries`.
+    void PickRetries();
+    /// Whether a view of the table was erased since the last call.
+    [[nodiscard]] bool LostView(TextureCache& texture_cache);
     [[nodiscard]] bool StillValid(TextureCache& texture_cache, u32 id,
                                   VideoCommon::ImageViewId view_id) const;
 
@@ -90,6 +95,7 @@ private:
     std::vector<u32> previous_texture_ids;
     std::vector<u32> previous_sampler_ids;
     std::vector<u64> texture_keys; ///< Header hash of each of texture_ids.
+    std::vector<GPUVAddr> texture_addresses; ///< Where each of them points.
     /// Per id: the header hash its entry was resolved from (0: not resolved) and the view it
     /// resolved to (none: the stand-in).
     struct Resolved {
@@ -99,9 +105,12 @@ private:
     std::vector<Resolved> resolved_entries;
     /// Index into texture_ids where the next frame's retries of stand-in entries start.
     size_t retry_cursor{};
+    std::vector<size_t> retries;  ///< Indices into texture_ids of entries to look up again
+    std::vector<u64> table_views; ///< One bit per view id the entries hold (or held)
 
     u64 scanned_frame{~0ULL};
-    u64 resolved_generation{~0ULL};
+    u64 resolved_erased_views{~0ULL}; ///< TextureCache::ErasedViews() at the last LostView
+    bool entries_changed{true};       ///< A scan found other headers or samplers since then
     bool warned_linked{};
     u32 scanned_frames{};
     std::chrono::steady_clock::duration sync_time{};

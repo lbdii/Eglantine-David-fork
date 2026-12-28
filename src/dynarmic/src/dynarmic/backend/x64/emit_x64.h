@@ -78,7 +78,10 @@ class EmitX64 {
 public:
     struct BlockDescriptor {
         CodePtr entrypoint;  // Entrypoint of emitted code
-        size_t size;         // Length in bytes of emitted code
+        u32 size;            // Length in bytes of emitted code
+        /// Eglantine v345: compiled ahead, in cold code; Nx2Code::Promote compiles it again among
+        /// the code that runs when it is used.
+        bool ahead = false;
     };
     static_assert(sizeof(BlockDescriptor) == 16);
 
@@ -87,6 +90,8 @@ public:
 
     /// Looks up an emitted host block in the cache.
     std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor) const;
+    /// The same, to change it.
+    [[nodiscard]] BlockDescriptor* Nx2FindBlock(IR::LocationDescriptor descriptor);
 
     /// Empties the entire cache.
     virtual void ClearCache();
@@ -110,6 +115,7 @@ public:
     void EmitAddCycles(size_t cycles);
     Xbyak::Label EmitCond(IR::Cond cond);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
+    virtual void PushReturn(EmitContext& ctx, IR::Inst* inst); ///< EmitPushRSB
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
 
 #ifndef NDEBUG
@@ -126,7 +132,38 @@ public:
     struct PatchInformation {
         std::array<u32, 2> first{};
         std::unique_ptr<std::vector<u32>> rest;
+        /// Compact links: offset of the cold code that leaves for the dispatcher with this block's
+        /// address as PC, 0 until something needs it.
+        u32 exit_stub = 0;
     };
+    /// Eglantine v304, compact links: the patched places are the 32-bit displacements of plain
+    /// jumps (Jmp) and of the return address of a call (MovRcx, a lea), rewritten in place.
+    [[nodiscard]] bool Nx2Compact() const noexcept {
+        return nx2_compact;
+    }
+    /// The exit of `target_desc` in cold code (created when needed).
+    virtual CodePtr Nx2ExitStub(const IR::LocationDescriptor& target_desc) = 0;
+    /// Emits a jump (cc < 0) or conditional jump (x86 condition code) to a block.
+    void Nx2EmitLink(int cc, const IR::LocationDescriptor& target_desc);
+    /// A jump to the exit stub of a block.
+    void Nx2EmitExit(const IR::LocationDescriptor& target_desc);
+    /// The displacement of a jump to an exit stub, which has to wait when the stub does not exist
+    /// and would go to where the jump is being written (cold code).
+    void Nx2EmitExitRel32(const IR::LocationDescriptor& target_desc);
+    /// After a block in cold code: the stubs its jumps wait for.
+    void Nx2EmitMissingExits();
+    std::vector<std::pair<size_t, IR::LocationDescriptor>> nx2_missing_exits;
+    void Nx2WriteRel32(size_t offset, CodePtr target);
+    /// Before an instruction whose 32-bit displacement (after `opcode_size` bytes) is one of those
+    /// places: keeps the displacement within a cache line, so that one store changes it while
+    /// other emulated cores run the same code.
+    void Nx2AlignRel32(size_t opcode_size);
+    bool nx2_compact = false;
+    /// The block being emitted is compiled ahead (BlockDescriptor::ahead).
+    bool nx2_ahead = false;
+    [[nodiscard]] virtual bool Nx2SupportsCompact() const noexcept {
+        return false;
+    }
     /// Records that the code about to be emitted at the current position is a patch of `kind`.
     void AddPatchLocation(const IR::LocationDescriptor& target_desc, PatchKind kind);
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);

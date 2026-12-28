@@ -7,6 +7,12 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <mutex>
+#include <unordered_map>
+#ifdef _WIN32
+#include "common/nx2_like_ocarina.h"
+#include "common/windows/cpu_layout.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -24,15 +30,18 @@
 
 #include <fmt/format.h>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
 #include <ranges>
 #include "common/settings.h"
+#include "common/game_ids.h"
 #include "common/settings_enums.h"
 #include "shader_recompiler/bindless_table.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
+#include "video_core/vulkan_common/nx2_vram_plan.h"
+#include "video_core/vulkan_common/nx2_vram_stash.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -497,7 +506,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 
     SetupFamilies(surface);
-    const auto queue_cis = GetDeviceQueueCreateInfos();
+    auto queue_cis = GetDeviceQueueCreateInfos();
 
     // GetSuitability has already configured the linked list of features for us.
     // Reuse it here.
@@ -813,7 +822,41 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     if (host_float16_supported) {
         features.shader_float16_int8.shaderFloat16 = VK_TRUE;
     }
-    logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+    // v355: EDEN_NX2_QUEUE_PRIORITY=1 asks for a queue ahead of the other programs': a video in a
+    // browser took frames from the game though the GPU waits a third of the time for our commands.
+    static const VkDeviceQueueGlobalPriorityCreateInfoKHR high_priority{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+        .pNext = nullptr,
+        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+    };
+    const char* const wants_priority = std::getenv("EDEN_NX2_QUEUE_PRIORITY");
+    const char* const priority_extension =
+        supported_extensions.contains(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)
+            ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+        : supported_extensions.contains(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME)
+            ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME
+            : nullptr;
+    bool prioritized = false;
+    if (wants_priority != nullptr && wants_priority[0] == '1' && priority_extension != nullptr) {
+        auto prioritized_cis = queue_cis;
+        for (auto& ci : prioritized_cis) {
+            ci.pNext = &high_priority;
+        }
+        auto extensions_with = loaded_extensions;
+        extensions_with.insert(priority_extension);
+        try {
+            logical = vk::Device::Create(physical, prioritized_cis,
+                                         ExtensionListForVulkan(extensions_with), first_next, dld);
+            prioritized = true;
+        } catch (const vk::Exception& exception) {
+            LOG_WARNING(Render_Vulkan, "No high priority queue: {}", exception.what());
+        }
+    }
+    LOG_INFO(Render_Vulkan, "Device queue priority: {}", prioritized ? "high" : "normal");
+    if (!prioritized) {
+        logical = vk::Device::Create(physical, queue_cis,
+                                     ExtensionListForVulkan(loaded_extensions), first_next, dld);
+    }
     features.shader_float16_int8.shaderFloat16 = float16_math;
 
     if (extensions.depth_clamp_control && !dld.vkCmdSetDepthClampRangeEXT) {
@@ -834,7 +877,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 #endif
 
-    allocator = CreateAllocator(true);
+    allocator = CreateAllocator(false); // v415: TargetAheadThread uses it too
 
     owns_static_pipeline_cache = surface != VkSurfaceKHR{};
     LoadStaticPipelineCache();
@@ -843,10 +886,199 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     InitializeGPULogging();
 }
 
+namespace {
+// EDEN_NX2_VRAM_STATS=1: every device memory allocation and free VMA makes is timed; each second
+// with any, one line (count, size, time, largest and slowest).
+struct VramStats {
+    PFN_vkAllocateMemory allocate{};
+    PFN_vkFreeMemory free{};
+    std::mutex mutex;
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+    u64 allocs{}, alloc_bytes{}, alloc_ns{}, slowest_ns{}, largest{}, frees{}, free_bytes{}, free_ns{};
+    s64 live_bytes{};
+    /// v507: by kind (shared block, one buffer's, one image's) and size (under 16 MiB, 32, 64, 128,
+    /// larger): how many, and how long.
+    std::array<std::array<std::pair<u32, u64>, 5>, 3> kinds{};
+    std::unordered_map<VkDeviceMemory, VkDeviceSize> sizes;
+};
+VramStats& Vram() {
+    static VramStats stats;
+    return stats;
+}
+bool VramStatsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_VRAM_STATS");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+/// Every second with allocations (EDEN_NX2_VRAM_STATS=1), or only the slow ones.
+bool VramLogsAll() {
+    static const bool all = [] {
+        const char* value = std::getenv("EDEN_NX2_VRAM_STATS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return all;
+}
+void VramMaybeLog(VramStats& v) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - v.window < std::chrono::seconds(1)) {
+        return;
+    }
+    if (VramLogsAll() ? v.allocs != 0 || v.frees != 0 : v.alloc_ns + v.free_ns > 20'000'000) {
+        LOG_INFO(Render_Vulkan,
+                 "VRAM (1 s): {} allocations {} MiB in {:.1f} ms (largest {} MiB, slowest {:.1f} "
+                 "ms); {} frees {} MiB in {:.1f} ms; {} MiB live",
+                 v.allocs, v.alloc_bytes >> 20, double(v.alloc_ns) / 1e6, v.largest >> 20,
+                 double(v.slowest_ns) / 1e6, v.frees, v.free_bytes >> 20, double(v.free_ns) / 1e6,
+                 v.live_bytes >> 20);
+        std::string text;
+        constexpr std::array names{"blocks", "buffers", "images"};
+        constexpr std::array sizes{"<16", "<32", "<64", "<128", "more"};
+        for (size_t kind = 0; kind < names.size(); ++kind) {
+            for (size_t size = 0; size < sizes.size(); ++size) {
+                if (const auto& [count, ns] = v.kinds[kind][size]; count != 0) {
+                    text += fmt::format(" {} {}: {} in {:.1f};", names[kind], sizes[size], count,
+                                        double(ns) / 1e6);
+                }
+            }
+        }
+        LOG_INFO(Render_Vulkan, "VRAM kinds (MiB, ms):{}", text);
+    }
+    v.kinds = {};
+    v.window = now;
+    v.allocs = v.alloc_bytes = v.alloc_ns = v.slowest_ns = v.largest = 0;
+    v.frees = v.free_bytes = v.free_ns = 0;
+}
+VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
+                                                   const VkAllocationCallbacks* callbacks,
+                                                   VkDeviceMemory* memory) {
+    auto& v = Vram();
+    const auto begin = std::chrono::steady_clock::now();
+    VkResult result = VK_SUCCESS;
+    if (*memory = VramStash::Take(device, *info); *memory == VK_NULL_HANDLE) {
+        result = v.allocate(device, info, callbacks, memory);
+        if (result == VK_SUCCESS) {
+            VramStash::NoteAllocated(device, *info, *memory);
+        }
+    }
+    if (!VramStatsEnabled()) {
+        return result;
+    }
+    const u64 ns = static_cast<u64>((std::chrono::steady_clock::now() - begin).count());
+    std::scoped_lock lock{v.mutex};
+    if (result == VK_SUCCESS) {
+        ++v.allocs;
+        g_nx2_gpu_events.allocs.fetch_add(1, std::memory_order_relaxed);
+        g_nx2_gpu_events.alloc_bytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
+        v.alloc_bytes += info->allocationSize;
+        v.largest = (std::max<u64>)(v.largest, info->allocationSize);
+        size_t kind = 0;
+        for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr;
+             next = next->pNext) {
+            if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+                kind = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(next)->image !=
+                               VK_NULL_HANDLE
+                           ? 2
+                           : 1;
+            }
+        }
+        const u64 mib = info->allocationSize >> 20;
+        auto& [count, time] =
+            v.kinds[kind][mib < 16 ? 0 : mib < 32 ? 1 : mib < 64 ? 2 : mib < 128 ? 3 : 4];
+        ++count;
+        time += ns;
+        v.live_bytes += static_cast<s64>(info->allocationSize);
+        v.sizes[*memory] = info->allocationSize;
+    }
+    v.alloc_ns += ns;
+    v.slowest_ns = (std::max)(v.slowest_ns, ns);
+    if (ns > 20'000'000) {
+        std::string text;
+#ifdef _WIN32
+        if (info->allocationSize >= (u64{16} << 20)) {
+            static std::atomic<int> stacks{};
+            if (stacks.fetch_add(1) < 16) {
+                text = Common::Windows::CaptureOwnStack();
+            }
+        }
+#endif
+        LOG_WARNING(Render_Vulkan, "VRAM: one allocation of {} MiB (type {}) took {:.1f} ms{}{}",
+                    info->allocationSize >> 20, info->memoryTypeIndex, double(ns) / 1e6,
+                    text.empty() ? "" : ":", text);
+    }
+#ifdef _WIN32
+    // The 8th allocation of a second: a burst. Who makes it (memory type, and the caller's
+    // return addresses as image offsets, for the link map), a few times a run.
+    if (v.allocs == 8 && VramLogsAll()) {
+        static int bursts = 0;
+        if (bursts++ < 24) {
+            const std::string text = Common::Windows::CaptureOwnStack();
+            LOG_WARNING(Render_Vulkan, "VRAM burst: memory type {} ({} MiB):{}",
+                        info->memoryTypeIndex, info->allocationSize >> 20, text);
+        }
+    }
+#endif
+    VramMaybeLog(v);
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                           const VkAllocationCallbacks* callbacks) {
+    auto& v = Vram();
+    const auto begin = std::chrono::steady_clock::now();
+    if (!VramStash::Give(device, memory)) {
+        v.free(device, memory, callbacks);
+    }
+    if (!VramStatsEnabled()) {
+        return;
+    }
+    const u64 ns = static_cast<u64>((std::chrono::steady_clock::now() - begin).count());
+    std::scoped_lock lock{v.mutex};
+    ++v.frees;
+    g_nx2_gpu_events.frees.fetch_add(1, std::memory_order_relaxed);
+    v.free_ns += ns;
+    if (const auto it = v.sizes.find(memory); it != v.sizes.end()) {
+        v.free_bytes += it->second;
+        v.live_bytes -= static_cast<s64>(it->second);
+        v.sizes.erase(it);
+    }
+    VramMaybeLog(v);
+}
+} // Anonymous namespace
+
 VmaAllocator Device::CreateAllocator(bool externally_synchronized) const {
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = dld.vkGetInstanceProcAddr;
     functions.vkGetDeviceProcAddr = dld.vkGetDeviceProcAddr;
+    if (VramStatsEnabled() || VramStash::Enabled()) {
+        auto& v = Vram();
+        v.allocate = reinterpret_cast<PFN_vkAllocateMemory>(
+            dld.vkGetDeviceProcAddr(*logical, "vkAllocateMemory"));
+        v.free = reinterpret_cast<PFN_vkFreeMemory>(
+            dld.vkGetDeviceProcAddr(*logical, "vkFreeMemory"));
+        if (v.allocate != nullptr && v.free != nullptr) {
+            functions.vkAllocateMemory = &TimedAllocateMemory;
+            functions.vkFreeMemory = &TimedFreeMemory;
+            if (extensions.memory_budget) {
+                const auto memory = physical.GetMemoryProperties().memoryProperties;
+                u32 device_types = 0;
+                for (u32 i = 0; i < memory.memoryTypeCount; ++i) {
+                    if ((memory.memoryTypes[i].propertyFlags &
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                        device_types |= 1U << i;
+                    }
+                }
+                VramStash::Start(*logical, v.allocate, v.free, [this] {
+                    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+                    budget.sType =
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+                    physical.GetMemoryProperties(&budget);
+                    return static_cast<s64>(budget.heapBudget[main_heap]) -
+                           static_cast<s64>(budget.heapUsage[main_heap]);
+                }, device_types);
+            }
+        }
+    }
 
     VmaAllocatorCreateFlags flags =
         externally_synchronized ? VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : 0;
@@ -905,6 +1137,9 @@ Device::~Device() {
 #endif
     SaveStaticPipelineCache();
     ShutdownGPULogging();
+    // Before the pools the images are in: freeing one afterwards ended the emulator each time a
+    // game was closed.
+    vk::ImageRecycler::Flush(allocator);
     for (auto& pools : separate_pools) {
         for (VmaPool pool : pools) {
             if (pool != VK_NULL_HANDLE) {
@@ -913,6 +1148,11 @@ Device::~Device() {
         }
     }
     vmaDestroyAllocator(allocator);
+    VramStash::Stop(*logical);
+}
+
+size_t Device::ReservedImageBlocks() {
+    return VramPlan::Get().reserve_mib / VramPlan::Get().image_block_mib;
 }
 
 VmaPool Device::GetSeparatePool(SeparatePool kind, u32 memory_type,
@@ -921,15 +1161,61 @@ VmaPool Device::GetSeparatePool(SeparatePool kind, u32 memory_type,
         return VK_NULL_HANDLE;
     }
     std::scoped_lock lk{separate_pools_mutex};
+    if (VramLogsAll()) {
+        static std::chrono::steady_clock::time_point next{};
+        if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+            next = now + std::chrono::seconds{2};
+            std::string text;
+            constexpr std::array names{"sparse", "buffers", "targets", "textures", "uploads"};
+            for (size_t k = 0; k < std::size(separate_pools) && k < names.size(); ++k) {
+                for (const VmaPool each : separate_pools[k]) {
+                    if (each != VK_NULL_HANDLE) {
+                        VmaDetailedStatistics detailed{};
+                        vmaCalculatePoolStatistics(allocator, each, &detailed);
+                        const VmaStatistics& stats = detailed.statistics;
+                        text += fmt::format(" {} {}/{} MiB in {} ({} allocations, {} holes up to {} "
+                                            "MiB)",
+                                            names[k], stats.allocationBytes >> 20,
+                                            stats.blockBytes >> 20, stats.blockCount,
+                                            stats.allocationCount, detailed.unusedRangeCount,
+                                            detailed.unusedRangeSizeMax >> 20);
+                    }
+                }
+            }
+            std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+            vmaGetHeapBudgets(allocator, budgets.data());
+            const VmaBudget& main = budgets[main_heap];
+            LOG_INFO(Render_Vulkan,
+                     "VRAM pools:{}; stash {} MiB, images kept {} MiB; all {}/{} MiB; the process "
+                     "{} of a budget of {} MiB",
+                     text, VramStash::ReadyBytes() >> 20, vk::ImageRecycler::WaitingBytes() >> 20,
+                     main.statistics.allocationBytes >> 20, main.statistics.blockBytes >> 20,
+                     main.usage >> 20, main.budget >> 20);
+        }
+    }
     VmaPool& pool = separate_pools[static_cast<u32>(kind)][memory_type];
     if (pool == VK_NULL_HANDLE) {
         const VmaPoolCreateInfo ci{
             .memoryTypeIndex = memory_type,
             .flags = 0,
-            .blockSize = kind == SeparatePool::TransientImages ? TransientImageBlockSize
-                                                               : SeparatePoolBlockSize,
-            .minBlockCount = 0,
-            .maxBlockCount = kind == SeparatePool::TransientImages ? size_t{2} : size_t{0},
+            .blockSize = kind == SeparatePool::TransientImages  ? VkDeviceSize{VramPlan::Get().target_block_mib} << 20
+                         : kind == SeparatePool::ReservedImages ? VkDeviceSize{VramPlan::Get().image_block_mib} << 20
+                         : kind == SeparatePool::DeviceBuffers  ? VkDeviceSize{VramPlan::Get().buffer_block_mib} << 20
+                         : kind == SeparatePool::Uploads
+                             ? BufferBlockSize
+                                                                : SeparatePoolBlockSize,
+            // Device buffers keep 4 blocks (256 MiB) for the run: the buffer cache creates and
+            // deletes buffers as the game's ones grow and merge, and VMA otherwise returned each
+            // emptied block to the driver and asked for it again.
+            // Transient (reusable) images, which include the render targets Ocarina of Time
+            // creates by the hundred: 8 blocks (1 GiB) kept, no maximum. With at most 2 blocks
+            // the rest each took its own driver allocation, 0.5-1.4 GB in a second (a freeze).
+            .minBlockCount = kind == SeparatePool::ReservedImages    ? ReservedImageBlocks()
+                             : kind == SeparatePool::DeviceBuffers   ? VramPlan::Get().buffer_blocks
+                             : kind == SeparatePool::Uploads         ? VramPlan::Get().buffer_blocks
+                             : kind == SeparatePool::TransientImages ? VramPlan::Get().transient_mib / VramPlan::Get().target_block_mib
+                                                                     : size_t{0},
+            .maxBlockCount = size_t{0},
             .priority = 0.f,
             .minAllocationAlignment = 0,
             .pMemoryAllocateNext = nullptr,
@@ -1058,9 +1344,63 @@ VkFormat Device::GetSupportedFormat(VkFormat wanted_format, VkFormatFeatureFlags
 
 void Device::ReportLoss() const {
     LOG_CRITICAL(Render_Vulkan, "Device loss occurred!");
+    ReportDeviceFault();
 
     // Wait for the log to flush and for Nsight Aftermath to dump the results
     std::this_thread::sleep_for(std::chrono::seconds{15});
+}
+
+// Port of Fritchii 4fdb52aa6 (zortos293/Lichii #512 by zortos293, device fault part): log what
+// VK_EXT_device_fault knows about a device loss.
+void Device::ReportDeviceFault() const {
+    if (!device_fault_features.deviceFault || !dld.vkGetDeviceFaultInfoEXT) {
+        LOG_CRITICAL(Render_Vulkan, "Device fault info: not supported by the driver");
+        return;
+    }
+    VkDeviceFaultCountsEXT counts{.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    VkResult result = dld.vkGetDeviceFaultInfoEXT(*logical, &counts, nullptr);
+    if (result != VK_SUCCESS) {
+        LOG_CRITICAL(Render_Vulkan, "Device fault info: query failed ({})", static_cast<int>(result));
+        return;
+    }
+    std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendor_infos(counts.vendorInfoCount);
+    counts.vendorBinarySize = 0;
+    VkDeviceFaultInfoEXT info{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT,
+        .pAddressInfos = addresses.data(),
+        .pVendorInfos = vendor_infos.data(),
+    };
+    result = dld.vkGetDeviceFaultInfoEXT(*logical, &counts, &info);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+        LOG_CRITICAL(Render_Vulkan, "Device fault info: query failed ({})", static_cast<int>(result));
+        return;
+    }
+    LOG_CRITICAL(Render_Vulkan, "Device fault: {} ({} addresses, {} vendor records)",
+                 info.description, counts.addressInfoCount, counts.vendorInfoCount);
+    for (u32 i = 0; i < counts.addressInfoCount; ++i) {
+        const VkDeviceFaultAddressInfoEXT& address = addresses[i];
+        const char* type = "unknown";
+        switch (address.addressType) {
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT: type = "none"; break;
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT: type = "invalid read"; break;
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT: type = "invalid write"; break;
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT: type = "invalid execute"; break;
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT: type = "ip (unknown)"; break;
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT: type = "ip (invalid)"; break;
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT: type = "ip (fault)"; break;
+        default: break;
+        }
+        const VkDeviceSize precision = (std::max)(address.addressPrecision, VkDeviceSize{1});
+        const VkDeviceSize lower = address.reportedAddress & ~(precision - 1);
+        LOG_CRITICAL(Render_Vulkan, "Device fault address {}: {} at {:#x} (range [{:#x}, {:#x}))", i,
+                     type, address.reportedAddress, lower, lower + precision);
+    }
+    for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
+        const VkDeviceFaultVendorInfoEXT& vendor = vendor_infos[i];
+        LOG_CRITICAL(Render_Vulkan, "Device fault vendor record {}: {} (code {:#x}, data {:#x})", i,
+                     vendor.description, vendor.vendorFaultCode, vendor.vendorFaultData);
+    }
 }
 
 void Device::SaveShader(std::span<const u32> spirv) const {
@@ -1183,6 +1523,12 @@ bool Device::GetSuitability(bool requires_swapchain) {
     for (const VkExtensionProperties& property : extension_properties) {
         supported_extensions.insert(property.extensionName);
     }
+    LOG_INFO(Render_Vulkan, "Pipeline caching extensions: VK_KHR_pipeline_binary {}, "
+                            "VK_EXT_pipeline_creation_cache_control {}, "
+                            "VK_KHR_maintenance5 {}",
+             supported_extensions.contains("VK_KHR_pipeline_binary"),
+             supported_extensions.contains("VK_EXT_pipeline_creation_cache_control"),
+             supported_extensions.contains("VK_KHR_maintenance5"));
 
     // Generate list of extensions to load.
     loaded_extensions.clear();
@@ -1335,8 +1681,23 @@ bool Device::GetSuitability(bool requires_swapchain) {
 #undef EXT_FEATURE
 #undef FEATURE
 
+    // VK_EXT_device_fault (Fritchii 4fdb52aa6): read by ReportLoss only. EDEN_NX2_DEVICE_FAULT=0 off.
+    const char* const device_fault_switch = std::getenv("EDEN_NX2_DEVICE_FAULT");
+    const bool has_device_fault_extension =
+        supported_extensions.contains(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) &&
+        (device_fault_switch == nullptr || std::atoi(device_fault_switch) != 0);
+    if (has_device_fault_extension) {
+        device_fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+        SetNext(next, device_fault_features);
+    }
+
     // Perform the feature test.
     physical.GetFeatures2(features2);
+
+    if (has_device_fault_extension) {
+        loaded_extensions.insert(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        device_fault_features.deviceFaultVendorBinary = VK_FALSE;
+    }
 
     // Base Vulkan 1.0 features are always valid regardless of instance version.
     features.features = features2.features;
@@ -1668,7 +2029,26 @@ void Device::RemoveUnsuitableExtensions() {
                                        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
 
     // VK_EXT_robustness2
-    features.robustness2.robustBufferAccess2 = VK_FALSE;
+    // Fritchii ee78032f2 (zortos293/Lichii bbac5266ef, CheezyEmu c08bd7432b): games read storage
+    // buffers out of bounds, and AMD returns garbage (or faults) without robustBufferAccess2.
+    // This build: kept on AMD drivers for Ocarina of Time by default; EDEN_NX2_ROBUST2=1 keeps it
+    // on AMD for every title, =0 turns it off everywhere.
+    {
+        const char* const robust2_switch = std::getenv("EDEN_NX2_ROBUST2");
+        const VkDriverId robust2_driver{properties.driver.driverID};
+        const bool amd_driver = robust2_driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                robust2_driver == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                                robust2_driver == VK_DRIVER_ID_MESA_RADV;
+        const bool for_title =
+            Settings::GetCurrentProgramID() == Common::GameIds::OcarinaOfTimeProgramId;
+        const bool keep = amd_driver && (robust2_switch ? robust2_switch[0] == '1' : for_title);
+        if (!keep) {
+            features.robustness2.robustBufferAccess2 = VK_FALSE;
+        } else {
+            LOG_INFO(Render_Vulkan, "robustBufferAccess2 kept on AMD ({})",
+                     features.robustness2.robustBufferAccess2 ? "offered" : "not offered");
+        }
+    }
     features.robustness2.robustImageAccess2 = VK_FALSE;
     extensions.robustness_2 = features.robustness2.nullDescriptor;
 
@@ -1838,7 +2218,9 @@ void Device::RemoveUnsuitableExtensions() {
                        shape.saturatingAccumulation == VK_FALSE &&
                        shape.scope == VK_SCOPE_SUBGROUP_KHR;
             });
-        extensions.cooperative_matrix =
+        // The extension itself also serves AMD's FSR 4 (its own shapes, 64-lane subgroups): keep
+        // it whenever the device has cooperative matrices, and tell the guest's HMMA apart.
+        cooperative_hmma =
             extensions.cooperative_matrix && features.cooperative_matrix.cooperativeMatrix &&
             has_shape &&
             (properties.cooperative_matrix.cooperativeMatrixSupportedStages &
@@ -1854,6 +2236,8 @@ void Device::RemoveUnsuitableExtensions() {
             features.vulkan_memory_model.vulkanMemoryModel &&
             features.vulkan_memory_model.vulkanMemoryModelDeviceScope &&
             features.shader_float16_int8.shaderFloat16;
+        extensions.cooperative_matrix =
+            extensions.cooperative_matrix && features.cooperative_matrix.cooperativeMatrix;
         features.cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix,
                                            features.cooperative_matrix,
@@ -1947,6 +2331,40 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     if (present) {
         present_family = *present;
     }
+    // v284: present from a compute queue. The driver held the graphics queue for up to 32 ms at a
+    // present while the desktop composed the window, and with it every submission of the game's
+    // work (Ocarina of Time, the first seconds after coming back to the game).
+    // EDEN_NX2_PRESENT_QUEUE=0: from the graphics queue, as before.
+    const char* const value = std::getenv("EDEN_NX2_PRESENT_QUEUE");
+    if (surface && properties.driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY &&
+        (value == nullptr || value[0] != '0')) {
+        for (u32 index = 0; index < static_cast<u32>(queue_family_properties.size()); ++index) {
+            const VkQueueFamilyProperties& family = queue_family_properties[index];
+            const bool supported = physical.GetSurfaceSupportKHR(index, surface);
+            LOG_INFO(Render_Vulkan, "Queue family {}: flags {:#x}, {} queues, presents: {}", index,
+                     static_cast<u32>(family.queueFlags), family.queueCount, supported);
+            if (!separate_present && index != graphics_family && family.queueCount != 0 && supported &&
+                (family.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+                present_family = index;
+                separate_present = true;
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Presenting from queue family {}{}", present_family,
+                 separate_present ? ", apart from the game's work" : "");
+    }
+}
+
+bool Device::EmulatesTaskPrograms() const {
+    static const int forced = [] {
+        const char* const value = std::getenv("EDEN_NX2_TASK_EMULATION");
+        return value == nullptr ? -1 : value[0] != '0' ? 1 : 0;
+    }();
+    if (forced == 0 || !IsExtMeshShaderSupported()) {
+        return false;
+    }
+    return forced == 1 ||
+           (properties.driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY &&
+            Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::TaskEmulation));
 }
 
 bool Device::TryReserveCustomBorderColorSamplers(size_t count) const {
@@ -2084,6 +2502,7 @@ void Device::CollectPhysicalMemoryInfo() {
         }
         device_access_memory += heap_size;
     }
+    VramPlan::Choose(GetMainHeapSize());
     if (is_integrated) {
         const s64 available_memory = static_cast<s64>(device_access_memory - device_initial_usage);
         const u64 memory_size = Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive ? 6_GiB : 4_GiB;

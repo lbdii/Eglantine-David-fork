@@ -13,7 +13,20 @@
 
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
 
+#include <cstdlib>
+
 namespace Dynarmic::A64 {
+
+// Eglantine: 32 and 64-bit LSE atomics as one native host atomic (AtomicCAS/AtomicRMW): no
+// exclusive monitor round trip and the block goes on. EDEN_JIT_NATIVE_LSE=0 keeps the
+// exclusive load/store form.
+static bool NativeLse(size_t bytes) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_JIT_NATIVE_LSE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled && (bytes == 4 || bytes == 8);
+}
 
 static Reg AtomicNextReg(Reg r) {
     return static_cast<Reg>(static_cast<size_t>(r) + 1);
@@ -89,6 +102,21 @@ bool TranslatorVisitor::AtomicMemOp(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> 
 
     const IR::U64 address = AtomicAddress(*this, Rn);
     const IR::AccType acctype = AtomicAccType(A, R);
+    if (NativeLse(bytes)) {
+        const u8 native_op = static_cast<u8>(opv);  // 0-7 as the encoding, 8 = SWP
+        if (bytes == 4) {
+            const IR::U32 old32 = ir.AtomicRMW32(address, X(32, Rs), native_op);
+            if (Rt != Reg::ZR) {
+                X(32, Rt, old32);
+            }
+        } else {
+            const IR::U64 old64 = ir.AtomicRMW64(address, X(64, Rs), native_op);
+            if (Rt != Reg::ZR) {
+                X(64, Rt, old64);
+            }
+        }
+        return true;
+    }
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);
     const IR::U64 s = AtomicZeroExtendReg(*this, Rs, bytes);
 
@@ -141,6 +169,21 @@ bool TranslatorVisitor::CompareAndSwap(Imm<2> size, bool L, Reg Rs, bool o0, Reg
     const size_t bytes = size_t{1} << size.ZeroExtend<size_t>();
     const IR::U64 address = AtomicAddress(*this, Rn);
     const IR::AccType acctype = AtomicAccType(L, o0);
+
+    if (NativeLse(bytes)) {
+        if (bytes == 4) {
+            const IR::U32 old32 = ir.AtomicCAS32(address, X(32, Rs), X(32, Rt));
+            if (Rs != Reg::ZR) {
+                X(32, Rs, old32);
+            }
+        } else {
+            const IR::U64 old64 = ir.AtomicCAS64(address, X(64, Rs), X(64, Rt));
+            if (Rs != Reg::ZR) {
+                X(64, Rs, old64);
+            }
+        }
+        return true;
+    }
 
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);
     const IR::U64 expected = AtomicZeroExtendReg(*this, Rs, bytes);

@@ -138,6 +138,8 @@ signals:
     void ExitSignal();
     void MouseActivity();
     void TasPlaybackStateChanged();
+    /// From the thread that draws; the path is empty when it could not be written.
+    void ScreenshotSaved(const QString& path);
 
 private:
     void TouchBeginEvent(const QTouchEvent* event);

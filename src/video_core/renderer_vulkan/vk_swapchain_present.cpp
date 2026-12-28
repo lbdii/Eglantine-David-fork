@@ -7,6 +7,8 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
 #include <limits>
 
 #ifdef __ANDROID__
@@ -21,6 +23,10 @@
 #include "video_core/vulkan_common/vulkan_device.h"
 
 namespace Vulkan {
+
+namespace {
+u64 g_present_ns{}, g_present_max{}; ///< Present thread only
+}
 
 VkResult Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
     if (is_outdated || !swapchain || images.empty()) {
@@ -52,9 +58,15 @@ VkResult Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
         }
     }
     u32 acquired_index{};
+    using Clock = std::chrono::steady_clock;
+    // Not from the thread that records (no present thread): it has better to do.
+    const vk::Fence* const fence =
+        !may_flush && !acquire_fences.empty() ? &acquire_fences[frame_index] : nullptr;
+    const auto acquire_begin = Clock::now();
     const VkResult result = device.GetLogical().AcquireNextImageKHR(
         *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
-        VK_NULL_HANDLE, &acquired_index);
+        fence != nullptr ? **fence : VK_NULL_HANDLE, &acquired_index);
+    const auto acquire_end = Clock::now();
     switch (result) {
     case VK_SUCCESS:
         break;
@@ -66,6 +78,38 @@ VkResult Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
         return result;
     default:
         return result;
+    }
+
+    if (fence != nullptr) {
+        if (const VkResult waited = fence->Wait(); waited != VK_SUCCESS) {
+            return waited;
+        }
+        if (const VkResult reset = fence->TryReset(); reset != VK_SUCCESS) {
+            return reset;
+        }
+    }
+    {
+        // Present thread only: how long the display kept the images.
+        static Clock::time_point report = Clock::now();
+        static u64 count{}, acquire_ns{}, fence_ns{}, acquire_max{}, fence_max{};
+        const auto now = Clock::now();
+        const u64 acquired = static_cast<u64>((acquire_end - acquire_begin).count());
+        const u64 waited = static_cast<u64>((now - acquire_end).count());
+        ++count;
+        acquire_ns += acquired;
+        fence_ns += waited;
+        acquire_max = (std::max)(acquire_max, acquired);
+        fence_max = (std::max)(fence_max, waited);
+        if (now - report > std::chrono::seconds{2}) {
+            LOG_INFO(Render_Vulkan,
+                     "Swapchain: {} images; acquire {:.2f} ms (max {:.1f}), its fence {:.2f} ms "
+                     "(max {:.1f}), present {:.2f} ms (max {:.1f})",
+                     count, acquire_ns / 1e6 / count, acquire_max / 1e6, fence_ns / 1e6 / count,
+                     fence_max / 1e6, g_present_ns / 1e6 / count, g_present_max / 1e6);
+            report = now;
+            count = acquire_ns = fence_ns = acquire_max = fence_max = 0;
+            g_present_ns = g_present_max = 0;
+        }
     }
 
     if (acquired_index >= resource_ticks.size()) {
@@ -122,8 +166,14 @@ VkResult Swapchain::Present(VkSemaphore render_semaphore) {
         .pImageIndices = &image_index,
         .pResults = nullptr,
     };
-    std::scoped_lock lock{scheduler.submit_mutex};
+    std::scoped_lock lock{device.HasSeparatePresentQueue() ? device.PresentQueueMutex()
+                                                           : scheduler.submit_mutex};
+    const auto present_begin = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    const u64 present_took =
+        static_cast<u64>((std::chrono::steady_clock::now() - present_begin).count());
+    g_present_ns += present_took;
+    g_present_max = (std::max)(g_present_max, present_took);
     switch (result) {
     case VK_SUCCESS:
         break;

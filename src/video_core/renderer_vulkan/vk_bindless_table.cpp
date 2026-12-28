@@ -269,6 +269,7 @@ void EmulatedBindlessTable::Sync(TextureCache& texture_cache) {
     SCOPE_EXIT {
         sync_time += std::chrono::steady_clock::now() - begin;
     };
+    bool new_frame = false;
     const u64 frame = texture_cache.FrameTick();
     if (frame != scanned_frame) {
         scanned_frame = frame;
@@ -284,25 +285,80 @@ void EmulatedBindlessTable::Sync(TextureCache& texture_cache) {
             scan_time = {};
             resolves = 0;
         }
-        previous_texture_ids.swap(texture_ids);
-        previous_sampler_ids.swap(sampler_ids);
         const auto scan_begin = std::chrono::steady_clock::now();
-        texture_cache.FindBindlessDepthTextures(Shader::BINDLESS_TEXTURE_CAPACITY - 1,
-                                                texture_ids, texture_keys);
-        texture_cache.FindBindlessCompareSamplers(Shader::BINDLESS_SAMPLER_CAPACITY - 1,
-                                                  sampler_ids);
+        entries_changed |= texture_cache.FindBindlessDepthTextures(
+            Shader::BINDLESS_TEXTURE_CAPACITY - 1, texture_ids, texture_keys, texture_addresses);
+        entries_changed |= texture_cache.FindBindlessCompareSamplers(
+            Shader::BINDLESS_SAMPLER_CAPACITY - 1, sampler_ids);
         scan_time += std::chrono::steady_clock::now() - scan_begin;
         if (texture_cache.GraphicsSamplersLinked() && !warned_linked) {
             warned_linked = true;
             LOG_WARNING(Render_Vulkan, "Emulated bindless table: samplers are bound through the "
                                        "texture header, run-time shadow lookups read as lit");
         }
-        resolved_generation = ~0ULL;
-    } else if (texture_cache.GraphicsBindingGeneration() == resolved_generation) {
+        PickRetries();
+        new_frame = true;
+    }
+    // v307: within a frame, only an erased view or a new image where a header had none can change
+    // what the table holds. The binding generation, looked at before, moves for much more (dozens
+    // of times a frame, each looking at every entry again).
+    if (const auto new_images = texture_cache.NewImages(); !new_images.empty()) {
+        for (size_t index = 0; index < texture_ids.size(); ++index) {
+            const Resolved& resolved = resolved_entries[texture_ids[index]];
+            if (resolved.view || resolved.key == 0) {
+                continue;
+            }
+            const GPUVAddr address = texture_addresses[index];
+            for (const auto& [image_begin, image_end] : new_images) {
+                if (address >= image_begin && address < image_end) {
+                    retries.push_back(index);
+                    break;
+                }
+            }
+        }
+        texture_cache.ClearNewImages();
+    }
+    // v309: and only if the erased view is one of the table's. Images come and go several times a
+    // frame, each made all entries look their view up again (1.1% of GPUBack).
+    const bool all = entries_changed || LostView(texture_cache);
+    if (!all && retries.empty() && !new_frame) {
         return;
     }
     ++resolves;
-    Resolve(texture_cache);
+    Resolve(texture_cache, all, new_frame || entries_changed);
+    entries_changed = false;
+    retries.clear();
+}
+
+bool EmulatedBindlessTable::LostView(TextureCache& texture_cache) {
+    if (texture_cache.ErasedViews() == resolved_erased_views) {
+        return false;
+    }
+    resolved_erased_views = texture_cache.ErasedViews();
+    const auto erased = texture_cache.ErasedViewIds();
+    const bool lost = !erased || std::ranges::any_of(*erased, [this](VideoCommon::ImageViewId id) {
+        const size_t slot = id.Value();
+        return slot / 64 < table_views.size() && ((table_views[slot / 64] >> (slot % 64)) & 1) != 0;
+    });
+    texture_cache.ClearErasedViewIds();
+    return lost;
+}
+
+void EmulatedBindlessTable::PickRetries() {
+    // A stand-in entry's image may have been made since without NewImages() telling (a header that
+    // points into the middle of another image...): look again for a few of them each frame, in turn.
+    constexpr size_t RETRIES_PER_FRAME = 16;
+    if (texture_ids.empty()) {
+        return;
+    }
+    retry_cursor %= texture_ids.size();
+    const size_t steps = std::min(RETRIES_PER_FRAME, texture_ids.size());
+    for (size_t step = 0; step < steps; ++step) {
+        if (!resolved_entries[texture_ids[retry_cursor]].view) {
+            retries.push_back(retry_cursor);
+        }
+        retry_cursor = (retry_cursor + 1) % texture_ids.size();
+    }
 }
 
 bool EmulatedBindlessTable::StillValid(TextureCache& texture_cache, u32 id,
@@ -325,7 +381,7 @@ bool EmulatedBindlessTable::StillValid(TextureCache& texture_cache, u32 id,
     return true;
 }
 
-void EmulatedBindlessTable::Resolve(TextureCache& texture_cache) {
+void EmulatedBindlessTable::Resolve(TextureCache& texture_cache, bool all, bool samplers) {
     thread_local std::vector<VkDescriptorImageInfo> infos;
     thread_local std::vector<VkWriteDescriptorSet> writes;
     thread_local std::vector<u32> removed;
@@ -371,35 +427,36 @@ void EmulatedBindlessTable::Resolve(TextureCache& texture_cache) {
     previous_texture_ids = texture_ids;
     previous_sampler_ids = sampler_ids;
 
-    // A stand-in entry's image may have been made since (a shadow map's header is written before
-    // its first render): look again for a few of them each frame, in turn.
-    constexpr size_t RETRIES_PER_FRAME = 64;
-    if (!texture_ids.empty()) {
-        retry_cursor %= texture_ids.size();
-        const size_t retries = std::min(RETRIES_PER_FRAME, texture_ids.size());
-        for (size_t step = 0; step < retries; ++step) {
-            Resolved& resolved = resolved_entries[texture_ids[retry_cursor]];
-            if (!resolved.view) {
-                resolved.key = 0;
-            }
-            retry_cursor = (retry_cursor + 1) % texture_ids.size();
+    const auto keep_view = [&](VideoCommon::ImageViewId view) {
+        const size_t slot = view.Value();
+        if (slot / 64 >= table_views.size()) {
+            table_views.resize(slot / 64 + 1);
         }
-    }
-
+        table_views[slot / 64] |= u64{1} << (slot % 64);
+    };
     // An entry whose header is unchanged keeps the view resolved for it while that view still
     // exists with the same handles (most of the pool is stable from frame to frame). Making a view
     // can delete overlapping images and so views resolved before it: check again until a pass
-    // resolves nothing.
+    // loses none.
+    for (const size_t index : retries) {
+        resolved_entries[texture_ids[index]].key = 0;
+    }
     for (int attempt = 0; attempt < 4; ++attempt) {
-        bool resolved_any = false;
-        for (size_t index = 0; index < texture_ids.size(); ++index) {
+        if (all) {
+            table_views.assign(table_views.size(), 0);
+        }
+        const size_t count = all ? texture_ids.size() : retries.size();
+        for (size_t entry = 0; entry < count; ++entry) {
+            const size_t index = all ? entry : retries[entry];
             const u32 id = texture_ids[index];
             Resolved& resolved = resolved_entries[id];
             const u64 key = texture_keys[index] | 1;
             if (resolved.key == key && StillValid(texture_cache, id, resolved.view)) {
+                if (resolved.view) {
+                    keep_view(resolved.view);
+                }
                 continue;
             }
-            resolved_any = true;
             resolved.key = key;
             resolved.view = texture_cache.BindlessTextureView(id);
             ImageView* const view = resolved.view &&
@@ -409,6 +466,7 @@ void EmulatedBindlessTable::Resolve(TextureCache& texture_cache) {
             if (!view) {
                 resolved.view = {};
             } else {
+                keep_view(resolved.view);
                 LOG_TRACE(Render_Vulkan, "Emulated bindless table: texture {} -> {}x{} format {}",
                           id, view->size.width, view->size.height,
                           static_cast<u32>(view->format));
@@ -419,18 +477,17 @@ void EmulatedBindlessTable::Resolve(TextureCache& texture_cache) {
                            handle != VK_NULL_HANDLE ? handle : *standin_views[type_index]);
             }
         }
-        if (!resolved_any) {
+        if (!LostView(texture_cache)) {
             break;
         }
+        all = true;
     }
-    for (const u32 id : sampler_ids) {
+    for (const u32 id : samplers ? std::span<const u32>{sampler_ids} : std::span<const u32>{}) {
         const VideoCommon::SamplerId sampler_id = texture_cache.BindlessSampler(id);
         const VkSampler handle =
             sampler_id ? texture_cache.GetSampler(sampler_id).Handle() : VK_NULL_HANDLE;
         write_sampler(id, handle != VK_NULL_HANDLE ? handle : *standin_sampler);
     }
-    resolved_generation = texture_cache.GraphicsBindingGeneration();
-
     if (pending.empty()) {
         return;
     }

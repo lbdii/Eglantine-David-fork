@@ -18,6 +18,7 @@
 #include <zlib.h>
 #include <zstd.h>
 
+#include "video_core/shader_warm/oodle.h"
 #include "video_core/shader_warm/shader_archives.h"
 
 namespace VideoCommon::ShaderWarm {
@@ -86,11 +87,71 @@ bool IsEffectSet(std::string_view name) {
     return false;
 }
 
+/// A FlatBuffer table; every access is checked against the end of the buffer.
+struct FlatTable {
+    Bytes data;
+    u64 at{};
+
+    static FlatTable Root(Bytes data) {
+        return {data, Le<u32>(data, 0)};
+    }
+    /// Where field `index` is, 0 when it has its default value.
+    u64 Field(u32 index) const {
+        const s64 vtable = static_cast<s64>(at) - Le<s32>(data, at);
+        if (vtable < 0) {
+            throw ArchiveError("invalid FlatBuffer table");
+        }
+        const u64 entry = 4 + u64{index} * 2;
+        if (entry + 2 > Le<u16>(data, static_cast<u64>(vtable))) {
+            return 0;
+        }
+        const u16 offset = Le<u16>(data, static_cast<u64>(vtable) + entry);
+        return offset == 0 ? 0 : at + offset;
+    }
+    template <typename T>
+    T Get(u32 index, T fallback = {}) const {
+        const u64 field = Field(index);
+        return field == 0 ? fallback : Le<T>(data, field);
+    }
+    /// First element and count of a vector, both 0 without it.
+    std::pair<u64, u32> Vector(u32 index) const {
+        const u64 field = Field(index);
+        if (field == 0) {
+            return {};
+        }
+        const u64 vector = field + Le<u32>(data, field);
+        return {vector + 4, Le<u32>(data, vector)};
+    }
+    FlatTable Table(u64 element) const {
+        return {data, element + Le<u32>(data, element)};
+    }
+    std::string_view String(u64 element) const {
+        const u64 string = element + Le<u32>(data, element);
+        const auto bytes = Extent(data, string + 4, Le<u32>(data, string));
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+};
+
 struct Record {
     ProgramStage stage;
     Bytes code;
     Bytes control;
+    u32 group{ShaderRecord::NoGroup}; ///< Variation inside the container
+    Bytes constants{};                ///< Compute: see ShaderRecord
 };
+
+/// The constants behind a compute program at `code_offset` of `pool`, as its control places them.
+Bytes ComputeConstants(Bytes pool, u64 code_offset, Bytes control) {
+    if (control.size() < 0x44) {
+        return {};
+    }
+    const u64 size = Le<u32>(control, 0x3c);
+    const u64 place = code_offset + Le<u32>(control, 0x40);
+    if (size == 0 || size > 0x10000 || place > pool.size() || size > pool.size() - place) {
+        return {};
+    }
+    return pool.subspan(static_cast<size_t>(place), static_cast<size_t>(size / 4 * 4));
+}
 
 // ---------------------------------------------------------------------------------------------
 // Decompressors
@@ -496,7 +557,10 @@ std::vector<Record> ParseBnsh(Bytes data) {
                     throw ArchiveError("BNSH graphics stage disagrees with native header");
                 }
             }
-            result.push_back({stage, code, control});
+            result.push_back({stage, code, control, variation,
+                              stage == ProgramStage::Compute
+                                  ? ComputeConstants(data, code_offset, control)
+                                  : Bytes{}});
         }
     }
     return result;
@@ -580,7 +644,9 @@ std::vector<Record> ParseCgsb(Bytes data) {
                                                          ProgramStage::Mesh};
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
-            result.push_back({stages[shader_stage - 5], code, control});
+            result.push_back({stages[shader_stage - 5], code, control, ShaderRecord::NoGroup,
+                              shader_stage == 5 ? ComputeConstants(data, code_offset, control)
+                                                : Bytes{}});
         } else {
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
@@ -638,15 +704,17 @@ std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<
             const auto payload = Extent(pool, code_offset, code_size);
             const auto control = Extent(meta, control_offset, control_size);
             if (index == 2) {
-                result.push_back({ProgramStage::Compute, payload, control});
+                result.push_back({ProgramStage::Compute, payload, control, variation,
+                                  ComputeConstants(pool, code_offset, control)});
             } else if (index < 2) {
-                const auto item = GraphicsRecord(payload, control);
+                auto item = GraphicsRecord(payload, control);
+                item.group = variation;
                 if (item.stage != (index == 0 ? ProgramStage::Vertex : ProgramStage::Fragment)) {
                     throw ArchiveError("SHDROUNC stage disagrees with native header");
                 }
                 result.push_back(item);
             } else {
-                result.push_back({ProgramStage::Other, payload, control});
+                result.push_back({ProgramStage::Other, payload, control, variation});
             }
         }
     }
@@ -753,7 +821,8 @@ std::vector<Record> ParseBahs(Bytes data) {
             }
             records.push_back({info->stage, code, control});
         } else if (info->stage == ProgramStage::Compute) {
-            records.push_back({info->stage, code, control});
+            records.push_back({info->stage, code, control, ShaderRecord::NoGroup,
+                               ComputeConstants(data, code_offset, control)});
         } else {
             const auto item = GraphicsRecord(code, control);
             if (item.stage != info->stage) {
@@ -770,6 +839,48 @@ std::vector<Record> ParseBahs(Bytes data) {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// The files of a .trpak, unpacked.
+std::vector<std::vector<u8>> ParseTrpak(Bytes data) {
+    const auto root = FlatTable::Root(data);
+    const auto [first, count] = root.Vector(1);
+    if (count > 65536) {
+        throw ArchiveError("excessive TRPAK file count");
+    }
+    std::vector<std::vector<u8>> result;
+    for (u32 i = 0; i < count; ++i) {
+        const auto file = root.Table(first + u64{i} * 4);
+        const s8 type = file.Get<s8>(1);
+        const u64 size = file.Get<u64>(3);
+        const auto [begin, packed_size] = file.Vector(4);
+        const auto packed = Extent(data, begin, packed_size);
+        if (size > MaxAllocation) {
+            throw ArchiveError("excessive TRPAK allocation");
+        }
+        if (type == -1 || size == packed_size) {
+            result.emplace_back(packed.begin(), packed.end());
+        } else if (type == 1) {
+            std::vector<u8> output(static_cast<size_t>(size));
+            uLongf length = static_cast<uLongf>(size);
+            if (uncompress(output.data(), &length, packed.data(), packed_size) != Z_OK ||
+                length != size) {
+                throw ArchiveError("invalid TRPAK zlib data");
+            }
+            result.push_back(std::move(output));
+        } else if (type == 2) {
+            result.push_back(Lz4Block(packed, size));
+        } else if (type == 3) {
+            auto output = OodleDecompress(packed, static_cast<size_t>(size));
+            if (output.size() != size) {
+                throw ArchiveError("invalid TRPAK Oodle data");
+            }
+            result.push_back(std::move(output));
+        } else {
+            throw ArchiveError(fmt::format("unknown TRPAK compression {}", type));
+        }
+    }
+    return result;
+}
+
 // Walker
 
 struct Walker {
@@ -777,12 +888,19 @@ struct Walker {
     const std::function<void(const ShaderRecord&)>& on_record;
     const std::function<void(const std::string&)>& on_member_error;
     std::stop_token stop;
+    mutable u32 next_group{0};
 
     /// Passes every record to the caller's record callback.
     void Emit(const std::vector<Record>& records) const {
+        u32 groups = 0;
         for (const auto& record : records) {
-            on_record(ShaderRecord{record.stage, record.code, record.control});
+            const bool grouped = record.group != ShaderRecord::NoGroup;
+            groups = std::max(groups, grouped ? record.group + 1 : 0);
+            on_record(ShaderRecord{record.stage, record.code, record.control,
+                                   grouped ? next_group + record.group : ShaderRecord::NoGroup,
+                                   record.constants});
         }
+        next_group += groups;
     }
 
     /// Walks one archive member, reporting its error to the caller instead of stopping the walk.
@@ -817,6 +935,23 @@ struct Walker {
             for (const auto& member : ParseBnd4(data)) {
                 WalkMember(member.payload, name + "!" + member.name, depth + 1);
             }
+        } else if (EndsWith(name, ".trpak")) {
+            size_t index = 0;
+            for (const auto& file : ParseTrpak(data)) {
+                const std::string member = fmt::format("{}!{}", name, index++);
+                // Shaders, or effects and others with some inside.
+                if (Is(file, 0, "BNSH") || Is(file, 0, "FSHA")) {
+                    WalkMember(file, member, depth + 1);
+                } else if (HasEmbeddedBnsh(file)) {
+                    try {
+                        for (const auto& [offset, bnsh] : FindEmbeddedBnsh(file)) {
+                            WalkMember(bnsh, member + fmt::format("!BNSH@{:x}", offset), depth + 1);
+                        }
+                    } catch (const ArchiveError& error) {
+                        on_member_error(member + ": " + error.what());
+                    }
+                }
+            }
         } else if (Is(data, 0, "FSHA")) {
             for (const auto& [offset, bnsh] : FindBnsh(data)) {
                 Walk(bnsh, name + fmt::format("!BNSH@{:x}", offset), depth + 1);
@@ -849,6 +984,13 @@ struct Walker {
                 if (EndsWith(lower, skip)) {
                     return;
                 }
+            }
+            // Layouts, effects and others may carry the BNSH files they draw with.
+            if (HasEmbeddedBnsh(data)) {
+                for (const auto& [offset, bnsh] : FindEmbeddedBnsh(data)) {
+                    Walk(bnsh, name + fmt::format("!BNSH@{:x}", offset), depth + 1);
+                }
+                return;
             }
             std::string magic;
             for (size_t i = 0; i < std::min<size_t>(4, data.size()); ++i) {
@@ -903,6 +1045,42 @@ const ZSTD_DDict_s* ZstdDictionaries::Find(u32 id) const {
     return it == dictionaries.end() ? nullptr : it->second;
 }
 
+std::vector<TrinityPack> ListTrinityPacks(std::span<const u8> descriptor,
+                                          std::span<const u8> index) {
+    const auto system = FlatTable::Root(index);
+    const auto [hashes, hash_count] = system.Vector(0);
+    const auto [offsets, offset_count] = system.Vector(1);
+    if (hash_count != offset_count) {
+        throw ArchiveError("TRPFS hashes and offsets differ in number");
+    }
+    std::unordered_map<u64, u64> places;
+    for (u32 i = 0; i < hash_count; ++i) {
+        places.emplace(Le<u64>(index, hashes + u64{i} * 8), Le<u64>(index, offsets + u64{i} * 8));
+    }
+    const auto root = FlatTable::Root(descriptor);
+    const auto [names, name_count] = root.Vector(1);
+    const auto [infos, info_count] = root.Vector(3);
+    std::vector<TrinityPack> result;
+    for (u32 i = 0; i < std::min(name_count, info_count); ++i) {
+        const auto name = root.String(names + u64{i} * 4);
+        const auto lower = Lower(name);
+        if (lower.find("bnsh") == std::string::npos && lower.find("bfsha") == std::string::npos &&
+            lower.find("ptcl") == std::string::npos) {
+            continue;
+        }
+        u64 hash = 0xCBF29CE484222645ULL; // FNV-1a with the engine's own start
+        for (const char c : name) {
+            hash = (hash ^ static_cast<u8>(c)) * 0x100000001B3ULL;
+        }
+        const auto place = places.find(hash);
+        const u64 size = root.Table(infos + u64{i} * 4).Get<u64>(0);
+        if (place != places.end() && size != 0) {
+            result.push_back({std::string{name}, place->second, size});
+        }
+    }
+    return result;
+}
+
 GameFileKind ClassifyGameFile(std::string_view path) {
     if (path == "Pack/ZsDic.pack.zs") {
         return GameFileKind::ZstdDictionaries;
@@ -914,7 +1092,7 @@ GameFileKind ClassifyGameFile(std::string_view path) {
         lower.resize(lower.size() - 3);
     }
     for (const std::string_view extension :
-         {".bfsha", ".sarc", ".bnsh", ".cgsb", ".shn", ".sharcb"}) {
+         {".bfsha", ".sarc", ".bnsh", ".cgsb", ".shn", ".sharcb", ".blarc", ".lyarc"}) {
         if (EndsWith(lower, extension)) {
             return GameFileKind::ShaderArchive;
         }
@@ -934,7 +1112,7 @@ void WalkArchive(std::span<const u8> data, const std::string& name,
                  const std::function<void(const ShaderRecord&)>& on_record,
                  const std::function<void(const std::string&)>& on_member_error,
                  std::stop_token stop) {
-    const Walker walker{dictionaries, on_record, on_member_error, std::move(stop)};
+    const Walker walker{dictionaries, on_record, on_member_error, std::move(stop), 0};
     walker.Walk(data, name, 0);
 }
 

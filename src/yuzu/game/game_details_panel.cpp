@@ -815,16 +815,20 @@ void GameDetailsPanel::RefreshShaders() {
     if (!extras_loaded) {
         pipeline_cache_value->setText(tr("..."));
         precompiled_value->setText(tr("..."));
-        precompile_button->setText(tr("Pre-compile Shaders"));
         return;
     }
     pipeline_cache_value->setText(
         extras.pipeline_cache_bytes == 0
             ? tr("None yet")
             : QLocale().formattedDataSize(static_cast<qint64>(extras.pipeline_cache_bytes)));
-    precompiled_value->setText(extras.shaders_precompiled ? tr("Yes") : tr("No"));
-    precompile_button->setText(extras.shaders_precompiled ? tr("Pre-compile Again")
-                                                          : tr("Pre-compile Shaders"));
+    // The files were only read, or some were compiled, or every one.
+    const auto& heavy = extras.precompile_heavy;
+    const auto& all = extras.precompile_all;
+    precompiled_value->setText(all.sets == 0 || all.done == 0  ? tr("No")
+                               : all.done >= all.sets          ? tr("All shaders")
+                               : heavy.sets != 0 && heavy.done >= heavy.sets
+                                   ? tr("Heavy shaders")
+                                   : tr("Partly"));
 }
 
 void GameDetailsPanel::RefreshGlyphs() {
@@ -872,6 +876,7 @@ void GameDetailsPanel::RetranslateUI() {
     shaders_heading->setText(tr("Shaders"));
     pipeline_cache_key->setText(tr("Pipeline cache"));
     precompiled_key->setText(tr("Pre-compiled"));
+    precompile_button->setText(tr("Pre-compile Shaders"));
     precompile_button->setToolTip(
         tr("Compile this game's shaders ahead of time to reduce stutter while playing"));
     technical_toggle->setText(tr("Technical Details"));

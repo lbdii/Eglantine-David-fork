@@ -276,10 +276,28 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
 }
 
 template<size_t fsize, typename Function>
-void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, void (Xbyak::CodeGenerator::*nondestructive)(const Xbyak::Xmm&, const Xbyak::Operand&, const Xbyak::Operand&)) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) && code.HasHostFeature(HostFeature::AVX)) {
+        // Eglantine v348: no copy of an operand that is used again.
+        inst->nx2_upper_first = true;
+        if (ctx.reg_alloc.Nx2XmmDiesHere(args[0])) {
+            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[1]);
+            (code.*fn)(result, operand);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+        } else {
+            const Xbyak::Xmm first = ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm second = ctx.reg_alloc.UseXmm(code, args[1]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+            (code.*nondestructive)(result, first, second);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+        }
+        return;
+    }
 
     if (ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -387,19 +405,19 @@ void EmitX64::EmitFPNeg64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPAdd32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss, &Xbyak::CodeGenerator::vaddss);
 }
 
 void EmitX64::EmitFPAdd64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd, &Xbyak::CodeGenerator::vaddsd);
 }
 
 void EmitX64::EmitFPDiv32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss, &Xbyak::CodeGenerator::vdivss);
 }
 
 void EmitX64::EmitFPDiv64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd, &Xbyak::CodeGenerator::vdivsd);
 }
 
 template<size_t fsize>
@@ -434,12 +452,12 @@ static void EmitFPMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
         } else {
             code.orps(result, operand);
         }
-        code.jmp(*end);
+        code.jmp(*end, code.T_NEAR);
 
         code.L(nan);
         if (ctx.FPCR().DN()) {
             code.movaps(result, code.Const(xword, fsize == 32 ? f32_nan : f64_nan));
-            code.jmp(*end);
+            code.jmp(*end, code.T_NEAR);
         } else {
             code.movaps(tmp, result);
             FCODE(adds)(result, operand);
@@ -507,7 +525,7 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
             } else {
                 code.orps(op2, op1);
             }
-            code.jmp(*end);
+            code.jmp(*end, code.T_NEAR);
 
             // NaN requirements:
             // op1     op2      result
@@ -528,12 +546,12 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
             if (ctx.FPCR().DN()) {
                 code.L(snan);
                 code.movaps(op2, code.Const(xword, default_nan));
-                code.jmp(*end);
+                code.jmp(*end, code.T_NEAR);
             } else {
                 code.movaps(op2, op1);
                 code.L(snan);
                 code.orps(op2, code.Const(xword, FP::FPInfo<FPT>::mantissa_msb));
-                code.jmp(*end);
+                code.jmp(*end, code.T_NEAR);
             }
 
             code.L(maybe_both_nan);
@@ -546,7 +564,7 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
                 code.bt(tmp.cvt64(), mantissa_msb_bit);
                 code.jnc(snan);
                 code.movaps(op2, op1);
-                code.jmp(*end);
+                code.jmp(*end, code.T_NEAR);
             }
 
             // op2 is NaN
@@ -555,7 +573,7 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
             code.bt(tmp, mantissa_msb_bit);
             code.jnc(snan);
             code.movaps(op2, op1);
-            code.jmp(*end);
+            code.jmp(*end, code.T_NEAR);
         });
     }
 
@@ -595,11 +613,11 @@ void EmitX64::EmitFPMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPMul32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss, &Xbyak::CodeGenerator::vmulss);
 }
 
 void EmitX64::EmitFPMul64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd, &Xbyak::CodeGenerator::vmulsd);
 }
 
 template<size_t fsize>
@@ -610,8 +628,11 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if constexpr (fsize != 16) {
-        const bool needs_rounding_correction = ctx.FPCR().FZ();
-        const bool needs_nan_correction = !ctx.FPCR().DN();
+        // Eglantine v348: 25 of the 32 bytes and 4 of the 6 instructions of a fused multiply-add
+        // looked for a result that rounds to exactly the smallest normal number, which the ARM
+        // flushes to zero first, and for which NaN it is.
+        const bool needs_rounding_correction = ctx.FPCR().FZ() && !ctx.HasOptimization(OptimizationFlag::Unsafe_ReducedErrorFP);
+        const bool needs_nan_correction = !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN);
 
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
             const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -623,7 +644,9 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
             } else {
                 FCODE(vfmadd231s)(result, operand2, operand3);
             }
-            if (ctx.FPCR().DN()) {
+            if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+                inst->nx2_upper_first = true;
+            } else if (ctx.FPCR().DN()) {
                 ForceToDefaultNaN<fsize>(code, result);
             }
 
@@ -698,7 +721,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.movq(result, code.ABI_RETURN);
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                     code.add(rsp, 8);
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                 }
 
                 if (needs_nan_correction) {
@@ -721,11 +744,11 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.jz(op1_snan, code.T_NEAR);
                     FCODE(vmuls)(xmm0, operand2, operand3);  // check if {op2, op3} are {inf, zero}/{zero, inf}
                     FCODE(ucomis)(xmm0, xmm0);
-                    code.jnp(*end);
+                    code.jnp(*end, code.T_NEAR);
 
                     code.L(indeterminate);
                     code.vmovaps(result, code.Const(xword, FP::FPInfo<FPT>::DefaultNaN()));
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
 
                     code.L(has_nan);
 
@@ -736,7 +759,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.jnz(op1_done, code.T_NEAR);
                     code.L(op1_snan);
                     code.vorps(result, operand1, xmm0);
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                     code.L(op1_done);
 
                     FCODE(ucomis)(operand2, operand2);
@@ -747,7 +770,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     if (negate_product) {
                         code.xorps(result, code.Const(xword, FP::FPInfo<FPT>::sign_mask));
                     }
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                     code.L(op2_done);
 
                     FCODE(ucomis)(operand3, operand3);
@@ -755,20 +778,20 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.ptest(operand3, xmm0);
                     code.jnz(op3_done, code.T_NEAR);
                     code.vorps(result, operand3, xmm0);
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                     code.L(op3_done);
 
                     // at this point, all SNaNs have been handled
                     // if op1 was not a QNaN and op2 is, negate the result
                     if (negate_product) {
                         FCODE(ucomis)(operand1, operand1);
-                        code.jp(*end);
+                        code.jp(*end, code.T_NEAR);
                         FCODE(ucomis)(operand2, operand2);
-                        code.jnp(*end);
+                        code.jnp(*end, code.T_NEAR);
                         code.xorps(result, code.Const(xword, FP::FPInfo<FPT>::sign_mask));
                     }
 
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                 }
             });
 
@@ -1383,11 +1406,11 @@ void EmitX64::EmitFPSqrt64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPSub32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss, &Xbyak::CodeGenerator::vsubss);
 }
 
 void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd, &Xbyak::CodeGenerator::vsubsd);
 }
 
 static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {

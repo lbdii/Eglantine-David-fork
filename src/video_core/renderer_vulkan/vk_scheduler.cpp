@@ -19,7 +19,12 @@
 
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
+#include "common/deferred_work.h"
+#include "common/nx2_regions.h"
+#include "common/scope_exit.h"
 #include "common/logging.h"
+#include "common/nx2_sched_trace.h"
+#include "common/nx2_wait_address.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -31,11 +36,17 @@
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_nx2_gpu_pause.h"
+#include "video_core/renderer_vulkan/vk_nx2_gpu_timer.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+#ifdef _WIN32
+extern "C" char __ImageBase;
+#endif
 
 namespace Vulkan {
 
@@ -60,6 +71,7 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
       upload_batch{std::make_unique<UploadBatch>()} {
 
     AcquireNewChunk();
+    Nx2GpuPause::Get().Init(device);
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
 }
@@ -67,6 +79,9 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
 Scheduler::~Scheduler() = default;
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+    if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+        VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
+    }
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
@@ -168,6 +183,35 @@ VkResult Scheduler::FlushForWait(u64 tick) try {
 }
 
 void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+    // v253: EDEN_NX2_FINISH_LOG=<ms> logs Finish calls that wait at least that long, with the
+    // callers' addresses (offsets from the image base, for llvm-symbolizer).
+    static const long long finish_log_ms = [] {
+        const char* value = std::getenv("EDEN_NX2_FINISH_LOG");
+        return value != nullptr ? std::strtoll(value, nullptr, 10) : 0LL;
+    }();
+    const auto finish_begin = std::chrono::steady_clock::now();
+    void* const caller0 = __builtin_return_address(0);
+    SCOPE_EXIT {
+        if (finish_log_ms > 0) {
+            const auto took = std::chrono::steady_clock::now() - finish_begin;
+            if (took > std::chrono::milliseconds{finish_log_ms}) {
+#ifdef _WIN32
+                const auto base = reinterpret_cast<uintptr_t>(&__ImageBase);
+#else
+                const uintptr_t base = 0;
+#endif
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 400) {
+                    LOG_WARNING(Render_Vulkan, "Finish waited {:.1f} ms, caller {:#x}",
+                                std::chrono::duration<double, std::milli>(took).count(),
+                                reinterpret_cast<uintptr_t>(caller0) - base);
+                }
+            }
+        }
+    };
+    if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+        VideoCommon::GpuSplit::CheckOwner("Scheduler::Finish");
+    }
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Finish");
     }
@@ -194,7 +238,9 @@ void Scheduler::WaitWorker() {
     // Ensure the queue is drained.
     {
         std::unique_lock ql{queue_mutex};
+        ++queue_waiters;
         event_cv.wait(ql, [this] { return work_queue.empty(); });
+        --queue_waiters;
     }
 
     // Now wait for execution to finish.
@@ -222,10 +268,17 @@ void Scheduler::DispatchWork() {
             wake = worker_waiting;
         }
         if (wake) {
-            event_cv.notify_all();
+            WakeWorker();
         }
         AcquireNewChunk();
     }
+}
+
+void Scheduler::WakeWorker() {
+    // v310: WaitOnAddress instead of a condition variable, whose notify_all was three system calls
+    // here (1% of the GPU thread).
+    work_signal.fetch_add(1, std::memory_order_seq_cst);
+    Common::Nx2WaitAddress::NotifyAll(work_signal);
 }
 
 void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
@@ -376,6 +429,9 @@ void Scheduler::FlushDeferredClear() {
 }
 
 void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
+    if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+        VideoCommon::GpuSplit::CheckOwner("Scheduler::RequestRenderpass");
+    }
     if (deferred_clear.framebuffer == framebuffer) {
         RealizeDeferredClear();
         return;
@@ -431,9 +487,12 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
         work = std::move(work_queue.front());
         work_queue.pop();
-        event_cv.notify_all();
+        if (queue_waiters != 0) {
+            event_cv.notify_all();
+        }
         return true;
     }};
+    const std::stop_callback wake_to_stop{stop_token, [this] { WakeWorker(); }};
 
     u64 last_compute_bind_report{};
     while (!stop_token.stop_requested()) {
@@ -443,10 +502,16 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             std::unique_lock lk{queue_mutex};
 
             // Wait for work.
-            event_cv.wait(lk, stop_token, [&] {
-                worker_waiting = !TryPopQueue(work);
-                return !worker_waiting;
-            });
+            while (!TryPopQueue(work) && !stop_token.stop_requested()) {
+                // Whoever pushes after this sees worker_waiting and moves work_signal on.
+                worker_waiting = true;
+                const u32 seen = work_signal.load(std::memory_order_seq_cst);
+                lk.unlock();
+                if (!stop_token.stop_requested()) {
+                    Common::Nx2WaitAddress::Wait(work_signal, seen);
+                }
+                lk.lock();
+            }
             worker_waiting = false;
 
             // If we've been asked to stop, we're done.
@@ -505,6 +570,7 @@ void Scheduler::AllocateWorkerCommandBuffer() {
         .pInheritanceInfo = nullptr,
     });
     current_upload_cmdbuf = {};
+    Nx2GpuPause::Get().Begin(current_cmdbuf);
 }
 
 vk::CommandBuffer Scheduler::EnsureUploadCommandBuffer() {
@@ -523,6 +589,7 @@ vk::CommandBuffer Scheduler::EnsureUploadCommandBuffer() {
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             .pInheritanceInfo = nullptr,
         });
+        Nx2GpuPause::Get().BeginUpload(current_upload_cmdbuf);
         // Order reordered uploads after all commands from earlier submissions on this queue.
         current_upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, READ_BARRIER);
@@ -541,6 +608,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     EndPendingOperations();
     InvalidateState();
     draws_since_submit = 0;
+    Nx2GpuTimer::Get().Mark(*this, Nx2GpuTimer::End, 0);
 
     const u64 signal_value = master_semaphore->NextTick();
     Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
@@ -556,19 +624,28 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
                                                   WRITE_BARRIER);
             current_upload_cmdbuf.End();
         }
+        Nx2GpuPause::Get().End(cmdbuf);
         cmdbuf.End();
 
         if (on_submit) {
             on_submit();
         }
 
+        // The staging memory the commands read from.
+        Common::DeferredWork::Wait();
+        const auto submit_begin = std::chrono::steady_clock::now();
         VkResult result;
         {
             std::scoped_lock lock{submit_mutex};
+            const auto locked = std::chrono::steady_clock::now();
+            Nx2GpuPause::Get().NoteLock(submit_begin, locked);
             result = master_semaphore->SubmitQueue(cmdbuf, current_upload_cmdbuf, signal_semaphore,
                                                    wait_semaphore, signal_value);
         }
+        Common::Nx2SchedTrace::NoteGpu(Common::Nx2SchedTrace::Gpu::HostSubmit, signal_value);
         if (result == VK_SUCCESS) {
+            Nx2GpuPause::Get().Submitted(signal_value, submit_begin,
+                                         [this](u64 tick) { return master_semaphore->IsFree(tick); });
             // Log successful queue submission
             if (GPU::Logging::IsActive() &&
                 Settings::values.gpu_log_vulkan_calls.GetValue()) {
@@ -608,7 +685,9 @@ void Scheduler::InvalidateState() {
 void Scheduler::EndPendingOperations() {
     // Pause, don't reset: a submission can land between a guest's counter reset and its report,
     // and resetting here would drop the samples counted so far (the report then reads too low).
-    query_cache->CounterClose(VideoCommon::QueryType::ZPassPixelCount64);
+    if (query_cache != nullptr) {
+        query_cache->CounterClose(VideoCommon::QueryType::ZPassPixelCount64);
+    }
     EndRenderPass();
 }
 
@@ -629,7 +708,9 @@ void Scheduler::EndRenderPass()
             storage_writes_unordered = false;
         }
 
-        query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
+        if (query_cache != nullptr) {
+            query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
+        }
 
         // Log render pass end
         if (GPU::Logging::IsActive() &&
@@ -637,8 +718,12 @@ void Scheduler::EndRenderPass()
             GPU::Logging::GPULogger::GetInstance().LogRenderPassEnd();
         }
 
-        query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
-        query_cache->NotifySegment(false);
+        if (query_cache != nullptr) {
+            query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
+        }
+        if (query_cache != nullptr) {
+            query_cache->NotifySegment(false);
+        }
 
         Record([num_images = num_renderpass_images,
                 images = renderpass_images,
@@ -691,7 +776,9 @@ std::unique_ptr<Scheduler::CommandChunk> Scheduler::TakeReserveChunk() {
 
     if (chunk_reserve.empty()) {
         // If we don't have anything reserved, we need to make a new chunk.
-        return std::make_unique<CommandChunk>();
+        auto fresh = std::make_unique<CommandChunk>();
+        Common::Nx2Regions::Name(fresh.get(), sizeof(CommandChunk), "command chunks");
+        return fresh;
     }
     // Otherwise, we can just take from the reserve.
     std::unique_ptr<CommandChunk> reserved = std::move(chunk_reserve.back());
@@ -712,7 +799,13 @@ bool PassHoldEnabled() {
 
 void Scheduler::HoldPass() {
     // Only without VK_EXT_mesh_shader: mesh draws are emulated with compute dispatches then.
-    if (!PassHoldEnabled() || device.IsExtMeshShaderSupported()) {
+    // (Or, to compare, EDEN_NX2_TASK_HOLD=1, when only those with a task program are.)
+    static const bool task_hold = [] {
+        const char* const value = std::getenv("EDEN_NX2_TASK_HOLD");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!PassHoldEnabled() ||
+        (device.IsExtMeshShaderSupported() && !(task_hold && device.EmulatesTaskPrograms()))) {
         return;
     }
     if (pass_held) {
@@ -826,7 +919,7 @@ void Scheduler::ReleasePass() {
         wake = worker_waiting;
     }
     if (wake) {
-        event_cv.notify_all();
+        WakeWorker();
     }
     if (!chunk) {
         AcquireNewChunk();

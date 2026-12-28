@@ -21,7 +21,7 @@
 #include <optional>
 #include <utility>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "common/cityhash.h"
 #include "common/common_types.h"
 #include "common/div_ceil.h"
@@ -134,7 +134,24 @@ static std::vector<u64> MappedStoragePointerKeys(
     return keys;
 }
 
+static Shader::TextureType ConvertTextureTypeRaw(const Tegra::Texture::TICEntry& entry);
+
+/// An all-zero descriptor is no texture yet (a bindless handle read before the game wrote it):
+/// its type field would say 1D, and a shader built for 1D samples one row of the real 2D texture
+/// later on (Pokemon Z-A: white screen from its tone mapping pass). Assume 2D instead.
 static Shader::TextureType ConvertTextureType(const Tegra::Texture::TICEntry& entry) {
+    const auto* words = reinterpret_cast<const u32*>(&entry);
+    bool empty = true;
+    for (size_t i = 0; i < sizeof(entry) / sizeof(u32); ++i) {
+        empty &= words[i] == 0;
+    }
+    if (empty) {
+        return Shader::TextureType::Color2D;
+    }
+    return ConvertTextureTypeRaw(entry);
+}
+
+static Shader::TextureType ConvertTextureTypeRaw(const Tegra::Texture::TICEntry& entry) {
     switch (entry.texture_type) {
     case Tegra::Texture::TextureType::Texture1D:
         return Shader::TextureType::Color1D;
@@ -830,7 +847,7 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
         stage = program == Maxwell::ShaderType::VertexB && has_task ? Shader::Stage::Task
                                                                     : Shader::Stage::Mesh;
         mesh_registers = {regs.reg_array[Maxwell::MeshShaderA], regs.reg_array[Maxwell::MeshShaderB],
-                          regs.reg_array[Maxwell::MeshInitShader]};
+                          has_task ? regs.reg_array[Maxwell::MeshInitShader] : 0}; // MeshStateHash
         if (stage == Shader::Stage::Mesh && regs.IsShaderConfigEnabled(Maxwell::ShaderType::Geometry)) {
             const auto& geometry_pipeline{
                 regs.pipelines[static_cast<size_t>(Maxwell::ShaderType::Geometry)]};
@@ -899,7 +916,10 @@ std::optional<Shader::ReplaceConstant> GraphicsEnvironment::GetReplaceConstBuffe
 
 Shader::TextureType GraphicsEnvironment::ReadTextureType(u32 handle) {
     const auto entry{ReadTextureDescriptor(handle)};
-    const Shader::TextureType result{ConvertTextureType(entry)};
+    Shader::TextureType result{ConvertTextureType(entry)};
+    if (handle == 0 && result == Shader::TextureType::Color1D) {
+        result = Shader::TextureType::Color2D; // See ConvertTextureType.
+    }
     texture_types.emplace(handle, result);
     return result;
 }
@@ -1081,32 +1101,93 @@ ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_com
     }
 }
 
-u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
+bool ComputeEnvironment::Detach(Tegra::MaxwellDeviceMemoryManager& device_memory) {
+    constexpr u32 MaxTexturePoolLimit = (1U << 20) - 1;
+    const auto& regs{kepler_compute->regs};
     const auto& qmd{kepler_compute->launch_description};
-    ASSERT(((qmd.const_buffer_enable_mask.Value() >> cbuf_index) & 1) != 0);
-    const auto& cbuf{qmd.const_buffer_config[cbuf_index]};
+    if (regs.tic.limit > MaxTexturePoolLimit) {
+        return false;
+    }
+    const GPUVAddr pool_address{regs.tic.Address()};
+    const size_t pool_size{(size_t{regs.tic.limit} + 1) * sizeof(Tegra::Texture::TICEntry)};
+    const std::optional<DAddr> pool{gpu_memory->GpuToCpuAddress(pool_address)};
+    if (!pool || !gpu_memory->IsContinuousRange(pool_address, pool_size) ||
+        gpu_memory->IsMemoryDirty(pool_address, pool_size)) {
+        return false;
+    }
+    EngineSnapshot copy;
+    for (size_t index = 0; index < copy.const_buffers.size(); ++index) {
+        if (((qmd.const_buffer_enable_mask.Value() >> index) & 1) == 0) {
+            continue;
+        }
+        const auto& live{qmd.const_buffer_config[index]};
+        const u32 size{(std::min)(static_cast<u32>(live.size), u32{0x10000})};
+        // GPU-written constants are flushed as ReadCbufValue's Read does, here on the GPU thread.
+        copy.const_buffers[index].resize(size);
+        gpu_memory->ReadBlock(live.Address(), copy.const_buffers[index].data(), size);
+    }
+    copy.device_memory = &device_memory;
+    copy.texture_pool = *pool;
+    copy.texture_pool_limit = regs.tic.limit;
+    copy.via_header_index = qmd.linked_tsc != 0;
+    copy.native_tiling = gpu_memory->UsesNativeTiling();
+    snapshot = std::move(copy);
+    kepler_compute = nullptr;
+    return true;
+}
+
+void ComputeEnvironment::ReleaseSnapshotBuffers() noexcept {
+    if (snapshot) {
+        snapshot->const_buffers = {};
+    }
+}
+
+Tegra::Texture::TICEntry ComputeEnvironment::ReadTextureDescriptor(u32 handle) {
+    if (!snapshot) {
+        const auto& regs{kepler_compute->regs};
+        const auto& qmd{kepler_compute->launch_description};
+        return ReadTextureInfo(regs.tic.Address(), regs.tic.limit, qmd.linked_tsc != 0, handle);
+    }
+    const auto pair{Tegra::Texture::TexturePair(handle, snapshot->via_header_index)};
+    const u32 index{Tegra::Texture::TextureHeaderIndex(
+        pair.first, snapshot->texture_pool_limit,
+        Tegra::Texture::UsesHeaderByteOffsetHandles(snapshot->native_tiling))};
+    Tegra::Texture::TICEntry entry{};
+    if (index <= snapshot->texture_pool_limit) {
+        snapshot->device_memory->ReadBlockUnsafe(snapshot->texture_pool + index * sizeof(entry),
+                                                 &entry, sizeof(entry));
+    }
+    return entry;
+}
+
+u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     u32 value{};
-    if (cbuf_offset < cbuf.size) {
-        value = gpu_memory->Read<u32>(cbuf.Address() + cbuf_offset);
+    if (snapshot) {
+        const auto& bytes{snapshot->const_buffers[cbuf_index]};
+        if (size_t{cbuf_offset} + sizeof(value) <= bytes.size()) {
+            std::memcpy(&value, bytes.data() + cbuf_offset, sizeof(value));
+        }
+    } else {
+        const auto& qmd{kepler_compute->launch_description};
+        ASSERT(((qmd.const_buffer_enable_mask.Value() >> cbuf_index) & 1) != 0);
+        const auto& cbuf{qmd.const_buffer_config[cbuf_index]};
+        if (cbuf_offset < cbuf.size) {
+            value = gpu_memory->Read<u32>(cbuf.Address() + cbuf_offset);
+        }
     }
     cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
     return value;
 }
 
 Shader::TextureType ComputeEnvironment::ReadTextureType(u32 handle) {
-    const auto& regs{kepler_compute->regs};
-    const auto& qmd{kepler_compute->launch_description};
-    auto entry = ReadTextureInfo(regs.tic.Address(), regs.tic.limit, qmd.linked_tsc != 0, handle);
-    const Shader::TextureType result{ConvertTextureType(entry)};
+    const Shader::TextureType result{ConvertTextureType(ReadTextureDescriptor(handle))};
     texture_types.emplace(handle, result);
     return result;
 }
 
 Shader::TexturePixelFormat ComputeEnvironment::ReadTexturePixelFormat(u32 handle) {
-    const auto& regs{kepler_compute->regs};
-    const auto& qmd{kepler_compute->launch_description};
-    auto entry = ReadTextureInfo(regs.tic.Address(), regs.tic.limit, qmd.linked_tsc != 0, handle);
-    const Shader::TexturePixelFormat result(ConvertTexturePixelFormat(entry));
+    const Shader::TexturePixelFormat result(
+        ConvertTexturePixelFormat(ReadTextureDescriptor(handle)));
     texture_pixel_formats.emplace(handle, result);
     return result;
 }
@@ -1120,7 +1201,7 @@ u32 ComputeEnvironment::ReadViewportTransformState() {
     return viewport_transform_state;
 }
 
-void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state, u64 remaining) {
+void FileEnvironment::Deserialize(std::istream& file, bool with_mesh_state, u64 remaining) {
     u64 code_size{};
     u64 num_texture_types{};
     u64 num_texture_pixel_formats{};
@@ -1223,6 +1304,21 @@ void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state, u64
                             Shader::Ampere::HasNativeAddressMap(code);
 }
 
+u64 FileEnvironment::ClearMeshInitRegister() {
+    if (stage != Shader::Stage::Mesh || mesh_registers[2] == 0) {
+        return 0;
+    }
+    std::array<u32, 3 + 20> state{mesh_registers[0], mesh_registers[1], mesh_registers[2]};
+    static_assert(sizeof(mesh_primitive_header) == 20 * sizeof(u32));
+    std::memcpy(state.data() + 3, &mesh_primitive_header, sizeof(mesh_primitive_header));
+    const auto hash = [&state] {
+        return Common::CityHash64(reinterpret_cast<const char*>(state.data()), sizeof(state)) | 1;
+    };
+    const u64 before = hash();
+    state[2] = mesh_registers[2] = 0;
+    return before ^ hash();
+}
+
 void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
 }
@@ -1272,13 +1368,40 @@ std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {
     return VideoCommon::MappedStoragePointerKeys(storage_pointer_types);
 }
 
+bool GuessMissing::StoragePointer(u32 index, u32 offset, bool indirect) const {
+    if (index == 0) {
+        return storage_pointer_bank0;
+    }
+    if (index != 4 || oot_tables == 0) {
+        return storage_pointer_other;
+    }
+    asked_tables = true;
+    if (offset % 0x10 != 0 || offset >= (indirect ? 0xe0U : 0x180U) ||
+        (indirect && offset >= 0x40 && offset < 0x80)) {
+        return false;
+    }
+    switch (offset) {
+    case 0x90:
+    case 0x130:
+        return oot_tables != 2;
+    case 0xc0:
+    case 0x160:
+        return oot_tables != 3;
+    case 0xd0:
+    case 0x170:
+        return oot_tables == 1 || (oot_tables == 5 && !indirect);
+    default:
+        return true;
+    }
+}
+
 /// Recorded classification of the constant buffer word at `index`/`offset` as a storage buffer
 /// pointer. Without a record, the guess when one is set, else throws.
 bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
     const auto it = storage_pointer_types.find(MakeCbufKey(index, offset));
     if (it == storage_pointer_types.end()) {
         if (guess) {
-            return index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
+            return guess->StoragePointer(index, offset, false);
         }
         throw Shader::LogicError("Uncached storage pointer classification");
     }
@@ -1290,7 +1413,7 @@ bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, 
     const auto it = storage_pointer_types.find(MakeIndirectCbufKey(index, offset, indirect));
     if (it == storage_pointer_types.end()) {
         if (guess) {
-            return index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
+            return guess->StoragePointer(index, offset, true);
         }
         throw Shader::LogicError("Uncached storage pointer table classification");
     }
@@ -1325,6 +1448,9 @@ Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
             return guess->texture_type;
         }
         throw Shader::LogicError("Uncached read texture type");
+    }
+    if (handle == 0 && it->second == Shader::TextureType::Color1D) {
+        return Shader::TextureType::Color2D; // See ConvertTextureType.
     }
     return it->second;
 }

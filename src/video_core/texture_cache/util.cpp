@@ -12,16 +12,21 @@
 // A copy of the code can be obtained from https://github.com/Ryujinx/Ryujinx
 // The sections using code from Ryujinx are marked with a link to the original version
 
+#include <atomic>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "common/parallel_slices.h"
+#include "video_core/fast_assert.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/div_ceil.h"
@@ -610,7 +615,34 @@ u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
 }
 
 bool AstcDataLooksOpaque(std::span<const u8> data) noexcept {
-    return Tegra::Texture::ASTC::IsOpaque(data);
+    std::atomic<bool> opaque{true};
+    Common::ParallelBytes(data.size(), [&](size_t begin, size_t bytes) {
+        if (opaque.load(std::memory_order_relaxed) &&
+            !Tegra::Texture::ASTC::IsOpaque(data.subspan(begin, bytes))) {
+            opaque.store(false, std::memory_order_relaxed);
+        }
+    });
+    return opaque.load(std::memory_order_relaxed);
+}
+
+bool AstcDataLooksOpaque(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, size_t size) {
+    // v377: the whole texture was copied aside first (then read again to upload it), even when its
+    // first blocks have alpha. A piece stays in the processor's cache while it is looked at.
+    constexpr size_t Piece = 64 * 1024;
+    std::atomic<bool> opaque{true};
+    Common::ParallelBytes(size, [&](size_t begin, size_t bytes) {
+        static thread_local Common::ScratchBuffer<u8> piece;
+        piece.resize_destructive(Piece);
+        for (size_t offset = 0; offset < bytes && opaque.load(std::memory_order_relaxed);
+             offset += Piece) {
+            const size_t length = (std::min)(Piece, bytes - offset);
+            gpu_memory.ReadBlockUnsafe(gpu_addr + begin + offset, piece.data(), length);
+            if (!Tegra::Texture::ASTC::IsOpaque(std::span<const u8>{piece.data(), length})) {
+                opaque.store(false, std::memory_order_relaxed);
+            }
+        }
+    });
+    return opaque.load(std::memory_order_relaxed);
 }
 
 u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
@@ -927,6 +959,10 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
         const u32 stride_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
         size_t guest_layer_offset = 0;
 
+        if (input.empty()) { // Only the copies (UnswizzleCopies)
+            host_offset += host_bytes_per_layer * num_layers;
+            continue;
+        }
         for (s32 layer = 0; layer < info.resources.layers; ++layer) {
             const std::span<u8> dst = output.subspan(host_offset);
             const std::span<const u8> src = input.subspan(guest_offset + guest_layer_offset);
@@ -1135,7 +1171,19 @@ std::vector<BufferImageCopy> UnswizzleImageRects(Tegra::MemoryManager& gpu_memor
     const Extent2D block_size = DefaultBlockSize(info.format);
     std::vector<BufferImageCopy> copies;
     copies.reserve(rects.size());
-    std::vector<u8> swizzled;
+    // v501: the rows of blocks, converted by several threads: a third of the frames in which Mario
+    // Kart World loads a piece of its world. Not left for later like other uploads: a copy by the
+    // CPU further on in the frame may write the same memory.
+    struct RowJob {
+        GPUVAddr address;
+        size_t swizzled_bytes;
+        size_t output_offset;
+        size_t bytes;
+        u32 width;
+        u32 rows;
+        u32 block_height;
+    };
+    std::vector<RowJob> jobs;
     size_t output_offset = 0;
     for (const LevelRect& rect : rects) {
         const BlockLinearLevel& level = levels[rect.level];
@@ -1143,7 +1191,6 @@ std::vector<BufferImageCopy> UnswizzleImageRects(Tegra::MemoryManager& gpu_memor
         const u32 width = blocks.num_blocks * level.block_texels / block_size.width;
         const size_t linear_row_bytes = size_t{width} << bpp_log2;
         const size_t swizzled_row_bytes = size_t{blocks.num_blocks} * level.block_bytes;
-        swizzled.resize(swizzled_row_bytes);
         // Unswizzled GOB rows are contiguous in staging. One copy covers the rectangle even
         // when its first or last row only uses part of the GOB.
         const size_t first_row_skip = (rect.y % level.block_rows) / block_size.height;
@@ -1163,12 +1210,39 @@ std::vector<BufferImageCopy> UnswizzleImageRects(Tegra::MemoryManager& gpu_memor
             const GPUVAddr row_addr =
                 gpu_addr + static_cast<u64>(rect.layer) * info.layer_stride + level.offset +
                 (u64{row} * level.blocks_per_row + blocks.first_block) * level.block_bytes;
-            gpu_memory.ReadBlockUnsafe(row_addr, swizzled.data(), swizzled_row_bytes);
-            UnswizzleTexture(output.subspan(output_offset, bytes), swizzled, 1U << bpp_log2, width,
-                             rows, 1, level.block_height, 0, 0, info.native_tiling);
+            jobs.push_back({row_addr, swizzled_row_bytes, output_offset, bytes, width, rows,
+                            level.block_height});
             output_offset += bytes;
         }
     }
+    const auto convert = [&](size_t begin, size_t end) {
+        static thread_local std::vector<u8> swizzled;
+        for (size_t index = begin; index < end; ++index) {
+            const RowJob& job = jobs[index];
+            swizzled.resize(job.swizzled_bytes);
+            gpu_memory.ReadBlockUnsafe(job.address, swizzled.data(), job.swizzled_bytes);
+            UnswizzleTexture(output.subspan(job.output_offset, job.bytes), swizzled,
+                             1U << bpp_log2, job.width, job.rows, 1, job.block_height, 0, 0,
+                             info.native_tiling);
+        }
+    };
+    constexpr size_t SliceBytes = 256 * 1024;
+    if (output_offset < SliceBytes * 2) {
+        convert(0, jobs.size());
+        return copies;
+    }
+    std::vector<size_t> starts;
+    size_t in_slice = SliceBytes;
+    for (size_t index = 0; index < jobs.size(); ++index) {
+        if (in_slice >= SliceBytes) {
+            starts.push_back(index);
+            in_slice = 0;
+        }
+        in_slice += jobs[index].bytes;
+    }
+    starts.push_back(jobs.size());
+    Common::ParallelSlices(starts.size() - 1,
+                           [&](size_t slice) { convert(starts[slice], starts[slice + 1]); });
     return copies;
 }
 
@@ -1298,15 +1372,32 @@ UnswizzlePlan PlanUnswizzleImageRows(
 
 void ExecuteUnswizzlePlan(Tegra::MemoryManager& gpu_memory, const UnswizzlePlan& plan,
                          std::span<u8> output) {
-    std::vector<u8> run;
-    for (const auto& r : plan.runs) {
-        run.resize(r.guest_bytes);
+    // Each run writes its own part of the output: groups of them on several threads.
+    constexpr size_t GroupBytes = 256 * 1024;
+    const auto execute = [&](const UnswizzleRowRun& r) {
+        static thread_local Common::ScratchBuffer<u8> run;
+        run.resize_destructive(r.guest_bytes);
         gpu_memory.ReadBlockUnsafe(r.src_addr, run.data(), r.guest_bytes);
         Tegra::Texture::UnswizzleTexture(output.subspan(r.host_offset, r.host_bytes),
                                          run, 1U << plan.bpp_log2, r.run_tiles, r.tile_rows, 1,
                                          r.block.height, r.block.depth, r.run_alignment,
                                          plan.native_tiling);
+    };
+    size_t bytes = 0;
+    for (const auto& r : plan.runs) {
+        bytes += r.guest_bytes;
     }
+    if (bytes < 3 * GroupBytes || plan.runs.size() < 4) {
+        std::ranges::for_each(plan.runs, execute);
+        return;
+    }
+    const size_t runs = plan.runs.size();
+    const size_t group = (std::max<size_t>)(1, runs * GroupBytes / bytes);
+    Common::ParallelSlices(Common::DivCeil(runs, group), [&](size_t index) {
+        for (size_t i = index * group; i < (std::min)(runs, (index + 1) * group); ++i) {
+            execute(plan.runs[i]);
+        }
+    });
 }
 
 void ConvertedLayout(const ImageInfo& info, std::span<BufferImageCopy> copies) {
@@ -1513,9 +1604,24 @@ boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(const I
     return params;
 }
 
+namespace {
+constexpr size_t LargeImageBytes = 32 * 1024 * 1024;
+std::mutex saved_large_images_mutex;
+std::unordered_set<GPUVAddr> saved_large_images;
+} // Anonymous namespace
+
+bool WasLargeImageSavedToGuest(GPUVAddr gpu_addr) {
+    std::scoped_lock lock{saved_large_images_mutex};
+    return saved_large_images.contains(gpu_addr);
+}
+
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
                   Common::ScratchBuffer<u8>& tmp_buffer) {
+    if (memory.size() >= LargeImageBytes) {
+        std::scoped_lock lock{saved_large_images_mutex};
+        saved_large_images.insert(gpu_addr);
+    }
     const bool is_pitch_linear = info.type == ImageType::Linear;
     for (const BufferImageCopy& copy : copies) {
         if (is_pitch_linear) {
@@ -1617,6 +1723,30 @@ bool CanShareAttachmentStorage(const ImageInfo& lhs, const ImageInfo& rhs) {
            CalculateGuestSizeInBytes(lhs) == CalculateGuestSizeInBytes(rhs);
 }
 
+bool CanHostAttachmentPrefix(const ImageInfo& existing, const ImageInfo& candidate) {
+    // v175 (EDEN_NX2_RT_PREFIX, on unless =0): a render target that is the first rows of a
+    // larger one at the same address, with the same row pitch in blocks, is the larger one's
+    // top-left corner in guest memory: render into the larger image. Dynamic-resolution targets
+    // (Ocarina of Time: one address at 439-464 px, a new size most frames) were otherwise
+    // created, joined and deleted every frame, with every texture view of them.
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_RT_PREFIX");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled || existing.size.width < candidate.size.width ||
+        existing.size.height < candidate.size.height) {
+        return false;
+    }
+    ImageInfo same_height = candidate;
+    same_height.size.height = existing.size.height;
+    // Everything but the height must match (same format, block shape, tiling, samples), with
+    // the same aligned width (row pitch).
+    if (!CanShareAttachmentStorage(existing, same_height)) {
+        return false;
+    }
+    return CalculateGuestSizeInBytes(candidate) <= CalculateGuestSizeInBytes(existing);
+}
+
 bool IsAttachmentBackingUsable(const ImageBase& image) {
     constexpr auto unsupported = ImageFlagBits::Remapped | ImageFlagBits::Unbacked |
                                  ImageFlagBits::TrimmedLevels | ImageFlagBits::Rescaled |
@@ -1694,14 +1824,27 @@ std::optional<SubresourceBase> FindSubresource(const ImageInfo& candidate, const
     }
     const ImageInfo& existing = image.info;
     if (True(options & RelaxedOptions::RenderTarget) && candidate_addr == image.gpu_addr &&
-        IsAttachmentBackingUsable(image) && CanShareAttachmentStorage(existing, candidate) &&
-        existing.size.width >= candidate.size.width && existing.size.height >= candidate.size.height) {
+        IsAttachmentBackingUsable(image) &&
+        ((CanShareAttachmentStorage(existing, candidate) &&
+          existing.size.width >= candidate.size.width &&
+          existing.size.height >= candidate.size.height) ||
+         CanHostAttachmentPrefix(existing, candidate))) {
         return base;
     }
     // Render targets can pad the width to a GOB while the multisample descriptor contains the
     // logical extent. Join them as aliases, leaving each host image with its declared dimensions.
     if (True(options & RelaxedOptions::Size) && candidate_addr == image.gpu_addr &&
         candidate.num_samples > 1 && CanShareAttachmentStorage(existing, candidate)) {
+        return base;
+    }
+    // v390: a texture that is the first rows of a larger render target is an alias of it. Such a
+    // target can be drawn into the larger image (CanHostAttachmentPrefix), and a texture of its own
+    // size must then see what was drawn: Ocarina of Time blurs the shadow of a speech bubble's
+    // text through a shared scratch target, and read an old image instead (a dark rectangle).
+    if (options == (RelaxedOptions::Size | RelaxedOptions::Format) &&
+        candidate_addr == image.gpu_addr && candidate.num_samples == 1 &&
+        GetFormatType(candidate.format) == SurfaceType::ColorTexture &&
+        CanHostAttachmentPrefix(existing, candidate)) {
         return base;
     }
     if (True(options & RelaxedOptions::Format)) {

@@ -34,24 +34,125 @@ using RangeSetsAllocator =
                                boost::details::pool::default_mutex, 1024, 2048>;
 }
 
-// Sorted, disjoint, non-touching ranges in one array. The buffer cache looks these up tens of
-// thousands of times a frame and most lookups miss; sets stay small (Ocarina of Time: ~200 ranges
-// at a subtract, 763 at most), so moving a few hundred bytes on an insert costs less than tree
-// nodes from a locked pool.
+// Sorted, disjoint, non-touching ranges, in small blocks. The buffer cache looks these up tens of
+// thousands of times a frame and most lookups miss. One array was enough for Ocarina of Time (~200
+// ranges), but Donkey Kong Bananza holds so many that the moves of an erase took 28 % of the GPU
+// back thread: a change now moves one block only.
 template <typename AddressType>
 struct RangeSet<AddressType>::RangeSetImpl {
     struct Range {
         AddressType lower;
         AddressType upper;
     };
-    using Iterator = typename std::vector<Range>::iterator;
-    using ConstIterator = typename std::vector<Range>::const_iterator;
+    using Block = std::vector<Range>;
+    using Pairs = std::vector<std::pair<AddressType, AddressType>>;
 
-    /// The first range ending after `address`, the first that could overlap what starts there.
-    ConstIterator FirstEndingAfter(AddressType address) const {
-        return std::upper_bound(
-            m_ranges.begin(), m_ranges.end(), address,
-            [](AddressType value, const Range& range) { return value < range.upper; });
+    static constexpr size_t MaxBlock = 128;
+    static constexpr size_t FillBlock = 96;
+
+    /// A range: its block, and its place there. The end is {number of blocks, 0}.
+    struct Place {
+        size_t block;
+        size_t index;
+        bool operator==(const Place&) const = default;
+    };
+
+    /// The first range whose end is after `address` (or_at: after or at it).
+    template <bool or_at>
+    Place FirstEnding(AddressType address) const {
+        const auto before = [address](AddressType upper) {
+            return or_at ? upper < address : upper <= address;
+        };
+        const size_t block = static_cast<size_t>(
+            std::partition_point(m_ends.begin(), m_ends.end(), before) - m_ends.begin());
+        if (block == m_blocks.size()) {
+            return {block, 0};
+        }
+        const Block& in = m_blocks[block];
+        const auto it = std::partition_point(
+            in.begin(), in.end(), [&before](const Range& range) { return before(range.upper); });
+        return {block, static_cast<size_t>(it - in.begin())};
+    }
+
+    const Range* At(const Place& place) const {
+        return place.block < m_blocks.size() ? &m_blocks[place.block][place.index] : nullptr;
+    }
+
+    void Next(Place& place) const {
+        if (++place.index == m_blocks[place.block].size()) {
+            ++place.block;
+            place.index = 0;
+        }
+    }
+
+    void Insert(Place place, Range range) {
+        if (m_blocks.empty()) {
+            m_blocks.emplace_back().push_back(range);
+            m_ends.push_back(range.upper);
+            m_count = 1;
+            return;
+        }
+        if (place.block == m_blocks.size()) { // After the last one
+            --place.block;
+            place.index = m_blocks[place.block].size();
+        }
+        if (m_blocks[place.block].size() >= MaxBlock) {
+            // Filled from its end: the next block starts empty. Else in halves.
+            Block& full = m_blocks[place.block];
+            const bool at_end =
+                place.block + 1 == m_blocks.size() && place.index == full.size();
+            const size_t keep = at_end ? FillBlock : full.size() / 2;
+            Block rest(full.begin() + static_cast<std::ptrdiff_t>(keep), full.end());
+            full.resize(keep);
+            m_ends[place.block] = full.back().upper;
+            const auto after = static_cast<std::ptrdiff_t>(place.block) + 1;
+            m_ends.insert(m_ends.begin() + after, rest.back().upper);
+            m_blocks.insert(m_blocks.begin() + after, std::move(rest));
+            if (place.index > keep) {
+                ++place.block;
+                place.index -= keep;
+            }
+        }
+        Block& in = m_blocks[place.block];
+        in.insert(in.begin() + static_cast<std::ptrdiff_t>(place.index), range);
+        m_ends[place.block] = in.back().upper;
+        ++m_count;
+    }
+
+    /// Erases [from, to).
+    void Erase(Place from, const Place& to) {
+        if (from == to) {
+            return;
+        }
+        const auto cut = [this](size_t block, size_t begin, size_t end) {
+            Block& in = m_blocks[block];
+            in.erase(in.begin() + static_cast<std::ptrdiff_t>(begin),
+                     in.begin() + static_cast<std::ptrdiff_t>(end));
+            m_count -= end - begin;
+            if (!in.empty()) {
+                m_ends[block] = in.back().upper;
+            }
+        };
+        size_t gone_begin = from.block;
+        size_t gone_end = to.block;
+        if (from.block == to.block) {
+            cut(from.block, from.index, to.index); // Never the whole block: `to` is in it
+            return;
+        }
+        if (to.block < m_blocks.size() && to.index != 0) {
+            cut(to.block, 0, to.index);
+        }
+        if (from.index != 0) {
+            cut(from.block, from.index, m_blocks[from.block].size());
+            ++gone_begin;
+        }
+        for (size_t block = gone_begin; block < gone_end; ++block) {
+            m_count -= m_blocks[block].size();
+        }
+        m_blocks.erase(m_blocks.begin() + static_cast<std::ptrdiff_t>(gone_begin),
+                       m_blocks.begin() + static_cast<std::ptrdiff_t>(gone_end));
+        m_ends.erase(m_ends.begin() + static_cast<std::ptrdiff_t>(gone_begin),
+                     m_ends.begin() + static_cast<std::ptrdiff_t>(gone_end));
     }
 
     void Add(AddressType base_address, size_t size) {
@@ -60,24 +161,29 @@ struct RangeSet<AddressType>::RangeSetImpl {
             return;
         }
         // Ranges that touch the new one join it: the first ending at or after its start...
-        auto first = std::lower_bound(
-            m_ranges.begin(), m_ranges.end(), base_address,
-            [](const Range& range, AddressType value) { return range.upper < value; });
-        if (first == m_ranges.end()) {
-            m_ranges.push_back(Range{base_address, end_address});
+        const Place first = FirstEnding<true>(base_address);
+        const Range* const found = At(first);
+        if (found == nullptr || found->lower > end_address) {
+            Insert(first, Range{base_address, end_address});
             return;
         }
         // ...up to the first starting after its end.
-        const auto last = std::upper_bound(
-            first, m_ranges.end(), end_address,
-            [](AddressType value, const Range& range) { return value < range.lower; });
-        if (first == last) {
-            m_ranges.insert(first, Range{base_address, end_address});
-            return;
+        AddressType upper = end_address;
+        Place last = first;
+        for (const Range* range = found; range != nullptr && range->lower <= end_address;
+             range = At(last)) {
+            upper = (std::max)(upper, range->upper);
+            Next(last);
         }
-        first->lower = (std::min)(first->lower, base_address);
-        first->upper = (std::max)((last - 1)->upper, end_address);
-        m_ranges.erase(first + 1, last);
+        Range& joined = m_blocks[first.block][first.index];
+        joined.lower = (std::min)(joined.lower, base_address);
+        joined.upper = upper;
+        Place second = first;
+        Next(second);
+        if (first.index + 1 == m_blocks[first.block].size()) {
+            m_ends[first.block] = upper;
+        }
+        Erase(second, last);
     }
 
     void Subtract(AddressType base_address, size_t size) {
@@ -85,40 +191,156 @@ struct RangeSet<AddressType>::RangeSetImpl {
         if (end_address <= base_address) {
             return;
         }
-        const auto first = m_ranges.begin() + (FirstEndingAfter(base_address) - m_ranges.cbegin());
-        const auto last = std::lower_bound(
-            first, m_ranges.end(), end_address,
-            [](const Range& range, AddressType value) { return range.lower < value; });
-        if (first == last) {
+        Place first = FirstEnding<false>(base_address);
+        const Range* const found = At(first);
+        if (found == nullptr || found->lower >= end_address) {
             return;
         }
-        const AddressType left_lower = first->lower;
-        const AddressType right_upper = (last - 1)->upper;
-        const bool keep_left = left_lower < base_address;
-        const bool keep_right = end_address < right_upper;
-        if (keep_left && keep_right && last - first == 1) {
-            // Cut out of the middle of one range: it becomes two.
-            first->upper = base_address;
-            m_ranges.insert(last, Range{end_address, right_upper});
+        if (found->lower < base_address) {
+            const AddressType right_upper = found->upper;
+            m_blocks[first.block][first.index].upper = base_address;
+            if (first.index + 1 == m_blocks[first.block].size()) {
+                m_ends[first.block] = base_address;
+            }
+            // Its place in its block, kept even past the end: where the next one goes.
+            if (end_address < right_upper) {
+                // Cut out of the middle of one range: it becomes two.
+                Insert({first.block, first.index + 1}, Range{end_address, right_upper});
+                return;
+            }
+            Next(first);
+        }
+        Place last = first;
+        for (const Range* range = At(last); range != nullptr && range->lower < end_address;
+             range = At(last)) {
+            if (range->upper > end_address) {
+                m_blocks[last.block][last.index].lower = end_address;
+                break;
+            }
+            Next(last);
+        }
+        Erase(first, last);
+    }
+
+    void AddMany(Pairs& adds) {
+        std::erase_if(adds, [](const auto& add) { return add.second <= add.first; });
+        if (adds.empty()) {
             return;
         }
-        Iterator erase_from = first;
-        Iterator erase_to = last;
-        if (keep_left) {
-            first->upper = base_address;
-            ++erase_from;
+        if (adds.size() * 16 < m_count) { // Few, for a set of this size: one by one
+            for (const auto& [lower, upper] : adds) {
+                Add(lower, static_cast<size_t>(upper - lower));
+            }
+            return;
         }
-        if (keep_right) {
-            --erase_to;
-            erase_to->lower = end_address;
+        std::sort(adds.begin(), adds.end());
+        std::vector<Range> out;
+        out.reserve(m_count + adds.size());
+        const auto push = [&out](AddressType lower, AddressType upper) {
+            // Overlapping or touching ranges join, as in Add.
+            if (!out.empty() && lower <= out.back().upper) {
+                out.back().upper = (std::max)(out.back().upper, upper);
+            } else {
+                out.push_back(Range{lower, upper});
+            }
+        };
+        size_t a = 0;
+        ForEach([&](AddressType lower, AddressType upper) {
+            for (; a < adds.size() && adds[a].first < lower; ++a) {
+                push(adds[a].first, adds[a].second);
+            }
+            push(lower, upper);
+        });
+        for (; a < adds.size(); ++a) {
+            push(adds[a].first, adds[a].second);
         }
-        m_ranges.erase(erase_from, erase_to);
+        Fill(out);
+    }
+
+    void SubtractMany(Pairs& cuts) {
+        // An empty cut would split a range in two that touch.
+        std::erase_if(cuts, [](const auto& cut) { return cut.second <= cut.first; });
+        if (cuts.empty() || m_count == 0) {
+            return;
+        }
+        // A few cuts: in place, without rebuilding the set.
+        if (cuts.size() <= 8 || cuts.size() * 16 < m_count) {
+            for (const auto& [lower, upper] : cuts) {
+                if (upper > lower) {
+                    Subtract(lower, static_cast<size_t>(upper - lower));
+                }
+            }
+            return;
+        }
+        std::sort(cuts.begin(), cuts.end());
+        size_t merged = 0;
+        for (size_t i = 1; i < cuts.size(); ++i) {
+            if (cuts[i].first <= cuts[merged].second) {
+                cuts[merged].second = (std::max)(cuts[merged].second, cuts[i].second);
+            } else {
+                cuts[++merged] = cuts[i];
+            }
+        }
+        cuts.resize(merged + 1);
+        std::vector<Range> out;
+        out.reserve(m_count + cuts.size());
+        size_t first_cut = 0;
+        ForEach([&](AddressType lower, AddressType upper) {
+            while (first_cut < cuts.size() && cuts[first_cut].second <= lower) {
+                ++first_cut;
+            }
+            for (size_t k = first_cut; k < cuts.size() && cuts[k].first < upper; ++k) {
+                if (cuts[k].second <= lower) {
+                    continue;
+                }
+                if (cuts[k].first > lower) {
+                    out.push_back(Range{lower, cuts[k].first});
+                }
+                lower = (std::max)(lower, cuts[k].second);
+                if (lower >= upper) {
+                    break;
+                }
+            }
+            if (lower < upper) {
+                out.push_back(Range{lower, upper});
+            }
+        });
+        Fill(out);
+    }
+
+    /// The whole set from sorted ranges.
+    void Fill(const std::vector<Range>& ranges) {
+        Clear();
+        for (size_t begin = 0; begin < ranges.size(); begin += FillBlock) {
+            const size_t end = (std::min)(begin + FillBlock, ranges.size());
+            m_blocks.emplace_back(ranges.begin() + static_cast<std::ptrdiff_t>(begin),
+                                  ranges.begin() + static_cast<std::ptrdiff_t>(end));
+            m_ends.push_back(m_blocks.back().back().upper);
+        }
+        m_count = ranges.size();
+    }
+
+    void Clear() {
+        m_blocks.clear();
+        m_ends.clear();
+        m_count = 0;
+    }
+
+    /// `other` is left empty: a moved-from container is only "valid but unspecified", and callers
+    /// hand ranges over by moving and then keep adding to the source (AccumulateFlushes).
+    void Take(RangeSetImpl& other) {
+        m_blocks = std::move(other.m_blocks);
+        m_ends = std::move(other.m_ends);
+        m_count = other.m_count;
+        other.Clear();
     }
 
     template <typename Func>
     void ForEach(Func&& func) const {
-        for (const Range& range : m_ranges) {
-            func(range.lower, range.upper);
+        for (const Block& block : m_blocks) {
+            for (const Range& range : block) {
+                func(range.lower, range.upper);
+            }
         }
     }
 
@@ -129,13 +351,17 @@ struct RangeSet<AddressType>::RangeSetImpl {
         if (end_address <= start_address) {
             return;
         }
-        for (auto it = FirstEndingAfter(start_address);
-             it != m_ranges.end() && it->lower < end_address; ++it) {
-            func((std::max)(it->lower, start_address), (std::min)(it->upper, end_address));
+        Place place = FirstEnding<false>(start_address);
+        for (const Range* range = At(place); range != nullptr && range->lower < end_address;
+             range = At(place)) {
+            func((std::max)(range->lower, start_address), (std::min)(range->upper, end_address));
+            Next(place);
         }
     }
 
-    std::vector<Range> m_ranges;
+    std::vector<Block> m_blocks;      ///< None is empty
+    std::vector<AddressType> m_ends;  ///< Where the last range of each block ends
+    size_t m_count = 0;
 };
 
 template <typename AddressType>
@@ -239,17 +465,13 @@ RangeSet<AddressType>::~RangeSet() = default;
 template <typename AddressType>
 RangeSet<AddressType>::RangeSet(RangeSet&& other) {
     m_impl = std::make_unique<RangeSet<AddressType>::RangeSetImpl>();
-    m_impl->m_ranges = std::move(other.m_impl->m_ranges);
-    // A moved-from container is only "valid but unspecified". Callers hand ranges over by
-    // moving and then keep adding to the source (BufferCache::AccumulateFlushes).
-    other.m_impl->m_ranges.clear();
+    m_impl->Take(*other.m_impl);
 }
 
 template <typename AddressType>
 RangeSet<AddressType>& RangeSet<AddressType>::operator=(RangeSet&& other) {
     if (this != &other) {
-        m_impl->m_ranges = std::move(other.m_impl->m_ranges);
-        other.m_impl->m_ranges.clear();
+        m_impl->Take(*other.m_impl);
     }
     return *this;
 }
@@ -265,24 +487,33 @@ void RangeSet<AddressType>::Subtract(AddressType base_address, size_t size) {
 }
 
 template <typename AddressType>
+void RangeSet<AddressType>::SubtractMany(std::vector<std::pair<AddressType, AddressType>>& cuts) {
+    m_impl->SubtractMany(cuts);
+}
+
+template <typename AddressType>
+void RangeSet<AddressType>::AddMany(std::vector<std::pair<AddressType, AddressType>>& adds) {
+    m_impl->AddMany(adds);
+}
+
+template <typename AddressType>
 void RangeSet<AddressType>::Clear() {
-    m_impl->m_ranges.clear();
+    m_impl->Clear();
 }
 
 template <typename AddressType>
 bool RangeSet<AddressType>::Empty() const {
-    return m_impl->m_ranges.empty();
+    return m_impl->m_count == 0;
 }
 
 template <typename AddressType>
 bool RangeSet<AddressType>::Intersects(AddressType base_address, size_t size) const {
-    const auto& ranges = m_impl->m_ranges;
-    if (ranges.empty() || size == 0) {
+    if (m_impl->m_count == 0 || size == 0) {
         return false;
     }
     const AddressType end_address = base_address + static_cast<AddressType>(size);
-    const auto it = m_impl->FirstEndingAfter(base_address);
-    return it != ranges.end() && it->lower < end_address;
+    const auto* const range = m_impl->At(m_impl->template FirstEnding<false>(base_address));
+    return range != nullptr && range->lower < end_address;
 }
 
 template <typename AddressType>

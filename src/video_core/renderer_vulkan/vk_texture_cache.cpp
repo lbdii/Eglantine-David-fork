@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <map>
 #include <limits>
 #include <array>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include "common/literals.h"
 #include "common/settings.h"
 
+#include "common/upscaler_status.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/nx2.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -43,6 +45,7 @@
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/accelerated_swizzle.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/vulkan_common/nx2_vram_plan.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -1226,6 +1229,31 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
       render_pass_cache{render_pass_cache_}, descriptor_pool{descriptor_pool_},
       compute_pass_descriptor_queue{compute_pass_descriptor_queue_},
       resolution{Settings::values.resolution_info} {
+    // v370: Ocarina of Time's upscaler is made while its title screen loads.
+    if (Settings::GetCurrentProgramID() == Common::GameIds::OcarinaOfTimeProgramId &&
+        !Common::UpscalerStatus::UserOff() && UsesFfxCameraMotion() && !UsesNvidiaDlss()) {
+        ffx_tried = true;
+        ffx_upscaler = FfxUpscaler::Create(device, scheduler, memory_allocator);
+        if (ffx_upscaler) {
+            ffx_upscaler->Prepare(Settings::IsDockedMode() ? VkExtent2D{2560, 1440}
+                                                          : VkExtent2D{1920, 1080},
+                                  false, false);
+        }
+    }
+    if (TargetAheadThread::Enabled() && Settings::CurrentProgramIsSwitch2() &&
+        resolution.up_scale == 1 && resolution.down_shift == 0) {
+        image_allocation_pool.KeepDropped();
+        target_ahead = std::make_unique<TargetAheadThread>(
+            [this](const VideoCommon::ImageAllocationKey& key) {
+                ImageInfo info{};
+                info.format = key.format;
+                info.type = ImageType::e2D;
+                info.size = key.size;
+                info.num_samples = 1;
+                info.native_tiling = true;
+                return MakeImage(device, memory_allocator, info, ViewFormats(key.format));
+            });
+    }
     // Before anything below reads astc_recompression (passes, view formats).
     UseBc3ForSwitch2OnSmallCards(device);
     // Huge ASTC arrays always decode on the GPU (IsHugeAstcArray), whatever the decode setting.
@@ -1827,7 +1855,17 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
     if (!WantsTemporalUpscaleDepth()) {
         return false;
     }
-    const VkExtent2D extent = dst_framebuffer->RenderArea();
+    // Turned off from the status bar: the temporal stand-in replaces DLSS instead.
+    if (Common::UpscalerStatus::UserOff()) {
+        return false;
+    }
+    VkExtent2D extent = dst_framebuffer->RenderArea();
+    if (VideoCommon::g_temporal_rect) {
+        // Pokemon Z-A: the output is the corner of the target its post-processing reads.
+        extent.width = (std::min)(extent.width, VideoCommon::g_temporal_rect->output_w);
+        extent.height = (std::min)(extent.height, VideoCommon::g_temporal_rect->output_h);
+    }
+    Common::UpscalerStatus::SetSizes(render_size[0], render_size[1], extent.width, extent.height);
     // A gap in the evaluations (a menu, a movie, a load) starts the history again.
     const auto now = std::chrono::steady_clock::now();
     const f32 frame_time_ms =
@@ -1842,6 +1880,52 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
         return true;
     }
 #endif
+    // AMD's FSR SDK 2.4 (FSR 4.1 on Radeon RX 7000/9000) when its DLLs are next to the program.
+    if (!ffx_tried) {
+        ffx_tried = true;
+        ffx_upscaler = FfxUpscaler::Create(device, scheduler, memory_allocator);
+    }
+    if (ffx_upscaler) {
+        static const char* const ffx_sharpen_override = std::getenv("EDEN_NX2_TEMPORAL_SHARPEN");
+        const int ffx_slider = Settings::values.fsr_sharpening_slider.GetValue();
+        bool ffx_sharpen = ffx_slider < 200;
+        f32 ffx_stops = static_cast<f32>(ffx_slider) / 100.0f;
+        if (ffx_sharpen_override) {
+            ffx_sharpen = std::string_view{ffx_sharpen_override} != "off";
+            ffx_stops = static_cast<f32>(std::strtod(ffx_sharpen_override, nullptr));
+        }
+        const auto image = [&](ImageView& view) {
+            return FfxUpscaler::Image{
+                view.ImageHandle(),
+                MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, view.format).format,
+                view.size.width, view.size.height};
+        };
+        if (ffx_upscaler->Upscale({
+                .color = image(input_color),
+                .depth = image(depth),
+                .motion_vectors = image(motion_vectors),
+                .render_size = {render_size[0], render_size[1]},
+                .upscale_size = extent,
+                .jitter = jitter,
+                .motion_vector_scale = {motion_scale[0] * static_cast<f32>(render_size[0]),
+                                        motion_scale[1] * static_cast<f32>(render_size[1])},
+                .frame_time_ms = frame_time_ms,
+                .reset = reset,
+                .sharpen = ffx_sharpen,
+                .sharpness = std::clamp(1.0f - ffx_stops / 2.0f, 0.0f, 1.0f),
+            })) {
+            DrawUpscaledOutput(dst_framebuffer, ffx_upscaler->OutputView(),
+                               ffx_upscaler->OutputImage(), ffx_upscaler->PointSampler(), extent);
+            Common::UpscalerStatus::Set(ffx_upscaler->ProviderName());
+            static bool ffx_logged{};
+            if (!ffx_logged) {
+                ffx_logged = true;
+                LOG_INFO(Render_Vulkan, "DLSS replaced by the AMD FSR SDK: {}x{} -> {}x{}",
+                         render_size[0], render_size[1], extent.width, extent.height);
+            }
+            return true;
+        }
+    }
     if (!fsr3_upscaler) {
         if (!Fsr3Upscaler::IsSupported(device)) {
             LOG_WARNING(Render_Vulkan, "FSR 3.1 needs formats or features this device lacks; "
@@ -1886,7 +1970,8 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
         .sharpness = 1.0f - stops / 2.0f,
     });
     DrawUpscaledOutput(dst_framebuffer, fsr3_upscaler->OutputView(), fsr3_upscaler->OutputImage(),
-                       fsr3_upscaler->PointSampler());
+                       fsr3_upscaler->PointSampler(), extent);
+    Common::UpscalerStatus::Set("FSR 3.1");
     static bool logged{};
     if (!logged) {
         logged = true;
@@ -1897,11 +1982,12 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
 }
 
 void TextureCacheRuntime::DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkImageView view,
-                                             VkImage output, VkSampler sampler) {
+                                             VkImage output, VkSampler sampler,
+                                             std::optional<VkExtent2D> area) {
     // Draw the result into the DLSS output, which keeps its own format; the blit leaves the
     // upscaler's output image in SHADER_READ_ONLY_OPTIMAL, so return it to GENERAL for the next
     // frame.
-    const VkExtent2D extent = dst_framebuffer->RenderArea();
+    const VkExtent2D extent = area ? *area : dst_framebuffer->RenderArea();
     const Region2D region{
         .start = {0, 0},
         .end = {static_cast<s32>(extent.width), static_cast<s32>(extent.height)},
@@ -2009,7 +2095,8 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
     });
     if (!upscaled) {
         dlss_unsupported = true;
-        return false;
+        return UpscaleCameraMotionFfx(dst_framebuffer, input_color, depth, render_size,
+                                      reprojection, jitter, reset);
     }
     DrawUpscaledOutput(dst_framebuffer, dlss_upscaler->OutputView(), dlss_upscaler->OutputImage(),
                        dlss_upscaler->PointSampler());
@@ -2028,6 +2115,14 @@ bool TextureCacheRuntime::UpscaleWithCameraMotion(Framebuffer* dst_framebuffer,
                                                   std::array<u32, 2> render_size,
                                                   const std::array<f32, 16>& reprojection,
                                                   std::array<f32, 2> jitter, bool reset) {
+    // Turned off from the status bar: the game keeps its own anti-aliasing.
+    if (Common::UpscalerStatus::UserOff()) {
+        return false;
+    }
+    {
+        const VkExtent2D out = dst_framebuffer->RenderArea();
+        Common::UpscalerStatus::SetSizes(render_size[0], render_size[1], out.width, out.height);
+    }
 #ifdef EGLANTINE_STREAMLINE
     const VkExtent2D render_extent{render_size[0], render_size[1]};
     const VkExtent2D upscale_extent = dst_framebuffer->RenderArea();
@@ -2038,7 +2133,8 @@ bool TextureCacheRuntime::UpscaleWithCameraMotion(Framebuffer* dst_framebuffer,
         return false;
     }
     if (!DlssUpscaler()) {
-        return false;
+        return UpscaleCameraMotionFfx(dst_framebuffer, input_color, depth, render_size,
+                                      reprojection, jitter, reset);
     }
     if (!camera_motion_pass) {
         camera_motion_pass = std::make_unique<CameraMotionPass>(
@@ -2093,8 +2189,107 @@ bool TextureCacheRuntime::UpscaleWithCameraMotion(Framebuffer* dst_framebuffer,
     }
     return true;
 #else
-    return false;
+    return UpscaleCameraMotionFfx(dst_framebuffer, input_color, depth, render_size, reprojection,
+                                  jitter, reset);
 #endif
+}
+
+
+bool TextureCacheRuntime::UsesFfxCameraMotion() const {
+    // EDEN_NX2_OOT_FSR=0 keeps the game's own anti-aliasing.
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_OOT_FSR");
+        return !(value && value[0] == '0');
+    }();
+    return enabled && !ffx_camera_failed && FfxUpscaler::Available();
+}
+
+// This build: Ocarina of Time's anti-aliasing and upscaling replaced by the AMD FSR SDK (FSR 4.1 on
+// RX 9000), with the camera-only motion vectors the DLSS path makes (CameraMotionPass).
+bool TextureCacheRuntime::UpscaleCameraMotionFfx(Framebuffer* dst_framebuffer,
+                                                 ImageView& input_color, ImageView& depth,
+                                                 std::array<u32, 2> render_size,
+                                                 const std::array<f32, 16>& reprojection,
+                                                 std::array<f32, 2> jitter, bool reset) {
+    if (!UsesFfxCameraMotion()) {
+        return false;
+    }
+    const VkExtent2D render_extent{render_size[0], render_size[1]};
+    const VkExtent2D upscale_extent = dst_framebuffer->RenderArea();
+    if (upscale_extent.width < render_extent.width ||
+        upscale_extent.height < render_extent.height ||
+        input_color.Samples() != VK_SAMPLE_COUNT_1_BIT ||
+        depth.Samples() != VK_SAMPLE_COUNT_1_BIT) {
+        return false;
+    }
+    if (!ffx_tried) {
+        ffx_tried = true;
+        ffx_upscaler = FfxUpscaler::Create(device, scheduler, memory_allocator);
+    }
+    if (!ffx_upscaler) {
+        ffx_camera_failed = true;
+        return false;
+    }
+    if (!camera_motion_pass) {
+        camera_motion_pass = std::make_unique<CameraMotionPass>(
+            device, scheduler, descriptor_pool, compute_pass_descriptor_queue, memory_allocator);
+    }
+    camera_motion_pass->Record(depth.DepthView(), render_extent, reprojection);
+    const auto now = std::chrono::steady_clock::now();
+    const f32 frame_time_ms =
+        ffx_camera_last ? std::chrono::duration<f32, std::milli>(now - *ffx_camera_last).count()
+                        : 1000.0f / 60.0f;
+    ffx_camera_last = now;
+    static const char* const sharpen_override = std::getenv("EDEN_NX2_TEMPORAL_SHARPEN");
+    const int slider = Settings::values.fsr_sharpening_slider.GetValue();
+    bool sharpen = slider < 200;
+    f32 stops = static_cast<f32>(slider) / 100.0f;
+    if (sharpen_override) {
+        sharpen = std::string_view{sharpen_override} != "off";
+        stops = static_cast<f32>(std::strtod(sharpen_override, nullptr));
+    }
+    // EDEN_NX2_OOT_FSR_JITTER=-1 flips the jitter's sign (if the picture shakes).
+    static const f32 jitter_sign = [] {
+        const char* value = std::getenv("EDEN_NX2_OOT_FSR_JITTER");
+        return value && value[0] == '-' ? -1.0f : 1.0f;
+    }();
+    const VkFormat color_format =
+        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, input_color.format).format;
+    const bool done = ffx_upscaler->Upscale({
+        .color = {input_color.ImageHandle(), color_format, render_extent.width,
+                  render_extent.height},
+        .depth = {depth.ImageHandle(), VK_FORMAT_D32_SFLOAT, render_extent.width,
+                  render_extent.height},
+        .motion_vectors = {camera_motion_pass->Image(), CameraMotionPass::FORMAT,
+                           render_extent.width, render_extent.height},
+        .render_size = render_extent,
+        .upscale_size = upscale_extent,
+        .jitter = {jitter[0] * jitter_sign, jitter[1] * jitter_sign},
+        // The motion vectors are in render pixels.
+        .motion_vector_scale = {1.0f, 1.0f},
+        .frame_time_ms = frame_time_ms,
+        .reset = reset || frame_time_ms > 250.0f,
+        .sharpen = sharpen,
+        .sharpness = std::clamp(1.0f - stops / 2.0f, 0.0f, 1.0f),
+        .hdr = false,
+        .depth_inverted = false,
+    });
+    if (!done) {
+        ffx_camera_failed = true;
+        return false;
+    }
+    DrawUpscaledOutput(dst_framebuffer, ffx_upscaler->OutputView(), ffx_upscaler->OutputImage(),
+                       ffx_upscaler->PointSampler(), upscale_extent);
+    Common::UpscalerStatus::Set(ffx_upscaler->ProviderName());
+    static bool logged{};
+    if (!logged) {
+        logged = true;
+        LOG_INFO(Render_Vulkan, "Ocarina of Time anti-aliasing replaced by the AMD FSR SDK ({}): "
+                                "{}x{} -> {}x{}",
+                 ffx_upscaler->ProviderName(), render_extent.width, render_extent.height,
+                 upscale_extent.width, upscale_extent.height);
+    }
+    return true;
 }
 
 bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageView& dst,
@@ -2112,7 +2307,18 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     const VkFormat format =
         MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, dst.format).format;
     // The framebuffer's area is the output's size on the host (scaled with resolution scaling).
-    const VkExtent2D extent = dst_framebuffer->RenderArea();
+    VkExtent2D extent = dst_framebuffer->RenderArea();
+    std::array<f32, 2> input_extent{static_cast<f32>(render_size[0]),
+                                    static_cast<f32>(render_size[1])};
+    if (VideoCommon::g_temporal_rect) {
+        // Pokemon Z-A: only the corners of the input and output hold the frame.
+        const f32 scale_x = static_cast<f32>(extent.width) / static_cast<f32>(dst.size.width);
+        const f32 scale_y = static_cast<f32>(extent.height) / static_cast<f32>(dst.size.height);
+        extent.width = (std::min)(extent.width, static_cast<u32>(VideoCommon::g_temporal_rect->output_w * scale_x + 0.5f));
+        extent.height = (std::min)(extent.height, static_cast<u32>(VideoCommon::g_temporal_rect->output_h * scale_y + 0.5f));
+    } else {
+        input_extent = {0.0f, 0.0f};
+    }
     // The history is kept at half-float precision: in the output's format (B10G11R11 here, 5-6
     // mantissa bits) a frame's small share of the blend rounded away, so the history never
     // converged on the detail the jittered frames add.
@@ -2231,7 +2437,7 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
                                       *temporal_history.views[read_index],
                                       *temporal_history.views[write_index], dst_region, jitter,
                                       motion_scale, reset ? 1.0f : current_weight, kernel_scale,
-                                      clip_width, clip_motion, kernel_motion);
+                                      clip_width, clip_motion, kernel_motion, input_extent);
     // RCAS on the output, set by the FSR sharpness slider (stops as FSR takes them, 0% = stored 200
     // turns it off). It reads the unsharpened result just stored, which stays the history.
     // EDEN_NX2_TEMPORAL_SHARPEN=<stops>|off overrides the slider.
@@ -2286,6 +2492,7 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
                                           dst_region, sharpness);
     }
     temporal_history.current = write_index;
+    Common::UpscalerStatus::Set("TAA");
     return true;
 }
 
@@ -2683,6 +2890,38 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
     });
 }
 
+void TextureCacheRuntime::ClearToZero(Image& image) {
+    TransitionImageLayout(image);
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([handle = image.Handle(),
+                      aspects = image.AspectMask()](vk::CommandBuffer cmdbuf) {
+        const VkImageSubresourceRange range{aspects, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                            VK_REMAINING_ARRAY_LAYERS};
+        VkImageMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = handle,
+            .subresourceRange = range,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, nullptr, nullptr, barrier);
+        if ((aspects & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
+            cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{}, range);
+        } else {
+            cmdbuf.ClearDepthStencilImage(handle, VkClearDepthStencilValue{}, range);
+        }
+        std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               0, nullptr, nullptr, barrier);
+    });
+}
+
 bool TextureCacheRuntime::PreserveDepthClear(Image& dst, const Image& src) {
     const auto& clear = src.last_depth_clear;
     if (clear.tick == 0 || clear.tick != src.modification_tick ||
@@ -2984,8 +3223,17 @@ bool ScaledImagePoolEnabled() {
 bool TextureCacheRuntime::CanGpuUnswizzle(const Image& image) const {
     constexpr auto unsupported = ImageFlagBits::Converted | ImageFlagBits::AcceleratedUpload |
                                  ImageFlagBits::AsynchronousDecode | ImageFlagBits::IsDecoding;
+    // EDEN_NX2_UNSWIZZLE_SCALED=1 (Mario Kart World at 2x): with a resolution scale the plain
+    // GPU unswizzle was off for every image, so the textures the game streams in while it
+    // drives through the world were untiled on the CPU, on the GPU back thread, with the texture
+    // cache locked (40-110 ms stalls). Images that are not scaled take the GPU path anyway.
+    static const bool unswizzle_scaled = [] {
+        const char* value = std::getenv("EDEN_NX2_UNSWIZZLE_SCALED");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool scale_blocks = resolution.up_scale != 1 || resolution.down_shift != 0;
     if (!PlainGpuUnswizzleEnabled() || !image.info.native_tiling ||
-        resolution.up_scale != 1 || resolution.down_shift != 0 || image.HasScaled() ||
+        (scale_blocks && !unswizzle_scaled) || image.HasScaled() ||
         !VideoCommon::IsAttachmentBackingUsable(image) || True(image.flags & unsupported) ||
         image.AspectMask() == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
         return false;
@@ -3032,13 +3280,40 @@ bool TextureCacheRuntime::UploadGpuUnswizzle(Image& image, std::span<const u8> s
     return true;
 }
 
+/// EDEN_NX2_VRAM_STATS=1: the render targets that the pool of released ones had none for (A) or did
+/// not take back (R).
+static void NotePoolMiss(const ImageInfo& info, char kind) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_VRAM_STATS");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    static u64 count = 0;
+    if (++count > 3000 && count % 3000 < 24) {
+        LOG_INFO(Render_Vulkan, "Render target pool {} #{}: {}x{} format {}", kind, count,
+                 info.size.width, info.size.height, static_cast<u32>(info.format));
+    }
+}
+
 vk::Image TextureCacheRuntime::AcquireImageAllocation(const ImageInfo& info) {
     const bool scaling = resolution.up_scale != 1 || resolution.down_shift != 0;
     if (!ImageAllocationReuseEnabled() || (scaling && !ScaledImagePoolEnabled())) {
         return {};
     }
     if (const auto key = VideoCommon::ReusableImageAllocationKey(info)) {
-        return image_allocation_pool.Acquire(*key);
+        vk::Image image = image_allocation_pool.Acquire(*key);
+        if (!image && target_ahead) {
+            image = target_ahead->Take(*key);
+            if (!image) {
+                target_ahead->NoteMiss(*key);
+            }
+        }
+        if (!image) {
+            NotePoolMiss(info, 'A');
+        }
+        return image;
     }
     return {};
 }
@@ -3092,6 +3367,8 @@ void TextureCacheRuntime::RecycleImage(Image& image, u64 completed_tick) {
                                           u64{0},
                                           u64{0})) {
             EraseResolveShadow(handle);
+        } else {
+            NotePoolMiss(info, 'R');
         }
     };
     recycle(image.original_image, image.info);
@@ -3121,6 +3398,19 @@ void TextureCacheRuntime::TickFrame() {
             }
         }
         image_allocation_pool.Tick(allocation_pool_pressure_frames != 0);
+        if (target_ahead) {
+            target_ahead->Destroy(image_allocation_pool.Dropped());
+            target_ahead->TickFrame();
+        }
+        if (allocation_pool_frames % 900 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "Render target pool: {} hits, {} misses, {} taken back, {} evicted, {} kept "
+                     "({} MiB), pressure {} (events {})",
+                     image_allocation_pool.Hits(), image_allocation_pool.Misses(),
+                     image_allocation_pool.Recycled(), image_allocation_pool.Evicted(),
+                     image_allocation_pool.Size(), image_allocation_pool.Bytes() >> 20,
+                     allocation_pool_pressure_frames, allocation_pool_pressure_events);
+        }
         if (allocation_pool_pressure_frames != 0) {
             --allocation_pool_pressure_frames;
         }
@@ -3131,7 +3421,11 @@ void TextureCacheRuntime::TickFrame() {
             t.unused_frames = 0;
             return false;
         }
-        return ++t.unused_frames > MAX_UNUSED_SCRATCH_FRAMES;
+        if (++t.unused_frames <= MAX_UNUSED_SCRATCH_FRAMES) {
+            return false;
+        }
+        staging_buffer_pool.Dispose(std::make_shared<TranscodeScratch>(std::move(t)));
+        return true;
     });
     std::erase_if(msaa_scratch_images, [this](MsaaScratchImage& scratch) {
         if (!scheduler.IsFree(scratch.tick)) {
@@ -3833,9 +4127,14 @@ bool Image::BindZeroBlock() {
     const u64 tile = s.requirements.alignment;
     VkDeviceMemory memory{};
     VkDeviceSize offset{};
+    // A run of blocks wide, bound a run at a time: the 4096 single binds of a 16384x16384 mask took
+    // the driver tens of milliseconds.
+    static constexpr u32 ZeroRun = 32;
+    const u32 run = (std::min)(ZeroRun, Common::DivCeil(s.width, s.tile_width));
+    s.zero_bytes = tile * run;
     s.zero_block = s.allocator->AllocateSparseMemory(
         VkMemoryRequirements{
-            .size = tile,
+            .size = s.zero_bytes,
             .alignment = tile,
             .memoryTypeBits = s.requirements.memoryTypeBits,
         },
@@ -3845,13 +4144,13 @@ bool Image::BindZeroBlock() {
     }
     s.zero_memory = memory;
     s.zero_offset = offset;
-    s.bound_bytes += tile;
+    s.bound_bytes += s.zero_bytes;
     std::vector<VkSparseImageMemoryBind> image_binds;
     for (u32 level = 0; level < s.tail_level; ++level) {
         const u32 width = (std::max)(s.width >> level, 1U);
         const u32 height = (std::max)(s.height >> level, 1U);
         for (u32 y = 0; y < height; y += s.tile_height) {
-            for (u32 x = 0; x < width; x += s.tile_width) {
+            for (u32 x = 0; x < width; x += s.tile_width * run) {
                 image_binds.push_back(VkSparseImageMemoryBind{
                     .subresource{
                         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3859,7 +4158,7 @@ bool Image::BindZeroBlock() {
                         .arrayLayer = 0,
                     },
                     .offset{static_cast<s32>(x), static_cast<s32>(y), 0},
-                    .extent{(std::min)(s.tile_width, width - x), (std::min)(s.tile_height, height - y),
+                    .extent{(std::min)(s.tile_width * run, width - x), (std::min)(s.tile_height, height - y),
                             1},
                     .memory = memory,
                     .memoryOffset = offset,
@@ -3915,22 +4214,12 @@ bool Image::BindZeroBlock() {
         .signalSemaphoreCount = 0,
         .pSignalSemaphores = nullptr,
     };
-    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-    });
-    VkResult result;
-    {
-        std::scoped_lock lock{scheduler->submit_mutex};
-        result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
-    }
+    const VkResult result = scheduler->BindSparse(bind_info);
     if (result != VK_SUCCESS) {
         LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: binding the zeroed block failed ({})",
                   gpu_addr, static_cast<int>(result));
         return false;
     }
-    fence.Wait();
     // Every block now reads the shared block (and the tail its own memory): zero them all.
     ClearTiles();
     return true;
@@ -3998,10 +4287,11 @@ bool Image::BackTilesWhole() {
     if (!BindTiles(rects)) {
         return false;
     }
-    // No block reads the shared one any more.
+    // No block reads the shared one any more, once the binds are done.
+    scheduler->WaitSparse();
     s.allocator->FreeSparseMemory(s.zero_block);
     s.zero_block = VK_NULL_HANDLE;
-    s.bound_bytes -= s.requirements.alignment;
+    s.bound_bytes -= s.zero_bytes;
     ClearTiles();
     return true;
 }
@@ -4030,6 +4320,13 @@ bool Image::ResetTiles() {
             }
             const u32 x = static_cast<u32>(index % tiles_x) * s.tile_width;
             const u32 y = static_cast<u32>(index / tiles_x) * s.tile_height;
+            // The next ones on the line go with it, as far as the zeroed memory reaches.
+            u32 run = 1;
+            const u32 most = static_cast<u32>(s.zero_bytes / tile);
+            while (run < most && index % tiles_x + run < tiles_x &&
+                   level_tiles[index + run] != VK_NULL_HANDLE) {
+                ++run;
+            }
             image_binds.push_back(VkSparseImageMemoryBind{
                 .subresource{
                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -4037,13 +4334,16 @@ bool Image::ResetTiles() {
                     .arrayLayer = 0,
                 },
                 .offset{static_cast<s32>(x), static_cast<s32>(y), 0},
-                .extent{(std::min)(s.tile_width, width - x), (std::min)(s.tile_height, height - y),
-                        1},
+                .extent{(std::min)(s.tile_width * run, width - x),
+                        (std::min)(s.tile_height, height - y), 1},
                 .memory = s.zero_memory,
                 .memoryOffset = s.zero_offset,
                 .flags = 0,
             });
-            released.push_back(&level_tiles[index]);
+            for (u32 i = 0; i < run; ++i) {
+                released.push_back(&level_tiles[index + i]);
+            }
+            index += run - 1;
         }
     }
     if (!image_binds.empty()) {
@@ -4066,27 +4366,18 @@ bool Image::ResetTiles() {
             .signalSemaphoreCount = 0,
             .pSignalSemaphores = nullptr,
         };
-        vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            .pNext = nullptr,
-            .flags = 0,
-        });
         // Earlier work may still read the blocks, and sparse binds aren't ordered against command
         // buffers on the queue: wait for it before rebinding and freeing them.
         scheduler->Finish();
-        VkResult result;
-        {
-            std::scoped_lock lock{scheduler->submit_mutex};
-            result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
-        }
+        const VkResult result = scheduler->BindSparse(bind_info);
         if (result != VK_SUCCESS) {
             LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: resetting blocks failed ({})",
                       gpu_addr, static_cast<int>(result));
             return false;
         }
-        fence.Wait();
+        scheduler->WaitSparse();
         for (VmaAllocation* const allocation : released) {
-            s.allocator->FreeSparseMemory(*allocation);
+            s.FreeTile(*allocation);
             *allocation = VK_NULL_HANDLE;
             s.bound_bytes -= tile;
         }
@@ -4103,11 +4394,12 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
     }
     const Device& device = runtime->device;
     const u64 tile = s.requirements.alignment;
-    const VkMemoryRequirements tile_requirements{
-        .size = tile,
-        .alignment = tile,
-        .memoryTypeBits = s.requirements.memoryTypeBits,
-    };
+    // Neighbours are bound together, in one piece of memory: a block at a time, the thousands of a
+    // new scene's terrain held the card up for 30 to 150 ms. EDEN_NX2_TILE_RUNS=1: one by one.
+    static const u32 most_tiles = [] {
+        const char* const value = std::getenv("EDEN_NX2_TILE_RUNS");
+        return value != nullptr ? static_cast<u32>(std::clamp(std::atoi(value), 1, 256)) : 64U;
+    }();
     std::vector<VkSparseImageMemoryBind> image_binds;
     std::vector<VkSparseMemoryBind> opaque_binds;
     std::vector<VmaAllocation*> fresh; // Blocks given memory by this call
@@ -4116,7 +4408,7 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
     // A failed bind leaves the blocks as they were, so the next call tries them again.
     const auto roll_back = [&] {
         for (VmaAllocation* const allocation : fresh) {
-            s.allocator->FreeSparseMemory(*allocation);
+            s.FreeTile(*allocation);
             *allocation = VK_NULL_HANDLE;
             s.bound_bytes -= tile;
         }
@@ -4158,6 +4450,7 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
         });
         return true;
     };
+    std::map<std::pair<u32, u32>, std::vector<bool>> wanted_tiles; // By level and layer
     for (const VideoCommon::LevelRect& rect : rects) {
         const u32 level = static_cast<u32>(rect.level);
         const u32 layer = static_cast<u32>(rect.layer);
@@ -4168,29 +4461,83 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
             }
             continue;
         }
-        const u32 width = (std::max)(s.width >> level, 1U);
-        const u32 height = (std::max)(s.height >> level, 1U);
-        const u32 tiles_x = Common::DivCeil(width, s.tile_width);
-        const size_t layer_offset = size_t{layer} * Common::DivCeil(height, s.tile_height) * tiles_x;
+        const u32 tiles_x =
+            Common::DivCeil((std::max)(s.width >> level, 1U), s.tile_width);
+        const u32 tiles_y =
+            Common::DivCeil((std::max)(s.height >> level, 1U), s.tile_height);
+        const size_t tiles = size_t{tiles_x} * tiles_y;
+        auto& wanted = wanted_tiles[{level, layer}];
+        wanted.resize(tiles);
         for (u32 ty = rect.y / s.tile_height; ty <= (rect.y + rect.height - 1) / s.tile_height;
              ++ty) {
             for (u32 tx = rect.x / s.tile_width; tx <= (rect.x + rect.width - 1) / s.tile_width;
                  ++tx) {
-                VmaAllocation& allocation = s.level_tiles[level][layer_offset + size_t{ty} * tiles_x + tx];
-                if (allocation != VK_NULL_HANDLE) {
+                const size_t index = size_t{ty} * tiles_x + tx;
+                wanted[index] = s.level_tiles[level][tiles * layer + index] == VK_NULL_HANDLE;
+            }
+        }
+    }
+    for (auto& [place, wanted] : wanted_tiles) {
+        const auto [level, layer] = place;
+        const u32 width = (std::max)(s.width >> level, 1U);
+        const u32 height = (std::max)(s.height >> level, 1U);
+        const u32 tiles_x = Common::DivCeil(width, s.tile_width);
+        const u32 tiles_y = Common::DivCeil(height, s.tile_height);
+        auto* const tiles = s.level_tiles[level].data() + size_t{tiles_x} * tiles_y * layer;
+        for (u32 ty = 0; ty < tiles_y; ++ty) {
+            for (u32 tx = 0; tx < tiles_x; ++tx) {
+                if (!wanted[size_t{ty} * tiles_x + tx]) {
                     continue;
+                }
+                const auto is_free = [&](u32 at_x, u32 at_y) {
+                    return wanted[size_t{at_y} * tiles_x + at_x];
+                };
+                u32 across = 1;
+                while (across < most_tiles && tx + across < tiles_x && is_free(tx + across, ty)) {
+                    ++across;
+                }
+                u32 down = 1;
+                while ((down + 1) * across <= most_tiles && ty + down < tiles_y) {
+                    u32 same = 0;
+                    while (same < across && is_free(tx + same, ty + down)) {
+                        ++same;
+                    }
+                    if (same != across) {
+                        break;
+                    }
+                    ++down;
                 }
                 VkDeviceMemory memory{};
                 VkDeviceSize offset{};
-                allocation = s.allocator->AllocateSparseMemory(tile_requirements, memory, offset);
-                if (allocation == VK_NULL_HANDLE) {
+                VmaAllocation block{};
+                while (true) {
+                    block = s.allocator->AllocateSparseMemory(
+                        VkMemoryRequirements{
+                            .size = tile * across * down,
+                            .alignment = tile,
+                            .memoryTypeBits = s.requirements.memoryTypeBits,
+                        },
+                        memory, offset);
+                    if (block != VK_NULL_HANDLE || across * down == 1) {
+                        break;
+                    }
+                    across = down = 1; // No room for that many together
+                }
+                if (block == VK_NULL_HANDLE) {
                     LOG_WARNING(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory",
                                 gpu_addr);
                     roll_back();
                     return false;
                 }
-                fresh.push_back(&allocation);
-                s.bound_bytes += tile;
+                for (u32 at_y = 0; at_y < down; ++at_y) {
+                    for (u32 at_x = 0; at_x < across; ++at_x) {
+                        VmaAllocation& each = tiles[size_t{ty + at_y} * tiles_x + tx + at_x];
+                        each = at_x + at_y == 0 ? block : SparseLayerMemory::SharedTile();
+                        fresh.push_back(&each);
+                        wanted[size_t{ty + at_y} * tiles_x + tx + at_x] = false;
+                    }
+                }
+                s.bound_bytes += tile * across * down;
                 const u32 x = tx * s.tile_width;
                 const u32 y = ty * s.tile_height;
                 image_binds.push_back(VkSparseImageMemoryBind{
@@ -4200,8 +4547,8 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
                         .arrayLayer = layer,
                     },
                     .offset{static_cast<s32>(x), static_cast<s32>(y), 0},
-                    .extent{(std::min)(s.tile_width, width - x), (std::min)(s.tile_height, height - y),
-                            1},
+                    .extent{(std::min)(s.tile_width * across, width - x),
+                            (std::min)(s.tile_height * down, height - y), 1},
                     .memory = memory,
                     .memoryOffset = offset,
                     .flags = 0,
@@ -4237,23 +4584,13 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
         .pSignalSemaphores = nullptr,
     };
     // Bound before the command buffer that uploads the blocks is submitted (as BindLayers).
-    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-    });
-    VkResult result;
-    {
-        std::scoped_lock lock{scheduler->submit_mutex};
-        result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
-    }
+    const VkResult result = scheduler->BindSparse(bind_info);
     if (result != VK_SUCCESS) {
         LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: binding failed ({})", gpu_addr,
                   static_cast<int>(result));
         roll_back();
         return false;
     }
-    fence.Wait();
     return true;
 }
 
@@ -4397,23 +4734,13 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
     };
     // Bound before the command buffer that uploads the layers is submitted (as the multi-range
     // buffer cache does).
-    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-    });
-    VkResult result;
-    {
-        std::scoped_lock lock{scheduler->submit_mutex};
-        result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
-    }
+    const VkResult result = scheduler->BindSparse(bind_info);
     if (result != VK_SUCCESS) {
         LOG_ERROR(Render_Vulkan, "Sparse layered image {:#x}: binding failed ({})", gpu_addr,
                   static_cast<int>(result));
         roll_back();
         return {};
     }
-    fence.Wait();
     return bound;
 }
 
@@ -5559,12 +5886,23 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
                 break;
             }
             total_bytes -= TranscodeDecodeBytes(transcode_scratch[victim]);
+            staging_buffer_pool.Dispose(
+                std::make_shared<TranscodeScratch>(std::move(transcode_scratch[victim])));
             transcode_scratch.erase(transcode_scratch.begin() + static_cast<ptrdiff_t>(victim));
         }
         // Small scratch images suballocate via VMA blocks (no dedicated kernel amdgpu_bo_alloc per
         // shape), while larger >4 MiB chunks get dedicated allocations so they return directly when
         // expired.
-        const bool dedicated = needed_bytes > (u64{4} << 20);
+        // v519: or, up to half a block of the render targets' pool, from there: Mario Kart World
+        // loads textures of dozens of shapes as it drives, and the driver took 2 to 10 ms for
+        // the memory of each new one, a third of the time spent on textures in long frames.
+        static const bool pooled = [] {
+            const char* const value = std::getenv("EDEN_NX2_SCRATCH_POOL");
+            return value == nullptr || value[0] != '0';
+        }();
+        const bool from_pool = pooled && needed_bytes > (u64{4} << 20) &&
+                               needed_bytes <= (u64{VramPlan::Get().target_block_mib} << 20) / 2;
+        const bool dedicated = !from_pool && needed_bytes > (u64{4} << 20);
         TranscodeScratch created{
             .tick = 0,
             .image = memory_allocator.CreateImage(VkImageCreateInfo{
@@ -5583,7 +5921,7 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
                 .queueFamilyIndexCount = 0,
                 .pQueueFamilyIndices = nullptr,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            }, dedicated),
+            }, dedicated, from_pool),
             .views = {},
             .layer_views = {},
             .width = width,
@@ -5622,6 +5960,15 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
     for (u32 i = 0; i < chunk_layers; ++i) {
         chunk_layer_indices[i] = i;
     }
+    // v401: every chunk is encoded into the same buffer. Each took one of its own: 13 buffers and
+    // 214 MiB of video memory for Ocarina of Time's 90-layer array, new from the driver.
+    u64 chunk_output_bytes{};
+    for (u32 level = 0; level < levels; ++level) {
+        chunk_output_bytes += u64{Common::DivCeil((std::max)(width >> level, 1U), 4U)} *
+                              Common::DivCeil((std::max)(height >> level, 1U), 4U) * chunk_layers *
+                              block_bytes;
+    }
+    std::optional<StagingBufferRef> chunk_output;
     for (u32 first_layer = 0; first_layer < layers; first_layer += chunk_layers) {
         const u32 count = (std::min)(chunk_layers, layers - first_layer);
         if (chunked) {
@@ -5683,7 +6030,22 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
             });
             total += size;
         }
-        const auto output = staging_buffer_pool.Request(total, MemoryUsage::DeviceLocal);
+        if (!chunk_output) {
+            chunk_output = staging_buffer_pool.Request(chunk_output_bytes, MemoryUsage::DeviceLocal);
+        } else {
+            // The copy of the chunk before has read the buffer.
+            scheduler.Record([](vk::CommandBuffer cmdbuf) {
+                const VkMemoryBarrier barrier{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, barrier);
+            });
+        }
+        const StagingBufferRef& output = *chunk_output;
         for (u32 level = 0; level < levels; ++level) {
             bc_encoder_pass->Encode(*scratch.views[level], copies[level].image_extent.width,
                                     copies[level].image_extent.height, count, bc3, output.buffer,

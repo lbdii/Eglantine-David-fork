@@ -8,6 +8,8 @@
 #pragma once
 
 #include <functional>
+#include <utility>
+#include <vector>
 #include <optional>
 
 #include "common/common_types.h"
@@ -47,6 +49,11 @@ struct TranslationOptions {
  * @param options Configures how certain instructions are translated.
  * @return A translated basic block in the intermediate representation.
  */
+/// Eglantine v244: guest code ranges [start, end) of the last block this thread translated, when
+/// it followed unconditional branches (EDEN_JIT_SUPERBLOCK); the x64 emitter takes them for the
+/// block at `location_pc` to register every range for invalidation.
+std::vector<std::pair<u64, u64>> Nx2TakeSuperblockRanges(u64 location_pc);
+
 void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options);
 
 /**

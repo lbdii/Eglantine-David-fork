@@ -16,6 +16,7 @@
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -58,6 +59,8 @@ std::pair<QString, QPixmap> ReadGameInfo(Core::System& system,
     return {name, icon};
 }
 
+QString DurationText(double seconds);
+
 QString StageText(const QString& stage, size_t done, size_t total, size_t programs) {
     const QLocale locale;
     if (stage == QStringLiteral("Extracting shaders")) {
@@ -76,6 +79,15 @@ QString StageText(const QString& stage, size_t done, size_t total, size_t progra
     }
     return ShaderWarmDialog::tr("Opening the game files…");
 }
+
+} // Anonymous namespace
+
+QString PrecompileDurationText(double seconds) {
+    return DurationText(seconds >= 600.0 ? std::ceil(seconds / 60.0) * 60.0
+                                         : std::ceil(std::max(seconds, 1.0) / 10.0) * 10.0);
+}
+
+namespace {
 
 QString DurationText(double seconds) {
     const int total = static_cast<int>(std::lround(seconds));
@@ -154,13 +166,16 @@ ShaderWarmDialog::ShaderWarmDialog(Core::System& system_, std::filesystem::path 
     top->addLayout(text_column, 1);
 
     button = new QPushButton(tr("Cancel"), this);
-    auto* const buttons = new QDialogButtonBox(this);
+    buttons = new QDialogButtonBox(this);
     buttons->addButton(button, QDialogButtonBox::RejectRole);
     connect(button, &QPushButton::clicked, this, &ShaderWarmDialog::reject);
 
     auto* const layout = new QVBoxLayout(this);
     layout->addLayout(top);
     layout->addWidget(result_label);
+    choices = new QWidget(this);
+    choices->hide();
+    layout->addWidget(choices);
     layout->addWidget(buttons);
 
     timer = new QTimer(this);
@@ -191,6 +206,18 @@ void ShaderWarmDialog::Start() {
         ShaderWarm::Result result;
         try {
             result = ShaderWarm::BuildWarmFiles(system, game_path, title_id, on_progress, stop);
+            if (result.ok) {
+                if (const auto file = ShaderWarm::ReadGraphicsWarmFile(
+                        ShaderWarm::GraphicsWarmPath(title_id))) {
+                    const auto summary = ShaderWarm::SummarizePrecompile(title_id, *file);
+                    for (const auto& [choice, from] : {std::pair{&heavy, &summary.heavy},
+                                                       std::pair{&all, &summary.all}}) {
+                        *choice = {from->sets, from->done,
+                                   ShaderWarm::EstimatePrecompileSeconds(from->weight_left),
+                                   from->weight_left};
+                    }
+                }
+            }
         } catch (const std::exception& e) {
             result.ok = false;
             result.error = e.what();
@@ -306,13 +333,69 @@ void ShaderWarmDialog::OnFinished(const ShaderWarm::Result& result) {
     shown_fraction = 1.0;
     progress_bar->setValue(ProgressSteps);
     stage_label->setText(tr("Done."));
-    if (result.compute_programs == 0) {
-        result_label->setText(tr("No compute shaders were found in this game's files."));
+    if (all.sets == 0) {
+        result_label->setText(
+            tr("No shaders this emulator can compile ahead of time were found in this game's "
+               "files. They are compiled while you play, as before."));
         return;
     }
     const QLocale locale;
-    result_label->setText(
-        tr("%1 compute shaders are ready. They are compiled into the GPU driver's cache in the "
-           "background the next time you start the game, so the game doesn't wait for them later.")
-            .arg(locale.toString(qulonglong{result.compute_programs})));
+    stage_label->setText(tr("%1 shaders found in the game files.")
+                             .arg(locale.toString(
+                                 qulonglong{result.graphics_programs + result.compute_programs})));
+    result_label->setText(tr("Choose what to compile now. Each finished shader is kept: if you "
+                             "stop, or the power goes out, it continues from there next time."));
+    ShowChoices();
+}
+
+void ShaderWarmDialog::ShowChoices() {
+    const QLocale locale;
+    const auto describe = [&](const Choice& choice) {
+        if (choice.done >= choice.sets) {
+            return tr("%1 combinations, all compiled").arg(locale.toString(qulonglong{choice.sets}));
+        }
+        QString text = tr("%1 combinations · about %2 on this computer")
+                           .arg(locale.toString(qulonglong{choice.sets}), PrecompileDurationText(choice.seconds));
+        if (choice.done != 0) {
+            text += tr(" (%1 already compiled)").arg(locale.toString(qulonglong{choice.done}));
+        }
+        return text;
+    };
+    auto* const box = new QVBoxLayout(choices);
+    box->setContentsMargins(0, 8, 0, 8);
+    const auto add = [&](const QString& name, const QString& text) {
+        auto* const radio = new QRadioButton(name, choices);
+        QFont font = radio->font();
+        font.setBold(true);
+        radio->setFont(font);
+        auto* const label = new QLabel(text, choices);
+        label->setWordWrap(true);
+        label->setContentsMargins(24, 0, 0, 8);
+        box->addWidget(radio);
+        box->addWidget(label);
+        return radio;
+    };
+    auto* const heavy_radio =
+        add(tr("Heavy shaders only"),
+            tr("The largest ones, which cause the worst stutter.") + QLatin1Char('\n') +
+                describe(heavy));
+    auto* const all_radio =
+        add(tr("All shaders"),
+            tr("Everything found in the game files. Takes longer and more disk space, and leaves "
+               "the least to compile while playing.") +
+                QLatin1Char('\n') + describe(all));
+    (heavy.sets != 0 && heavy.done < heavy.sets ? heavy_radio : all_radio)->setChecked(true);
+    heavy_radio->setEnabled(heavy.sets != 0);
+    choices->show();
+    auto* const start = new QPushButton(
+        heavy.done + all.done != 0 ? tr("Continue Compiling") : tr("Compile Now"), this);
+    start->setDefault(true);
+    buttons->addButton(start, QDialogButtonBox::AcceptRole);
+    connect(start, &QPushButton::clicked, this, [this, all_radio] {
+        const bool everything = all_radio->isChecked();
+        hide();
+        emit PrecompileRequested(everything);
+        close();
+    });
+    adjustSize();
 }

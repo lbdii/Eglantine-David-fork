@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <array>
 #include <span>
 #include <string>
@@ -72,6 +74,13 @@ public:
 
     // Clear a range of the instruction cache for this CPU.
     virtual void InvalidateCacheRange(u64 addr, std::size_t size) = 0;
+
+    /// Compiles ahead the blocks of a previous run (JitWarm), from `start`, until done, `*stop`
+    /// or `budget_ns`. Returns where to continue. Only between guest runs on this core's thread.
+    virtual std::size_t Precompile(const u64* descriptors, std::size_t count, std::size_t start,
+                                   const std::atomic<bool>* stop, u64 budget_ns) {
+        return count;
+    }
 
     // Get the current architecture.
     // This returns AArch64 when PSTATE.nRW == 0 and AArch32 when PSTATE.nRW == 1.

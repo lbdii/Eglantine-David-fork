@@ -60,17 +60,17 @@ public:
         return buffer.Location();
     }
 
+    [[nodiscard]] vk::Buffer::MemoryBlock MemoryBlock() const noexcept {
+        return buffer.GetMemoryBlock();
+    }
+
     [[nodiscard]] bool IsRegionUsed(u64 offset, u64 size) const noexcept;
 
     /// Whether the region was used since the last render pass ended (Scheduler::PassEpoch): by
     /// a draw of the current pass, its first draw's bindings, or a hoisted upload.
     [[nodiscard]] bool IsRegionUsedInPass(u64 offset, u64 size) const noexcept;
 
-    void MarkUsage(u64 offset, u64 size) noexcept;
-
-    void ResetUsageTracking() noexcept {
-        tracker.Reset();
-    }
+    void MarkUsage(u64 offset, u64 size);
 
     [[nodiscard]] u64 LastUsageTick() const noexcept {
         return last_usage_tick;
@@ -92,11 +92,9 @@ private:
     Scheduler* scheduler{};
     vk::Buffer buffer;
     std::vector<BufferView> views;
-    VideoCommon::UsageTracker tracker;
-    VideoCommon::UsageTracker pass_tracker; ///< usage within the held render pass
+    VideoCommon::UsageLog usage; ///< within this tick and within the held render pass
     VkDeviceAddress device_address{};
     u64 last_usage_tick{};
-    u64 pass_epoch{};
     bool is_null{};
     bool sparse_compatible{};
 };
@@ -135,6 +133,9 @@ public:
 
     /// Waits for a submitted tick without flushing: safe on threads other than the GPU thread.
     void WaitSubmittedTick(u64 tick);
+
+    /// The same within the front's allowance for such waits: false when it ran out.
+    bool WaitSubmittedTickBudget(u64 tick);
 
     void Finish();
 
@@ -194,6 +195,17 @@ public:
     std::span<u8> BindMappedUniformBuffer([[maybe_unused]] size_t stage,
                                           [[maybe_unused]] u32 binding_index,
                                           u32 size) {
+        if (const auto slice = staging_pool.RequestStream(size); slice.mapped != nullptr)
+            [[likely]] {
+            last_stream_uniform = StreamUniformRef{
+                .buffer = slice.buffer,
+                .device_address = slice.device_address,
+                .offset = static_cast<u32>(slice.offset),
+                .mapped = slice.mapped,
+            };
+            RebindStreamUniform(last_stream_uniform, size);
+            return {slice.mapped, size};
+        }
         const StagingBufferRef ref = staging_pool.Request(size, MemoryUsage::Upload);
         last_stream_uniform = StreamUniformRef{
             .buffer = ref.buffer,
@@ -356,6 +368,7 @@ private:
     std::unique_ptr<Uint8Pass> uint8_pass;
     std::unique_ptr<VertexRepackPass> vertex_repack_pass;
     u32 vertex_repack_mask{};
+    int nx2_never_repacks{-1}; ///< SetVertexRepackLayout has nothing to find: 1, unknown: -1
     bool static_vertex_repack{};
     QuadIndexedPass quad_index_pass;
 

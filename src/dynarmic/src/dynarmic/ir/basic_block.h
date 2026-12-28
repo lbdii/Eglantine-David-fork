@@ -10,6 +10,8 @@
 
 #include <initializer_list>
 #include <memory>
+#include <utility>
+#include <vector>
 #include <optional>
 #include <string>
 

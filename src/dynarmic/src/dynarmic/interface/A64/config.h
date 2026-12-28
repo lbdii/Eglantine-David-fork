@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -213,6 +214,17 @@ struct UserConfig {
     // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     std::uint32_t code_cache_size = 128 * 1024 * 1024;  // bytes
+
+    /// Eglantine v337: Jits created with the same key (not 0) run one copy of the compiled code
+    /// instead of one each (nothing in it depends on the core). They must have the same
+    /// configuration but for callbacks, tpidr_el0, tpidrro_el0 and processor_id. Ignored when an
+    /// option needs per-core code (cycle counting, the global exclusive monitor, padded links).
+    std::uint64_t nx2_share_key = 0;
+
+    /// Eglantine v345: the guest's code, read from any thread. With it, blocks compiled ahead
+    /// (Jit::Precompile) stay apart until they run; a thread then compiles them again side by
+    /// side, in the order they first ran.
+    std::function<std::optional<std::uint32_t>(std::uint64_t)> nx2_read_code;
 
     /// Determines if we should detect memory accesses via page_table that straddle are
     /// misaligned. Accesses that straddle page boundaries will fallback to the relevant

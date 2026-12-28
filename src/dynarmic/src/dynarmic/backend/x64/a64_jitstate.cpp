@@ -59,6 +59,12 @@ u32 A64JitState::GetFpcr() const {
 
 void A64JitState::SetFpcr(u32 value) {
     fpcr = value & FPCR_MASK;
+    const u64 descriptor = u64(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
+    if (descriptor != fpcr_descriptor) {
+        // (Its entries lead to code for the FPCR they were made with.)
+        fpcr_descriptor = descriptor;
+        ResetRSB();
+    }
 
     asimd_MXCSR &= 0x0000003D;
     guest_MXCSR &= 0x0000003D;

@@ -586,6 +586,22 @@ struct AmpereBranchTableInfo {
            op == 0x95b || op == 0x95c || op == 0x941 || op == 0x942;
 }
 
+/// The same for code[index], in a scan that goes back from `from`. A branch that only skips part
+/// of what was scanned (none of which writes the register looked for) changes nothing: Donkey Kong
+/// Bananza has one between the table's load and the BRX.
+[[nodiscard]] bool StopsJumpTableScan(std::span<const Instruction> code, u32 index,
+                                      u32 from) noexcept {
+    const Instruction& insn = code[index];
+    if (insn.Bits(0, 12) == 0x947 && !(insn.words[1] & 3U)) {
+        const u64 raw = insn.words[1] | (u64{insn.words[2] & 0x3ffff} << 32);
+        const s64 target = s64{index} * 16 + 16 + SignExtend50(raw);
+        if (target % 16 == 0 && target / 16 > index && target / 16 <= from) {
+            return false;
+        }
+    }
+    return StopsJumpTableScan(insn);
+}
+
 [[nodiscard]] constexpr bool IsUniformRegWriterOpcode(u32 op) noexcept {
     switch (op) {
     case 0x882: case 0xc82: // UMOV
@@ -716,7 +732,7 @@ struct AmpereBranchTableInfo {
     u32 shl_reg = ldc_reg;
     for (u32 i = start_idx; i-- > 0;) {
         const Instruction& insn = code[i];
-        if (StopsJumpTableScan(insn)) {
+        if (StopsJumpTableScan(code, i, start_idx)) {
             return std::nullopt;
         }
         if (!InstructionWritesGpr(insn, shl_reg)) {
@@ -752,7 +768,7 @@ struct AmpereBranchTableInfo {
     }
     for (u32 i = *shl_idx; i-- > 0;) {
         const Instruction& insn = code[i];
-        if (StopsJumpTableScan(insn)) {
+        if (StopsJumpTableScan(code, i, *shl_idx)) {
             return std::nullopt;
         }
         if (!InstructionWritesGpr(insn, shl_reg)) {
@@ -776,7 +792,7 @@ struct AmpereBranchTableInfo {
             const bool negated = insn.Bits(90, 1) != 0;
             for (u32 j = i; j-- > 0;) {
                 const Instruction& cmp = code[j];
-                if (StopsJumpTableScan(cmp)) {
+                if (StopsJumpTableScan(code, j, i)) {
                     break;
                 }
                 if (!InstructionWritesPred(cmp, false, condition)) {
@@ -829,7 +845,7 @@ struct AmpereBranchTableInfo {
         u32 ldc_reg = 255;
         for (u32 i = brx_index; i-- > 0;) {
             const Instruction& insn = code[i];
-            if (StopsJumpTableScan(insn)) {
+            if (StopsJumpTableScan(code, i, brx_index)) {
                 break;
             }
             if (!InstructionWritesGpr(insn, src)) {
@@ -862,7 +878,7 @@ struct AmpereBranchTableInfo {
     u32 ldc_ur = 63;
     for (u32 i = brx_index; i-- > 0;) {
         const Instruction& insn = code[i];
-        if (StopsJumpTableScan(insn)) {
+        if (StopsJumpTableScan(code, i, brx_index)) {
             break;
         }
         if (!InstructionWritesUniform(insn, src)) {
@@ -892,7 +908,7 @@ struct AmpereBranchTableInfo {
     u32 shl_ur = ldc_ur;
     for (u32 i = *uldc_idx; i-- > 0;) {
         const Instruction& insn = code[i];
-        if (StopsJumpTableScan(insn)) {
+        if (StopsJumpTableScan(code, i, *uldc_idx)) {
             return std::nullopt;
         }
         if (!InstructionWritesUniform(insn, shl_ur)) {
@@ -933,7 +949,7 @@ struct AmpereBranchTableInfo {
     }
     for (u32 i = *shl_idx; i-- > 0;) {
         const Instruction& insn = code[i];
-        if (StopsJumpTableScan(insn)) {
+        if (StopsJumpTableScan(code, i, *shl_idx)) {
             return std::nullopt;
         }
         if (!InstructionWritesUniform(insn, shl_ur)) {
@@ -949,7 +965,7 @@ struct AmpereBranchTableInfo {
             const u32 gpr_src = insn.Bits(24, 8);
             for (u32 k = i; k-- > 0;) {
                 const Instruction& g = code[k];
-                if (StopsJumpTableScan(g)) {
+                if (StopsJumpTableScan(code, k, i)) {
                     return std::nullopt;
                 }
                 if (!InstructionWritesGpr(g, gpr_src)) {
@@ -972,7 +988,7 @@ struct AmpereBranchTableInfo {
             const bool negated = insn.Bits(90, 1) != 0;
             for (u32 j = i; j-- > 0;) {
                 const Instruction& cmp = code[j];
-                if (StopsJumpTableScan(cmp)) {
+                if (StopsJumpTableScan(code, j, i)) {
                     break;
                 }
                 if (!InstructionWritesPred(cmp, true, condition)) {

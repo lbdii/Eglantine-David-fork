@@ -342,6 +342,11 @@ struct DebuggerBackend final : public Backend {
     explicit DebuggerBackend() noexcept = default;
     ~DebuggerBackend() noexcept override = default;
     void Write(const Entry& entry) noexcept override {
+        // Without a debugger it is a system call and an exception for each line, on the thread that
+        // logs: milliseconds of the graphics thread as an area loads.
+        if (!::IsDebuggerPresent()) {
+            return;
+        }
         ::OutputDebugStringW(UTF8ToUTF16W(FormatLogMessage(entry)).c_str());
     }
     void Flush() noexcept override {}

@@ -5,7 +5,7 @@
 
 #include <utility>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/textures/texture.h"
 
 namespace VideoCommon {

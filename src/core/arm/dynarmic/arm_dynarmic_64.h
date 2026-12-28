@@ -102,6 +102,8 @@ public:
     void SignalInterrupt(Kernel::KThread* thread) override;
     void ClearInstructionCache() override;
     void InvalidateCacheRange(u64 addr, std::size_t size) override;
+    std::size_t Precompile(const u64* descriptors, std::size_t count, std::size_t start,
+                           const std::atomic<bool>* stop, u64 budget_ns) override;
 
 protected:
     const Kernel::DebugWatchpoint* HaltedWatchpoint() const override;
@@ -122,6 +124,7 @@ private:
 
     // SVC callback
     u32 m_svc{};
+    s64 m_nx2_clear_seen{};
 
     // Watchpoint info
     const Kernel::DebugWatchpoint* m_halted_watchpoint{};

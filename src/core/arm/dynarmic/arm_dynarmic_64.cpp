@@ -8,6 +8,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <unordered_map>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -16,10 +20,14 @@
 #include <immintrin.h>
 #endif
 #include "common/cpu_features.h"
+#include "common/nx2_live.h"
 #include "common/settings.h"
+#include "common/logging.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
+#include "core/arm/dynarmic/nx2_oot_native.h"
+#include "core/arm/dynarmic/nx2_oot_zstd.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_process.h"
 #include "dynarmic/interface/A64/config.h"
@@ -27,7 +35,17 @@
 #include "dynarmic/interface/jit_stats.h"
 #include "video_core/nx2_spikes.h"
 
+namespace Kernel::Svc {
+bool CoalesceYield(Core::System& system, s64 ns);
+}
+
 namespace Core {
+
+namespace {
+std::atomic<u64> g_jit_clear_requests{};
+std::atomic<u64> g_jit_range_requests{};
+} // namespace
+
 
 using namespace Common::Literals;
 
@@ -157,6 +175,22 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
 }
 
 void DynarmicCallbacks64::CallSVC(u32 svc) {
+    // EDEN_NX2_YIELD_COALESCE: a yield that would only be a short pause stays inside guest code
+    // (no halt, no exit from the JIT and re-entry). svcSleepThread returns nothing.
+    if (svc == 0xb) {
+        const s64 ns = static_cast<s64>(m_parent.m_jit->GetRegister(0));
+        if (ns <= 0 && ns >= -2 && Kernel::Svc::CoalesceYield(m_parent.m_system, ns)) {
+            return;
+        }
+    }
+    if (svc == Nx2OotZstd::BlockSvc || svc == Nx2OotZstd::CheckSvc) [[unlikely]] {
+        Nx2OotZstd::Call(svc, *m_parent.m_jit, m_memory);
+        return;
+    }
+    if (svc >= Nx2OotNative::FirstSvc && svc <= Nx2OotNative::LastSvc) [[unlikely]] {
+        Nx2OotNative::Call(svc, *m_parent.m_jit, m_memory, m_parent.m_core_index);
+        return;
+    }
     m_parent.m_svc = svc;
     m_parent.m_jit->HaltExecution(SupervisorCall);
 }
@@ -206,6 +240,45 @@ u64 DynarmicCallbacks64::GetCNTPCT() {
 #endif
     }
     m_last_cntpct = ticks;
+    // EDEN_NX2_CNTPCT_SAMPLE=1 (with EDEN_NX2_INLINE_CNTPCT=0): where guest code reads the counter
+    // (polling loops show up), sampled 1 in 1024, logged every 10 s with the code at the top ones.
+    static const bool sample = std::getenv("EDEN_NX2_CNTPCT_SAMPLE") != nullptr;
+    if (sample) [[unlikely]] {
+        static std::mutex mutex;
+        static std::unordered_map<u64, u64> pcs;
+        static u64 calls{};
+        static auto last = std::chrono::steady_clock::now();
+        static std::unordered_map<u64, bool> dumped;
+        std::scoped_lock lock{mutex};
+        if ((++calls & 1023) == 0) {
+            ++pcs[m_parent.m_jit->GetPC()];
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::seconds(10)) {
+            const double seconds = std::chrono::duration<double>(now - last).count();
+            last = now;
+            std::vector<std::pair<u64, u64>> top(pcs.begin(), pcs.end());
+            std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            std::string text;
+            for (size_t i = 0; i < top.size() && i < 8; ++i) {
+                text += fmt::format(" {:#x} x{}", top[i].first, top[i].second * 1024);
+            }
+            LOG_INFO(Core_ARM, "Counter reads: {:.0f}/s; by pc:{}", calls / seconds, text);
+            for (size_t i = 0; i < top.size() && i < 3; ++i) {
+                const u64 pc = top[i].first;
+                if (dumped[pc]) continue;
+                dumped[pc] = true;
+                std::string code;
+                for (u64 a = pc - 0x80; a < pc + 0x80; a += 4) {
+                    if (!m_memory.IsValidVirtualAddress(a)) break;
+                    code += fmt::format(" {:08x}", m_memory.Read32(a));
+                }
+                LOG_INFO(Core_ARM, "Counter read at {:#x}, code from {:#x}:{}", pc, pc - 0x80, code);
+            }
+            pcs.clear();
+            calls = 0;
+        }
+    }
     return ticks;
 }
 
@@ -317,13 +390,13 @@ bool ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     config.code_cache_size = std::uint32_t(128_MiB);
 #else
     config.code_cache_size = [] {
-        constexpr u64 default_mb = 128;
+        constexpr u64 default_mb = 1024; // reserved, committed as code is emitted: 128 MiB filled in ~3 min of Ocarina of Time, and each clear recompiled ~200k blocks (2.3 s)
         if (const char* env = std::getenv("EDEN_JIT_CODE_CACHE_MB"); env && *env != '\0') {
             char* end = nullptr;
             const unsigned long parsed = std::strtoul(env, &end, 10);
             if (end != env && *end == '\0') {
                 return static_cast<std::uint32_t>(
-                    std::clamp<u64>(parsed, 32, 512) * 1024ULL * 1024ULL);
+                    std::clamp<u64>(parsed, 32, 1024) * 1024ULL * 1024ULL);
             }
         }
         return static_cast<std::uint32_t>(default_mb * 1024ULL * 1024ULL);
@@ -440,10 +513,44 @@ bool ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         config.fastmem_pointer = std::nullopt;
         config.fastmem_exclusive_access = false;
     }
+    // v337: the emulated cores of a process run one copy of its compiled code instead of one each
+    // (six copies did not fit the processor's shared cache). EDEN_NX2_SHARED_JIT=0: as before.
+    static const bool share_code = [] {
+        const char* value = std::getenv("EDEN_NX2_SHARED_JIT");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (share_code && page_table != nullptr && !m_system.DebuggerEnabled()) {
+        config.nx2_share_key = reinterpret_cast<u64>(page_table);
+        config.nx2_read_code = [&memory = m_cb->m_memory](u64 vaddr) -> std::optional<u32> {
+            u32 word;
+            if (!memory.IsValidVirtualAddressRange(vaddr, sizeof(word)) ||
+                !memory.ReadBlockUnsafe(vaddr, &word, sizeof(word))) {
+                return std::nullopt;
+            }
+            return word;
+        };
+    }
     return Dynarmic::TryCreateJit(config, m_jit);
 }
 
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+    // v303 (measurement): nx2_live.txt "test_b=<n>": a new value drops this core's compiled code
+    // once, so only what the scene runs is compiled again, in the order it runs.
+    if (const s64 wanted = Common::Nx2Live::Get(Common::Nx2Live::TestB, 0);
+        wanted != m_nx2_clear_seen) [[unlikely]] {
+        m_nx2_clear_seen = wanted;
+        // v338: an even value drops the application's blocks in place, once for all cores.
+        static std::atomic<s64> dropped{};
+        if (wanted > 0 && (wanted & 1) != 0) {
+            ClearInstructionCache();
+        } else if (wanted > 0 && dropped.exchange(wanted) != wanted) {
+            InvalidateCacheRange(GetInteger(m_cb->m_process->GetEntryPoint()), 256_MiB);
+        }
+    }
+    // test_e=<8 to 20>: log2 of the entries of the dispatch tables.
+    if (const s64 log2 = Common::Nx2Live::Get(Common::Nx2Live::TestE); log2 > 0) [[unlikely]] {
+        m_jit->Nx2SetDispatchLog2(static_cast<std::size_t>(log2));
+    }
     m_jit->ClearExclusiveState();
     return TranslateHaltReason(m_jit->Run());
 }
@@ -499,6 +606,55 @@ ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProc
             Event::JitFastmemRecompile,
             [] { return u64{Dynarmic::g_jit_stats.fastmem_recompiles.load(std::memory_order_relaxed)}; },
             nullptr);
+        // Every 10 s with guest code compiled: how much, how long, and what dropped compiled code.
+        static std::jthread jit_log([](std::stop_token stop) {
+            auto& st = Dynarmic::g_jit_stats;
+            u64 last_blocks = 0, last_ns = 0, last_fast = 0, last_evict = 0, last_clear = 0,
+                last_ranges = 0, last_req_clear = 0, last_req_range = 0;
+            while (!stop.stop_requested()) {
+                for (int i = 0; i < 100 && !stop.stop_requested(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                const u64 blocks = st.blocks_compiled.load(std::memory_order_relaxed);
+                const u64 ns = st.compile_ns.load(std::memory_order_relaxed);
+                const u64 fast = st.fastmem_recompiles.load(std::memory_order_relaxed);
+                const u64 evict = st.full_evictions.load(std::memory_order_relaxed);
+                const u64 clear = st.full_clears.load(std::memory_order_relaxed);
+                const u64 ranges = st.range_invalidations.load(std::memory_order_relaxed);
+                const u64 req_clear = g_jit_clear_requests.load(std::memory_order_relaxed);
+                const u64 req_range = g_jit_range_requests.load(std::memory_order_relaxed);
+                const u64 max_ns = st.max_compile_ns.exchange(0, std::memory_order_relaxed);
+                // test_f=<n>: each new value writes the cores' last indirect branches to
+                // <EDEN_NX2_JIT_DUMP>/branches_<core>.bin (EDEN_NX2_JIT_BRANCH_LOG=1).
+                static s64 branches_seen = -1;
+                if (const s64 wanted = Common::Nx2Live::Get(Common::Nx2Live::TestF);
+                    wanted > 0 && wanted != branches_seen) {
+                    branches_seen = wanted;
+                    const char* const dir = std::getenv("EDEN_NX2_JIT_DUMP");
+                    std::scoped_lock lock{Dynarmic::g_nx2_branch_logs.mutex};
+                    for (size_t i = 0; dir != nullptr && i < Dynarmic::g_nx2_branch_logs.logs.size(); ++i) {
+                        if (std::FILE* f = std::fopen(fmt::format("{}/branches_{}.bin", dir, i).c_str(), "wb")) {
+                            std::fwrite(Dynarmic::g_nx2_branch_logs.logs[i].get(), sizeof(Dynarmic::Nx2BranchLogEntry),
+                                        Dynarmic::Nx2BranchLogSize, f);
+                            std::fclose(f);
+                        }
+                    }
+                }
+                if (blocks != last_blocks) {
+                    LOG_INFO(Core_ARM,
+                             "JIT (10 s): {} blocks compiled in {:.1f} ms (slowest {:.2f} ms), "
+                             "{} fastmem recompiles, {} evictions (cache full), {} full clears "
+                             "({} requested), {} range invalidations ({} requested)",
+                             blocks - last_blocks, double(ns - last_ns) / 1e6,
+                             double(max_ns) / 1e6, fast - last_fast, evict - last_evict,
+                             clear - last_clear, req_clear - last_req_clear,
+                             ranges - last_ranges, req_range - last_req_range);
+                }
+                last_blocks = blocks; last_ns = ns; last_fast = fast; last_evict = evict;
+                last_clear = clear; last_ranges = ranges; last_req_clear = req_clear;
+                last_req_range = req_range;
+            }
+        });
     });
 }
 
@@ -549,15 +705,26 @@ void ArmDynarmic64::SignalInterrupt(Kernel::KThread* thread) {
 }
 
 void ArmDynarmic64::ClearInstructionCache() {
+    g_jit_clear_requests.fetch_add(1, std::memory_order_relaxed);
     m_cb->last_code_addr = u64(-1);
     m_jit->ClearCache();
     VideoCommon::Nx2Spikes::Note(VideoCommon::Nx2Spikes::Event::JitClear);
+}
+
+std::size_t ArmDynarmic64::Precompile(const u64* descriptors, std::size_t count,
+                                      std::size_t start, const std::atomic<bool>* stop,
+                                      u64 budget_ns) {
+    if (!m_jit) {
+        return start;
+    }
+    return m_jit->Precompile(descriptors, count, start, stop, budget_ns);
 }
 
 void ArmDynarmic64::InvalidateCacheRange(u64 addr, std::size_t size) {
     // Drop the cached code page too: blocks recompiled after the invalidation would
     // otherwise still decode the old instructions (e.g. a gdbstub breakpoint written
     // into or removed from that page).
+    g_jit_range_requests.fetch_add(1, std::memory_order_relaxed);
     m_cb->last_code_addr = u64(-1);
     m_jit->InvalidateCacheRange(addr, size);
     VideoCommon::Nx2Spikes::Note(VideoCommon::Nx2Spikes::Event::JitInvalidate, {}, size);

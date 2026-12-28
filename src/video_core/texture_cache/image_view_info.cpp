@@ -6,7 +6,7 @@
 
 #include <limits>
 
-#include "common/assert.h"
+#include "video_core/fast_assert.h"
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/texture_cache/types.h"
