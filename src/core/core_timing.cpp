@@ -27,21 +27,6 @@ namespace Core::Timing {
 
 constexpr s64 MAX_SLICE_LENGTH = 10000;
 
-constexpr u32 CPU_CLOCK_BASE_MHZ = 1020;
-constexpr u32 CPU_CLOCK_BOOST_MHZ = 1734;
-constexpr u32 CPU_CLOCK_OVERCLOCK_MHZ = 2040;
-
-constexpr u32 CpuClockTargetMhz(Settings::CpuClock clock) {
-    switch (clock) {
-    case Settings::CpuClock::Boost:
-        return CPU_CLOCK_BOOST_MHZ;
-    case Settings::CpuClock::Overclock:
-        return CPU_CLOCK_OVERCLOCK_MHZ;
-    default:
-        return CPU_CLOCK_BASE_MHZ;
-    }
-}
-
 std::shared_ptr<EventType> CreateEvent(std::string name, TimedCallback&& callback) {
     return std::make_shared<EventType>(std::move(callback), std::move(name));
 }
@@ -229,10 +214,8 @@ void CoreTiming::ResetTicks() {
 
 u64 CoreTiming::GetClockTicks() const {
     u64 fres = is_multicore ? Common::g_wall_clock.GetCNTPCT() : Common::g_wall_clock.CPUTickToGuestCNTPCT(cpu_ticks);
-    if (const u32 target = CpuClockTargetMhz(Settings::values.cpu_clock.GetValue());
-        target != CPU_CLOCK_BASE_MHZ && !Settings::CurrentProgramIsSwitch2()) {
-        fres = fres * target / CPU_CLOCK_BASE_MHZ;
-    }
+    // The processor's speed does not change the clock games tell the time with: it made cutscenes
+    // of the first Switch's games run nearly twice too fast, their sound ending seconds later.
     if (::Settings::values.sync_core_speed.GetValue()) {
         auto const ticks = f64(fres);
         auto const speed_limit = f64(Settings::SpeedLimit()) * 0.01;

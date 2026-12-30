@@ -164,6 +164,19 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
     }
 }
 
+/// A branch without its condition or a label ended the whole program (Sirit aborts).
+bool CheckBranch(EmitContext& ctx, IR::Program& program, const char* what, const IR::Value& value,
+                 Id cond, Id first, Id second) {
+    if (Sirit::ValidId(cond) && Sirit::ValidId(first) && Sirit::ValidId(second)) {
+        return true;
+    }
+    LOG_ERROR(Shader_SPIRV, "{}: condition {} ({}), labels {} {}\n{}", what, Sirit::ValidId(cond),
+              value.IsImmediate() ? "immediate" : IR::NameOf(value.InstRecursive()->GetOpcode()),
+              Sirit::ValidId(first), Sirit::ValidId(second), IR::DumpProgram(program));
+    ctx.error.emplace(EmitError::Kind::Logic, fmt::format("{} without its condition", what));
+    return false;
+}
+
 void Traverse(EmitContext& ctx, IR::Program& program) {
     IR::Block* current_block{};
     bool declare_load_outputs{ctx.global_load_output_parameters};
@@ -193,7 +206,12 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             const Id if_label{node.data.if_node.body->Definition<Id>()};
             const Id endif_label{node.data.if_node.merge->Definition<Id>()};
             ctx.OpSelectionMerge(endif_label, spv::SelectionControlMask::MaskNone);
-            ctx.OpBranchConditional(ctx.Def(node.data.if_node.cond), if_label, endif_label);
+            const Id cond{ctx.Def(node.data.if_node.cond)};
+            if (!CheckBranch(ctx, program, "If", node.data.if_node.cond, cond, if_label,
+                             endif_label)) {
+                return;
+            }
+            ctx.OpBranchConditional(cond, if_label, endif_label);
             break;
         }
         case IR::AbstractSyntaxNode::Type::Loop: {
@@ -208,7 +226,12 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
         case IR::AbstractSyntaxNode::Type::Break: {
             const Id break_label{node.data.break_node.merge->Definition<Id>()};
             const Id skip_label{node.data.break_node.skip->Definition<Id>()};
-            ctx.OpBranchConditional(ctx.Def(node.data.break_node.cond), break_label, skip_label);
+            const Id cond{ctx.Def(node.data.break_node.cond)};
+            if (!CheckBranch(ctx, program, "Break", node.data.break_node.cond, cond, break_label,
+                             skip_label)) {
+                return;
+            }
+            ctx.OpBranchConditional(cond, break_label, skip_label);
             break;
         }
         case IR::AbstractSyntaxNode::Type::EndIf:
@@ -218,6 +241,11 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             break;
         case IR::AbstractSyntaxNode::Type::Repeat: {
             Id cond{ctx.Def(node.data.repeat.cond)};
+            if (!CheckBranch(ctx, program, "Repeat", node.data.repeat.cond, cond,
+                             node.data.repeat.loop_header->Definition<Id>(),
+                             node.data.repeat.merge->Definition<Id>())) {
+                return;
+            }
             if (!Settings::values.disable_shader_loop_safety_checks) {
                 const Id pointer_type{ctx.TypePointer(spv::StorageClass::Private, ctx.U32[1])};
                 const Id safety_counter{ctx.AddGlobalVariable(

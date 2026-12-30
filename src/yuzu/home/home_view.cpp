@@ -3,7 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <functional>
+#include <memory>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#include <dwmapi.h>
+#endif
 #include <map>
 #include <string_view>
 #include <tuple>
@@ -33,7 +42,7 @@ constexpr qreal TileRound = 0.075; ///< Of a picture's side
 
 /// This screen's words: English, and French (the emulator's own translations do not have them).
 QString T(const char* text) {
-    static const bool french = QLocale{}.language() == QLocale::French;
+    const bool french = QLocale{}.language() == QLocale::French;
     static const std::map<std::string_view, const char*> words{
         {"less than a minute",
          "moins d'une minute"},
@@ -57,6 +66,12 @@ QString T(const char* text) {
          "Manettes"},
         {"Quit",
          "Quitter"},
+        {"Switch 1 firmware: %1",
+         "Firmware Switch 1 : %1"},
+        {"none",
+         "aucun"},
+        {"Switch 1 or 2",
+         "Switch 1 ou 2"},
         {"In progress",
          "En cours"},
         {"Play",
@@ -153,6 +168,37 @@ QString Hours(quint64 seconds) {
 }
 } // Anonymous namespace
 
+/// Calls once for each picture the screen shows: a timer falls beside them, and what glides jerks.
+class ScreenPace {
+public:
+    explicit ScreenPace([[maybe_unused]] QObject* to, [[maybe_unused]] std::function<void()> tick) {
+#ifdef _WIN32
+        thread = std::jthread{[to, tick = std::move(tick)](std::stop_token stop) {
+            const auto waiting = std::make_shared<std::atomic_bool>();
+            while (!stop.stop_requested()) {
+                if (FAILED(DwmFlush())) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{7});
+                }
+                if (!waiting->exchange(true)) {
+                    QMetaObject::invokeMethod(
+                        to,
+                        [waiting, tick] {
+                            *waiting = false;
+                            tick();
+                        },
+                        Qt::QueuedConnection);
+                }
+            }
+        }};
+#endif
+    }
+
+private:
+    std::jthread thread;
+};
+
+HomeView::~HomeView() = default;
+
 HomeView::HomeView(QString version_, QPixmap logo_, QString state_file_, QWidget* parent)
     : QWidget{parent}, version{std::move(version_)}, logo{std::move(logo_)},
       state_file{std::move(state_file_)} {
@@ -173,7 +219,8 @@ HomeView::HomeView(QString version_, QPixmap logo_, QString state_file_, QWidget
 }
 
 qreal HomeView::PanelWidth() const {
-    return std::min((wide_panel ? 860 : 620) * Unit(), static_cast<qreal>(width()));
+    return full_panel ? static_cast<qreal>(width())
+                      : std::min((wide_panel ? 860 : 620) * Unit(), static_cast<qreal>(width()));
 }
 
 qreal HomeView::Unit() const {
@@ -187,6 +234,7 @@ void HomeView::LoadState() {
     }
     const QJsonObject state = QJsonDocument::fromJson(file.readAll()).object();
     sounds = state[QStringLiteral("sounds")].toBool(true);
+    console = state[QStringLiteral("console")].toInt(2) == 1 ? 1 : 2;
     const QJsonObject last = state[QStringLiteral("last_played")].toObject();
     for (auto it = last.begin(); it != last.end(); ++it) {
         played.emplace_back(it.key().toULongLong(nullptr, 16),
@@ -201,7 +249,14 @@ void HomeView::SaveState() const {
         last[QString::number(id, 16)] = static_cast<double>(when);
     }
     QJsonArray games;
-    for (const Entry& entry : entries) {
+    std::vector<const Entry*> all;
+    for (const auto* const list : {&entries, &others}) {
+        for (const Entry& entry : *list) {
+            all.push_back(&entry);
+        }
+    }
+    for (const Entry* const each : all) {
+        const Entry& entry = *each;
         const Game& game = entry.game;
         const auto mark = icon_marks.find(game.program_id);
         games.append(QJsonObject{
@@ -211,6 +266,7 @@ void HomeView::SaveState() const {
             {QStringLiteral("version"), game.version},
             {QStringLiteral("launched"), static_cast<double>(entry.last_played)},
             {QStringLiteral("played"), static_cast<double>(game.play_seconds)},
+            {QStringLiteral("console"), game.console},
             {QStringLiteral("icon"), mark != icon_marks.end() ? mark->second : QString{}},
         });
     }
@@ -218,6 +274,7 @@ void HomeView::SaveState() const {
     if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         file.write(QJsonDocument{QJsonObject{{QStringLiteral("last_played"), last},
                                              {QStringLiteral("games"), games},
+                                             {QStringLiteral("console"), console},
                                              {QStringLiteral("sounds"), sounds}}}
                        .toJson());
     }
@@ -241,6 +298,7 @@ void HomeView::LoadGames(const QJsonObject& state) {
             .icon = {},
             .last_launch = static_cast<qint64>(each[QStringLiteral("launched")].toDouble()),
             .play_seconds = static_cast<quint64>(each[QStringLiteral("played")].toDouble()),
+            .console = each[QStringLiteral("console")].toInt(2) == 1 ? 1 : 2,
         };
         if (!QFileInfo::exists(game.path)) {
             continue;
@@ -280,6 +338,7 @@ void HomeView::SetGames(std::vector<Game> games) {
     const quint64 kept = OnGame() ? entries[selected].game.program_id : 0;
     looked = true;
     entries.clear();
+    others.clear();
     for (Game& game : games) {
         Entry entry;
         const auto it = std::ranges::find(played, game.program_id,
@@ -287,13 +346,15 @@ void HomeView::SetGames(std::vector<Game> games) {
         entry.last_played = std::max(it != played.end() ? it->second : 0, game.last_launch);
         entry.backdrop = Backdrop(game.icon);
         entry.game = std::move(game);
-        entries.push_back(std::move(entry));
+        (entry.game.console == console ? entries : others).push_back(std::move(entry));
     }
     // Played before this screen existed: the longest first, before those never played.
-    std::ranges::stable_sort(entries, [](const Entry& a, const Entry& b) {
-        return std::tuple{a.last_played, a.game.play_seconds} >
-               std::tuple{b.last_played, b.game.play_seconds};
-    });
+    for (auto* const list : {&entries, &others}) {
+        std::ranges::stable_sort(*list, [](const Entry& a, const Entry& b) {
+            return std::tuple{a.last_played, a.game.play_seconds} >
+                   std::tuple{b.last_played, b.game.play_seconds};
+        });
+    }
     selected = 0;
     if (kept != 0) {
         for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
@@ -313,6 +374,11 @@ void HomeView::NotePlayed(quint64 program_id) {
         it->second = now;
     } else {
         played.emplace_back(program_id, now);
+    }
+    if (std::ranges::any_of(others, [program_id](const Entry& e) {
+            return e.game.program_id == program_id;
+        })) {
+        ShowConsole(3 - console);
     }
     SaveState();
     const auto entry = std::ranges::find(entries, program_id,
@@ -352,6 +418,30 @@ QString HomeView::Subtitle(const Entry& entry) const {
 
 // ---- What the player does ----
 
+void HomeView::ShowConsole(int which) {
+    if (which == console || (which != 1 && which != 2)) {
+        return;
+    }
+    console = which;
+    std::swap(entries, others);
+    selected = 0;
+    slide = -1;
+    ring_from = {};
+    for (Entry& entry : others) {
+        entry.tile = {};
+    }
+    if (!loading_games) {
+        SaveState();
+    }
+    emit ConsoleChanged(console);
+    Changed();
+}
+
+void HomeView::SetFirmware(const QString& text) {
+    firmware = text;
+    Changed();
+}
+
 void HomeView::Options() {
     if (OnGame()) {
         Chime(HomeSounds::Sound::Accept);
@@ -365,6 +455,7 @@ void HomeView::Open(Page page) {
     }
     page.row = std::max(page.row, 0);
     wide_panel = page.wide;
+    full_panel = page.picture != nullptr;
     row = page.row;
     scroll = 0;
     pages.push_back(std::move(page));
@@ -381,6 +472,7 @@ void HomeView::ClosePage() {
     pages.pop_back();
     row = pages.empty() ? 0 : pages.back().row;
     wide_panel = pages.empty() ? wide_panel : pages.back().wide;
+    full_panel = pages.empty() ? full_panel : pages.back().picture != nullptr;
     scroll = 0;
     if (closed) {
         closed();
@@ -463,8 +555,11 @@ void HomeView::Select(int index) {
     zone = Zone::Games;
     if (index != selected) {
         selected = index;
-        frame.start();
-        animation.start();
+        // Going on, it goes on: from zero again at each step of a held direction, it jerked.
+        if (!animation.isActive()) {
+            frame.start();
+            animation.start();
+        }
     }
     Changed();
 }
@@ -479,6 +574,29 @@ void HomeView::Spread(bool on) {
 
 void HomeView::Move(int dx, int dy) {
     if (!pages.empty()) {
+        if (OnPicture()) { // Two columns
+            const int half = row < static_cast<int>(rows.size()) ? rows[row].half : -1;
+            const auto place = [&](int of, int upto) {
+                return static_cast<int>(std::count_if(
+                    rows.begin(), rows.begin() + upto,
+                    [&](const Row& r) { return r.half == of && !r.heading; }));
+            };
+            const int to_half = dx == 0 ? half : dx < 0 ? 0 : 1;
+            const int many = place(to_half, static_cast<int>(rows.size()));
+            const int from = place(half, row);
+            int to = dx == 0 ? from + dy : std::min(from, many - 1);
+            if (to < 0 || to >= many || (dx != 0 && to_half == half)) {
+                return Chime(HomeSounds::Sound::Edge);
+            }
+            for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+                if (rows[i].half == to_half && !rows[i].heading && to-- == 0) {
+                    row = i;
+                    break;
+                }
+            }
+            Chime(HomeSounds::Sound::Move);
+            return Changed();
+        }
         if (dx != 0) {
             return StepRow(dx);
         }
@@ -498,17 +616,26 @@ void HomeView::Move(int dx, int dy) {
     if (zone == Zone::Dock) {
         tool = std::clamp(tool + dx, 0, static_cast<int>(Tool::Count) - 1);
         zone = dy < 0 ? Zone::Games : zone;
-    } else if (grid) {
+    } else if (zone == Zone::Tabs) {
+        if (dx != 0) {
+            const int was = console;
+            ShowConsole(dx < 0 ? 2 : 1); // As they are drawn: the Switch 2 first
+            zone = Zone::Tabs;
+            Chime(was != console ? HomeSounds::Sound::Move : HomeSounds::Sound::Edge);
+            return;
+        }
+        zone = dy > 0 ? Zone::Games : zone;
+    } else {
         const int to = selected + dx + dy * columns;
-        if (to >= 0 && to < Count()) {
+        if (dy < 0 && to < 0) {
+            zone = Zone::Tabs;
+        } else if (to >= 0 && to < Count()) {
             Select(to);
         } else if (dy > 0 && selected / columns < (Count() - 1) / columns) {
             Select(Count() - 1); // The last line is shorter
+        } else if (dy > 0 && !grid) {
+            zone = Zone::Dock;
         }
-    } else if (dx != 0) {
-        Select(selected + dx);
-    } else if (dy > 0) {
-        zone = Zone::Dock;
     }
     Chime(where() != before ? HomeSounds::Sound::Move : HomeSounds::Sound::Edge);
     Changed();
@@ -517,6 +644,11 @@ void HomeView::Move(int dx, int dy) {
 void HomeView::Accept() {
     if (!pages.empty()) {
         return ActRow();
+    }
+    if (zone == Zone::Tabs) {
+        Chime(HomeSounds::Sound::Accept);
+        zone = Zone::Games;
+        return Changed();
     }
     if (zone == Zone::Dock) {
         Chime(HomeSounds::Sound::Accept);
@@ -584,6 +716,13 @@ void HomeView::HandleKey(int key) {
     case Qt::Key_Escape:
     case Qt::Key_Backspace:
         return Back();
+    case Qt::Key_PageUp: // The controller's L and R
+    case Qt::Key_PageDown:
+        if (pages.empty()) {
+            Chime(HomeSounds::Sound::Move);
+            ShowConsole(3 - console);
+        }
+        return;
     case Qt::Key_X:
     case Qt::Key_Settings: // The controller's X
         return pages.empty() ? Options() : void();
@@ -734,6 +873,11 @@ void HomeView::mousePressEvent(QMouseEvent* event) {
             Chime(HomeSounds::Sound::Move);
             return Select(spot.index);
         }
+        if (spot.zone == Zone::Tabs) {
+            Chime(HomeSounds::Sound::Move);
+            zone = Zone::Games;
+            return ShowConsole(spot.index);
+        }
         zone = spot.zone;
         tool = spot.index;
         Changed();
@@ -759,10 +903,16 @@ void HomeView::resizeEvent(QResizeEvent*) {
 void HomeView::showEvent(QShowEvent*) {
     setFocus();
     glow.start();
+#ifdef _WIN32
+    screen_pace = std::make_unique<ScreenPace>(this, [this] { Tick(); });
+    animation.setInterval(1000); // Only if the screen stops giving its pace
+    glow.setInterval(1000);
+#endif
 }
 
 void HomeView::hideEvent(QHideEvent*) {
     glow.stop();
+    screen_pace.reset();
     scene = {}; // Windows' worth of memory, of no use to a game
     for (Entry& entry : entries) {
         entry.tile = {};
@@ -778,6 +928,18 @@ void HomeView::Changed() {
 void HomeView::Chime(HomeSounds::Sound sound) const {
     if (sounds) {
         HomeSounds::Play(sound);
+    }
+}
+
+void HomeView::Tick() {
+    if (animation.isActive()) {
+        return Animate();
+    }
+    // The light around the choice is slow: 60 a second do, but its glide takes them all.
+    if ((ring_move.isValid() && ring_move.elapsed() < 220) || !glowed.isValid() ||
+        glowed.elapsed() >= 15) {
+        glowed.start();
+        GlowRing();
     }
 }
 
@@ -856,6 +1018,11 @@ void HomeView::GlowRing() {
     }
     if (animation.isActive()) {
         return; // Everything is drawn again at each of its steps
+    }
+    if (OnPicture() && (!pictured.isValid() || pictured.elapsed() >= 32)) {
+        pictured.start(); // The buttons light up as they are pressed
+        Changed();
+        return;
     }
     const QRegion before = RingRegion();
     PlaceRing();
@@ -939,7 +1106,7 @@ void HomeView::DrawScene(QPainter& p) {
         DrawGrid(p, middle);
     } else {
         constexpr qreal Dock = 150;
-        DrawRow(p, middle.adjusted(0, 0, 0, -Dock * u));
+        DrawHome(p, middle.adjusted(0, 0, 0, -Dock * u));
         DrawDock(p, {middle.left(), middle.bottom() - Dock * u, middle.width(), Dock * u});
     }
     const QRectF hints{inner.left(), inner.bottom() - 54 * u, inner.width(), 50 * u};
@@ -987,6 +1154,40 @@ void HomeView::DrawTop(QPainter& p, const QRectF& area) {
     const qreal right = area.right() - p.fontMetrics().horizontalAdvance(time);
     p.drawText(QRectF{right, area.top(), area.right() - right, area.height()}, Qt::AlignVCenter,
                time);
+    DrawTabs(p, area);
+    p.setFont(FontOf(17 * u, QFont::Normal));
+    p.setPen(QColor{Ink.red(), Ink.green(), Ink.blue(), 190});
+    p.drawText(QRectF{area.left(), area.top(), right - area.left() - 28 * u, area.height()},
+               Qt::AlignVCenter | Qt::AlignRight,
+               T("Switch 1 firmware: %1").arg(firmware.isEmpty() ? T("none") : firmware));
+}
+
+/// One row of games for each console.
+void HomeView::DrawTabs(QPainter& p, const QRectF& area) {
+    const qreal u = Unit(), wide = 178 * u, high = 46 * u;
+    const QRectF bar{area.center().x() - wide - 4 * u, area.center().y() - high / 2 - 4 * u,
+                     2 * wide + 8 * u, high + 8 * u};
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor{255, 255, 255, 22});
+    p.drawRoundedRect(bar, bar.height() / 2, bar.height() / 2);
+    for (const int which : {2, 1}) {
+        const QRectF tab{bar.left() + 4 * u + (which == 2 ? 0 : wide), bar.top() + 4 * u, wide,
+                         high};
+        const bool on = which == console;
+        if (on) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(Ink);
+            p.drawRoundedRect(tab, high / 2, high / 2);
+        }
+        const int count = static_cast<int>((on ? entries : others).size());
+        p.setPen(on ? Ground : Ink);
+        p.setFont(FontOf(20 * u, QFont::DemiBold));
+        p.drawText(tab, Qt::AlignCenter, QStringLiteral("Switch %1  ·  %2").arg(which).arg(count));
+        spots.push_back({tab, Zone::Tabs, which});
+        if (on && zone == Zone::Tabs && pages.empty()) {
+            SetRing(tab, high / 2);
+        }
+    }
 }
 
 /// A picture at the size shown, corners included: made once, then only copied as things move.
@@ -1040,15 +1241,15 @@ void HomeView::PrepareNeighbours() {
     if (side <= 0 || !isVisible()) {
         return;
     }
-    const int near = grid ? 6 * columns : 12;
+    const int reach = 6 * columns;
     for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
-        if (std::abs(i - selected) > near + columns) {
+        if (std::abs(i - selected) > reach + columns) {
             entries[i].tile = {};
         }
     }
     const int pixels = std::max(1, static_cast<int>(std::lround(side * devicePixelRatioF())));
-    for (int far = 0; far <= near; ++far) {
-        for (const int i : {selected + far, selected - far}) {
+    for (int away = 0; away <= reach; ++away) {
+        for (const int i : {selected + away, selected - away}) {
             if (i >= 0 && i < static_cast<int>(entries.size()) &&
                 entries[i].tile.width() != pixels) {
                 PrepareTile(entries[i]);
@@ -1094,46 +1295,60 @@ void HomeView::DrawTile(QPainter& p, int index, const QRectF& area) {
     }
 }
 
-void HomeView::DrawRow(QPainter& p, const QRectF& area) {
-    const qreal u = Unit(), gap = 24 * u, words = 104 * u;
-    side = std::min(area.height() - words - 30 * u, 330 * u);
-    // The chosen one stays away from the edges, so that the next ones are always seen.
-    const qreal step = side + gap, total = step * Count() - gap;
-    const qreal most = std::max(0.0, total - area.width());
-    const qreal at = step * selected, room = step * 0.72;
-    qreal goal = slide < 0 ? 0 : slide_goal;
-    goal = std::min(goal, at - room);
-    goal = std::max(goal, at + side + room - area.width());
-    slide_goal = std::clamp(goal, 0.0, most);
-    GlideToGoal();
-    const qreal top = area.top() + words + std::max(0.0, (area.height() - words - side) * 0.45);
-    for (int i = 0; i < Count(); ++i) {
-        const QRectF tile{area.left() - slide + step * i, top, side, side};
-        if (tile.right() >= 0 && tile.left() <= width()) {
-            DrawTile(p, i, tile);
+/// The games on as many lines as fit over the dock, the last played first. The pictures are as large
+/// as it takes to see them all; only with many more games do the lines slide.
+void HomeView::DrawHome(QPainter& p, const QRectF& area) {
+    const qreal u = Unit(), gap = 18 * u, words = 78 * u;
+    const QRectF lines = area.adjusted(0, words, 0, -6 * u);
+    constexpr qreal Largest = 230, Smallest = 138;
+    side = 0;
+    for (int lined = 1; lined <= 6; ++lined) {
+        const int across = (Count() + lined - 1) / lined;
+        const qreal fits = std::min({Largest * u, (lines.width() - gap * (across - 1)) / across,
+                                     (lines.height() - gap * (lined - 1)) / lined});
+        if (fits > side + 1) {
+            side = fits;
         }
     }
-    // The name over the picture, moved left where it would not fit.
+    side = std::max(side, Smallest * u);
+    columns = std::max(1, static_cast<int>((lines.width() + gap + 1) / (side + gap)));
+    const int many = (Count() - 1) / columns + 1;
+    const qreal step = side + gap, total = step * many - gap;
+    const qreal at = step * (selected / columns);
+    const qreal most = std::max(0.0, total - lines.height());
+    qreal goal = slide < 0 ? 0 : slide_goal;
+    goal = std::min(goal, at - step * 0.3);
+    goal = std::max(goal, at + side + step * 0.3 - lines.height());
+    slide_goal = std::clamp(goal, 0.0, most);
+    GlideToGoal();
     const QString title = OnGame() ? entries[selected].game.title
                           : looked ? T("Add games")
                                    : T("Looking for your games…");
     const QString under = OnGame() ? Subtitle(entries[selected])
                                    : T("Your games appear here by themselves, with their picture and their settings.");
-    p.setFont(FontOf(34 * u, QFont::Bold));
-    const QString shown =
-        p.fontMetrics().elidedText(title, Qt::ElideRight, static_cast<int>(area.width()));
-    const qreal title_wide = p.fontMetrics().horizontalAdvance(shown);
-    const QFont small = FontOf(19 * u, QFont::Normal);
-    const qreal wide = std::max<qreal>(title_wide, QFontMetricsF{small}.horizontalAdvance(under)) + 4;
-    const qreal left = std::max(
-        area.left(), std::min(area.left() - slide_goal + at, area.right() - wide));
+    p.setFont(FontOf(32 * u, QFont::Bold));
     p.setPen(Ink);
-    p.drawText(QRectF{left, top - words - 6 * u, wide, 50 * u}, Qt::AlignLeft | Qt::AlignVCenter,
-               shown);
-    p.setFont(small);
+    p.drawText(QRectF{area.left(), area.top() - 14 * u, area.width(), 46 * u},
+               Qt::AlignLeft | Qt::AlignVCenter,
+               p.fontMetrics().elidedText(title, Qt::ElideRight, static_cast<int>(area.width())));
+    p.setFont(FontOf(18 * u, QFont::Normal));
     p.setPen(QColor{Ink.red(), Ink.green(), Ink.blue(), 190});
-    p.drawText(QRectF{left, top - words + 42 * u, wide, 32 * u}, Qt::AlignLeft | Qt::AlignVCenter,
-               under);
+    p.drawText(QRectF{area.left(), area.top() + 30 * u, area.width(), 28 * u},
+               Qt::AlignLeft | Qt::AlignVCenter, under);
+    const qreal top = lines.top() + std::max(0.0, (lines.height() - total) * 0.4);
+    p.save();
+    if (most > 0) {
+        p.setClipRect(QRectF{0, lines.top() - 14 * u, static_cast<qreal>(width()),
+                             lines.height() + 20 * u});
+    }
+    for (int i = 0; i < Count(); ++i) {
+        const QRectF tile{lines.left() + step * (i % columns), top - slide + step * (i / columns),
+                          side, side};
+        if (tile.bottom() >= lines.top() - 14 * u && tile.top() <= lines.bottom() + 6 * u) {
+            DrawTile(p, i, tile);
+        }
+    }
+    p.restore();
 }
 
 /// All the games, by lines: for those who have many.
@@ -1272,13 +1487,14 @@ void HomeView::DrawHints(QPainter& p, const QRectF& area) {
         hint(QStringLiteral("+"), T("Close"));
         return;
     }
-    hint(QStringLiteral("A"), zone == Zone::Dock  ? T("Choose")
+    hint(QStringLiteral("A"), zone != Zone::Games ? T("Choose")
                               : !OnGame()         ? T("Add a folder")
                               : Running(selected) ? T("Resume")
                                                   : T("Play"));
     if (OnGame()) {
         hint(QStringLiteral("X"), T("Options"));
     }
+    hint(QStringLiteral("L R"), T("Switch 1 or 2"));
     hint(QStringLiteral("+"), T("Settings"));
     if (grid) {
         hint(QStringLiteral("B"), T("Back"));
@@ -1286,6 +1502,211 @@ void HomeView::DrawHints(QPainter& p, const QRectF& area) {
     if (running != 0) {
         hint(QStringLiteral("Home"), T("Back to the game"));
     }
+}
+
+namespace {
+/// A button as it looks: the console's (`theirs` false) or the one of the player's controller.
+/// Drawn from `x` to the right, or to the left when `back`. Returns its width.
+qreal DrawKey(QPainter& p, qreal x, qreal middle, qreal high, const QString& name, bool theirs,
+              bool back) {
+    const auto is = [&](const char* english, const char* french) {
+        return name == QString::fromUtf8(english) || name == QString::fromUtf8(french);
+    };
+    const QColor face = theirs ? QColor{0x25, 0x06, 0x0f} : Ink, line = theirs ? Ink : OnMain;
+    const qreal r = high / 2;
+    const auto disc = [&](const QColor& of) {
+        const QRectF area{back ? x - high : x, middle - r, high, high};
+        p.setPen(Qt::NoPen);
+        p.setBrush(of);
+        p.drawEllipse(area);
+        return area.center();
+    };
+    const auto pen = [&](const QColor& of) {
+        p.setPen(QPen(of, high * 0.085, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+    };
+    const qreal s = high * 0.22;
+    if (is("Cross", "Croix")) {
+        const QPointF c = disc(face);
+        pen(QColor{0x8f, 0xb6, 0xff});
+        p.drawLine(c + QPointF{-s, -s}, c + QPointF{s, s});
+        p.drawLine(c + QPointF{-s, s}, c + QPointF{s, -s});
+        return high;
+    }
+    if (is("Circle", "Rond")) {
+        const QPointF c = disc(face);
+        pen(QColor{0xff, 0x7d, 0x86});
+        p.drawEllipse(c, s * 1.15, s * 1.15);
+        return high;
+    }
+    if (is("Square", "Carré")) {
+        const QPointF c = disc(face);
+        pen(QColor{0xf3, 0x9c, 0xe0});
+        p.drawRect(QRectF{c - QPointF{s, s}, c + QPointF{s, s}});
+        return high;
+    }
+    if (is("Triangle", "Triangle")) {
+        const QPointF c = disc(face);
+        pen(QColor{0x6f, 0xe0, 0xc0});
+        p.drawPolygon(QPolygonF{{c + QPointF{0, -s * 1.2}, c + QPointF{s * 1.2, s * 0.85},
+                                 c + QPointF{-s * 1.2, s * 0.85}}});
+        return high;
+    }
+    const int turn = is("up", "up") || is("Up", "Haut")          ? 0
+                     : is("right", "right") || is("Right", "Droite") ? 90
+                     : is("down", "down") || is("Down", "Bas")   ? 180
+                     : is("left", "left") || is("Left", "Gauche") ? 270
+                                                                  : -1;
+    if (turn >= 0) { // The cross, with the side that counts
+        const QPointF c = disc(face);
+        p.save();
+        p.translate(c);
+        p.rotate(turn);
+        const qreal arm = high * 0.115, reach = high * 0.34;
+        QColor faint = line;
+        faint.setAlpha(80);
+        p.setPen(Qt::NoPen);
+        p.setBrush(faint);
+        p.drawRect(QRectF{-reach, -arm, 2 * reach, 2 * arm});
+        p.drawRect(QRectF{-arm, arm, 2 * arm, reach - arm});
+        p.setBrush(line);
+        p.drawRect(QRectF{-arm, -reach, 2 * arm, reach - arm});
+        p.restore();
+        return high;
+    }
+    const bool stick = is("Stick", "Stick") || name.startsWith(QStringLiteral("stick ")),
+               press = name.startsWith(QStringLiteral("press ")) || name == QStringLiteral("L3") ||
+                       name == QStringLiteral("R3");
+    if (stick || press) {
+        const QPointF c = disc(face);
+        pen(line);
+        p.drawEllipse(c, high * 0.36, high * 0.36);
+        p.setPen(Qt::NoPen);
+        p.setBrush(line);
+        p.drawEllipse(c, high * 0.25, high * 0.25);
+        p.setPen(face);
+        p.setFont(FontOf(high * (press && theirs ? 0.27 : 0.32), QFont::Bold));
+        const QString words = !press ? (theirs ? QString{} : name.right(1))
+                              : theirs ? name
+                                       : name.right(1);
+        p.drawText(QRectF{c.x() - r, c.y() - r, high, high}, Qt::AlignCenter, words);
+        if (press && !theirs) { // Pushed in
+            pen(line);
+            p.drawLine(c + QPointF{-high * 0.14, high * 0.44}, c + QPointF{high * 0.14, high * 0.44});
+        }
+        return high;
+    }
+    if (name == QStringLiteral("home") || is("PS", "PS / Home")) {
+        const QPointF c = disc(face);
+        if (theirs) {
+            p.setPen(line);
+            p.setFont(FontOf(high * 0.4, QFont::Bold));
+            p.drawText(QRectF{c.x() - r, c.y() - r, high, high}, Qt::AlignCenter,
+                       QStringLiteral("PS"));
+        } else {
+            pen(line);
+            p.drawPolyline(QPolygonF{{c + QPointF{-s * 1.3, -s * 0.1}, c + QPointF{0, -s * 1.2},
+                                      c + QPointF{s * 1.3, -s * 0.1}}});
+            p.drawPolyline(QPolygonF{{c + QPointF{-s * 0.85, 0}, c + QPointF{-s * 0.85, s},
+                                      c + QPointF{s * 0.85, s}, c + QPointF{s * 0.85, 0}}});
+        }
+        return high;
+    }
+    if (name == QStringLiteral("capture")) {
+        const QPointF c = disc(face);
+        pen(line);
+        p.drawRoundedRect(QRectF{c - QPointF{s * 1.2, s * 1.2}, c + QPointF{s * 1.2, s * 1.2}},
+                          s * 0.4, s * 0.4);
+        p.drawEllipse(c, s * 0.55, s * 0.55);
+        return high;
+    }
+    // A word: round for one sign, else as long as it takes.
+    p.setFont(FontOf(high * (name.size() <= 2 ? 0.5 : 0.42), QFont::Bold));
+    const QString text = name.isEmpty() ? QStringLiteral("—") : name;
+    const qreal wide =
+        text.size() <= 1 ? high : std::max(high * 1.35, p.fontMetrics().horizontalAdvance(text) + high * 0.7);
+    const QRectF area{back ? x - wide : x, middle - r, wide, high};
+    p.setPen(Qt::NoPen);
+    p.setBrush(face);
+    p.drawRoundedRect(area, r, r);
+    p.setPen(line);
+    p.drawText(area, Qt::AlignCenter, text);
+    return wide;
+}
+} // Anonymous namespace
+
+/// A picture in the middle and its rows on both sides: the buttons of a controller.
+void HomeView::DrawPicturePage(QPainter& p, const QRectF& area) {
+    const qreal u = Unit(), in = 40 * u, wide = std::min(420 * u, area.width() * 0.3);
+    const Page& page = pages.back();
+    p.setPen(Ink);
+    p.setFont(FontOf(38 * u, QFont::ExtraBold));
+    p.drawText(QRectF{area.left() + in, 24 * u, area.width() - 2 * in, 56 * u},
+               Qt::AlignLeft | Qt::AlignVCenter, page.title);
+    const qreal top = 100 * u, bottom = height() - 76 * u;
+    row_areas.assign(rows.size(), {});
+    for (const int half : {0, 1}) {
+        int many = 0, headings = 0;
+        for (const Row& item : rows) {
+            many += item.half == half && !item.heading ? 1 : 0;
+            headings += item.half == half && item.heading ? 1 : 0;
+        }
+        if (many == 0) {
+            continue;
+        }
+        const qreal left = half == 0 ? area.left() + in : area.right() - in - wide;
+        const qreal gap = 7 * u, title = 34 * u;
+        const qreal high = std::clamp((bottom - top - headings * title) / many - gap, 26 * u, 54 * u);
+        qreal y = top;
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+            const Row& item = rows[i];
+            if (item.half != half) {
+                continue;
+            }
+            if (item.heading) {
+                p.setPen(Main);
+                p.setFont(FontOf(18 * u, QFont::Bold));
+                p.drawText(QRectF{left + 4 * u, y, wide, title - 8 * u},
+                           Qt::AlignLeft | Qt::AlignVCenter, item.title);
+                y += title;
+                continue;
+            }
+            const QRectF card{left, y, wide, high};
+            y = card.bottom() + gap;
+            row_areas[i] = card;
+            const qreal key = high * 0.68, pad = high * 0.22, middle = card.center().y();
+            p.setPen(Qt::NoPen);
+            p.setBrush(i == row ? Soft : Card);
+            p.drawRoundedRect(card, high * 0.32, high * 0.32);
+            const qreal from = card.left() + pad +
+                               DrawKey(p, card.left() + pad, middle, key, item.key, false, false) +
+                               12 * u;
+            const qreal to = card.right() - pad -
+                             DrawKey(p, card.right() - pad, middle, key, item.value, true, true) -
+                             12 * u;
+            p.setPen(Ink);
+            p.setFont(FontOf(std::min(18 * u, high * 0.4), QFont::DemiBold));
+            p.drawText(QRectF{from, card.top(), std::max(0.0, to - from), high},
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       p.fontMetrics().elidedText(item.title, Qt::ElideRight,
+                                                  static_cast<int>(std::max(0.0, to - from))));
+            if (i == row) {
+                SetRing(card, high * 0.32);
+            }
+        }
+    }
+    const QRectF middle{area.left() + in + wide + 24 * u, top,
+                        area.width() - 2 * (in + wide + 24 * u), bottom - top - 40 * u};
+    if (!page.facts.empty()) {
+        p.setPen(Ink);
+        p.setFont(FontOf(20 * u, QFont::DemiBold));
+        p.drawText(QRectF{middle.left(), middle.bottom(), middle.width(), 32 * u}, Qt::AlignCenter,
+                   p.fontMetrics().elidedText(page.facts[0].second, Qt::ElideRight,
+                                              static_cast<int>(middle.width())));
+    }
+    p.save();
+    page.picture(p, middle, row < static_cast<int>(rows.size()) ? rows[row].mark : -1);
+    p.restore();
 }
 
 void HomeView::DrawPanel(QPainter& p) {
@@ -1297,6 +1718,9 @@ void HomeView::DrawPanel(QPainter& p) {
     row_areas.clear();
     if (pages.empty()) {
         return; // Sliding out
+    }
+    if (OnPicture()) {
+        return DrawPicturePage(p, area);
     }
     const Page& page = pages.back();
     const qreal in = 42 * u;
@@ -1543,7 +1967,7 @@ void HomeView::AskText(QString title, QString text, int most,
 }
 
 std::vector<QStringList> HomeView::Letters() const {
-    static const bool french = QLocale{}.language() == QLocale::French;
+    const bool french = QLocale{}.language() == QLocale::French;
     std::vector<QStringList> lines;
     const auto line = [&](const char* letters) {
         QStringList keys;
@@ -1698,9 +2122,14 @@ void HomeView::DrawTyping(QPainter& p) {
 
 void HomeView::DrawMessage(QPainter& p) {
     const qreal u = Unit();
-    p.fillRect(rect(), QColor{0x1d, 0x04, 0x0b, 200});
-    p.setFont(FontOf(30 * u, QFont::Bold));
-    const QRectF room{width() * 0.2, 0, width() * 0.6, static_cast<qreal>(height())};
+    // Under the controller, whose button to press blinks.
+    const bool low = OnPicture();
+    if (!low) {
+        p.fillRect(rect(), QColor{0x1d, 0x04, 0x0b, 200});
+    }
+    p.setFont(FontOf((low ? 24 : 30) * u, QFont::Bold));
+    const QRectF room{width() * 0.2, low ? height() * 0.76 : 0.0, width() * 0.6,
+                      low ? height() * 0.24 : static_cast<qreal>(height())};
     const QRectF text = p.boundingRect(room, Qt::AlignCenter | Qt::TextWordWrap, message);
     const QRectF card = text.adjusted(-48 * u, -36 * u, 48 * u, 36 * u);
     p.setPen(Qt::NoPen);

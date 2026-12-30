@@ -1225,7 +1225,10 @@ bool DmaPusher::Nx2SpeculateList(GPUVAddr address, u32 count) {
         static const u32 settled = OcarinaListEnv("EDEN_NX2_LIST_STABLE", 2);
         const u64 period = ocarina ? every : (std::max)(every / 2, 2U);
         if (it->second.stable < (ocarina ? min_stable : settled) ||
-            (parsed_guest_frame + (address >> 16)) % period == 0) {
+            // v564: Mario Kart World's crowd has a list for its depth and another, elsewhere, for its
+            // colour: read again in different frames, they disagreed half the time and the people
+            // flickered black. All its lists are read again in the same frame.
+            (parsed_guest_frame + (ocarina ? address >> 16 : 0)) % period == 0) {
             return false;
         }
     } else if (++it->second.uses >= every) {

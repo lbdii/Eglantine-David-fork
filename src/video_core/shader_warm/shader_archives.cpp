@@ -838,6 +838,67 @@ std::vector<Record> ParseBahs(Bytes data) {
     return records;
 }
 
+/// A file of an .fdata: parts of at most 64 KiB, each with its zlib size and 8 more bytes.
+std::vector<u8> UnpackKoei(Bytes data) {
+    Extent(data, 0, 0x30);
+    const u64 total = Le<u64>(data, 8), packed = Le<u64>(data, 16), size = Le<u64>(data, 24);
+    if (total > data.size() || packed > total || size > MaxAllocation) {
+        throw ArchiveError("invalid IDRK sizes");
+    }
+    const auto parts = Extent(data, total - packed, packed);
+    if (packed == size) {
+        return {parts.begin(), parts.end()};
+    }
+    std::vector<u8> output(static_cast<size_t>(size));
+    size_t done = 0;
+    for (u64 at = 0; done < output.size();) {
+        const u16 part = Le<u16>(parts, at);
+        const auto bytes = Extent(parts, at + 10, part);
+        at += 10 + u64{part};
+        uLongf length = static_cast<uLongf>(output.size() - done);
+        if (part == 0 ||
+            uncompress(output.data() + done, &length, bytes.data(), part) != Z_OK || length == 0) {
+            throw ArchiveError("invalid IDRK zlib data");
+        }
+        done += length;
+    }
+    return output;
+}
+
+/// Koei Tecmo's shader files: a control section, then its program's code, for each program: the
+/// vertex one, then the fragment ones drawn with it.
+std::vector<Record> ParseG1s(Bytes data) {
+    std::vector<Record> result;
+    for (size_t at = 0; at + 0x60 <= data.size(); at += 4) {
+        const auto control_and_code = data.subspan(at);
+        if (!IsControlMagic(control_and_code)) {
+            continue;
+        }
+        const u32 control_size = Le<u32>(control_and_code, 0x30);
+        const u32 declared = Le<u32>(control_and_code, 0x38);
+        const u32 instructions = Le<u32>(control_and_code, 0x40);
+        const u32 allocation = Le<u32>(control_and_code, 0x44);
+        const u32 type = Le<u32>(control_and_code, 0x54) >> 16;
+        if (control_size < 0x60 || control_size > control_and_code.size() || declared == 0 ||
+            declared > instructions || instructions > allocation ||
+            allocation > control_and_code.size() - control_size) {
+            continue;
+        }
+        const auto control = control_and_code.first(control_size);
+        const auto payload = control_and_code.subspan(control_size, allocation);
+        if (type == 5) {
+            result.push_back({ProgramStage::Compute, payload.first(declared), control,
+                              ShaderRecord::NoGroup, ComputeConstants(payload, 0, control)});
+        } else if (type < 2) {
+            // With its constants: CompilerConstants places them in it.
+            const auto item = GraphicsRecord(payload.first(instructions), control);
+            result.push_back({item.stage, payload, control});
+        }
+        at += control_size + allocation - 4;
+    }
+    return result;
+}
+
 // ---------------------------------------------------------------------------------------------
 /// The files of a .trpak, unpacked.
 std::vector<std::vector<u8>> ParseTrpak(Bytes data) {
@@ -931,6 +992,11 @@ struct Walker {
             for (const auto& member : ParseSarc(data)) {
                 WalkMember(member.payload, name + "!" + member.name, depth + 1);
             }
+        } else if (Is(data, 0, "IDRK0000")) {
+            const auto inner = UnpackKoei(data);
+            Walk(inner, name + "!idrk", depth + 1);
+        } else if (Is(data, 0, "_S2G")) {
+            Emit(ParseG1s(data));
         } else if (Is(data, 0, "BND4")) {
             for (const auto& member : ParseBnd4(data)) {
                 WalkMember(member.payload, name + "!" + member.name, depth + 1);
@@ -1043,6 +1109,36 @@ void ZstdDictionaries::Load(std::span<const u8> pack) {
 const ZSTD_DDict_s* ZstdDictionaries::Find(u32 id) const {
     const auto it = dictionaries.find(id);
     return it == dictionaries.end() ? nullptr : it->second;
+}
+
+std::vector<KoeiFile> ListKoeiShaders(std::span<const u8> rdb, std::span<const u8> rdx) {
+    constexpr u32 G1s = 0x7BCD279F; // The type's name, hashed
+    if (!Is(rdb, 0, "_DRK0000")) {
+        throw ArchiveError("not an RDB");
+    }
+    std::vector<KoeiFile> result;
+    for (u64 at = Le<u32>(rdb, 8); at + 0x30 <= rdb.size() && Is(rdb, at, "IDRK0000");) {
+        const u64 entry = Le<u64>(rdb, at + 8), place = Le<u64>(rdb, at + 16);
+        if (entry < 0x30 || place > entry) {
+            throw ArchiveError("invalid RDB entry");
+        }
+        const u64 where = at + entry - place;
+        if (Le<u32>(rdb, at + 0x28) == G1s && (place == 13 || place == 17)) {
+            const u64 more = place - 13; // An offset in two halves, the high one first
+            const u64 high = more != 0 ? Le<u32>(rdb, where + 2) & 0x7FFFFFFF : 0;
+            const u32 index = Le<u16>(rdb, where + 10 + more);
+            for (u64 i = 0; i + 8 <= rdx.size(); i += 8) {
+                if (Le<u16>(rdx, i) == index) {
+                    result.push_back({Le<u32>(rdx, i + 4), Le<u32>(rdb, at + 0x24),
+                                      (high << 32) | Le<u32>(rdb, where + 2 + more),
+                                      Le<u32>(rdb, where + 6 + more)});
+                    break;
+                }
+            }
+        }
+        at += (entry + 3) & ~u64{3};
+    }
+    return result;
 }
 
 std::vector<TrinityPack> ListTrinityPacks(std::span<const u8> descriptor,

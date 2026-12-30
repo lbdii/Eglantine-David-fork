@@ -1831,8 +1831,15 @@ bool TextureCache<P>::FindBindlessDepthTextures(u32 max_id, std::vector<u32>& id
     // (v307; the whole pool, 2 MiB in Ocarina of Time, was copied and compared every frame).
     // v309: one in 16 scans, and all blocks for a while once a block that seemed settled changed:
     // a new scene writes many of them.
+    // v587: all of them each time again. A shadow map given a new header in a settled block was not
+    // seen for up to 16 frames, its shadow read as lit meanwhile (Ocarina of Time's water, brighter
+    // by a third for some frames whenever the camera turned). EDEN_NX2_DEPTH_SCAN_PERIOD=16: v309.
     static constexpr u32 ColdScans = 240;
-    static constexpr u32 ColdPeriod = 16;
+    static const u32 ColdPeriod = [] {
+        const char* const value = std::getenv("EDEN_NX2_DEPTH_SCAN_PERIOD");
+        return std::max(value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 1U,
+                        1U);
+    }();
     static constexpr u32 WarmScans = 30;
     auto& scan = bindless_depth_scan;
     constexpr u32 BlockEntries = std::remove_reference_t<decltype(scan)>::BlockEntries;

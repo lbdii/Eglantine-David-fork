@@ -20,8 +20,9 @@ namespace Shader {
 constexpr u32 BINDLESS_SET = 1;
 
 /// Entries of every texture array / of the sampler array. Ids past the capacity read the last
-/// entry, which stays a stand-in. The sampler id is 12 bits wide.
-constexpr u32 BINDLESS_TEXTURE_CAPACITY = 1u << 15;
+/// entry, which stays a stand-in. The sampler id is 12 bits wide. 1 << 15 until v588: Ocarina of
+/// Time's pool is a little larger, and the shadow maps whose headers were past that read as lit.
+constexpr u32 BINDLESS_TEXTURE_CAPACITY = 1u << 16;
 constexpr u32 BINDLESS_SAMPLER_CAPACITY = 1u << 12;
 
 /// Binding of the sampler array.

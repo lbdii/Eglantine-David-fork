@@ -13,7 +13,7 @@ enum class Sound { Move, Edge, Accept, Back, Start, Count };
 /// A whole 16-bit mono WAV file.
 const std::vector<unsigned char>& Wave(Sound sound);
 
-/// Returns at once; a new sound cuts the one before.
+/// Returns at once; the sounds going on end by themselves.
 void Play(Sound sound);
 
 } // namespace HomeSounds

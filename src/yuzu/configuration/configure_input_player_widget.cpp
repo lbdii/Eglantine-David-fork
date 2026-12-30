@@ -228,11 +228,16 @@ void PlayerControlPreview::UpdateInput() {
 void PlayerControlPreview::paintEvent(QPaintEvent* event) {
     QFrame::paintEvent(event);
     QPainter p(this);
+    Draw(p, QRectF(rect()), 1.0);
+}
+
+void PlayerControlPreview::Draw(QPainter& p, const QRectF& area, qreal largest) {
     p.setRenderHint(QPainter::Antialiasing);
     constexpr qreal preview_width = 500.0;
     constexpr qreal preview_height = 330.0;
-    const qreal scale = std::min({1.0, width() / preview_width, height() / preview_height});
-    p.translate(QRectF(rect()).center());
+    const qreal scale =
+        std::min({largest, area.width() / preview_width, area.height() / preview_height});
+    p.translate(area.center());
     p.scale(scale, scale);
     const QPointF center{};
 

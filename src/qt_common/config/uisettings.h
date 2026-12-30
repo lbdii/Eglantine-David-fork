@@ -180,6 +180,13 @@ struct Values {
     QVector<GameDir> game_dirs;
     QStringList recent_files;
     Setting<std::string> language{linkage, {}, "language", Category::Paths};
+    /// The console home's: "fr", "en", or empty for the computer's.
+    Setting<std::string> home_language{linkage, {}, "home_language", Category::Paths};
+    /// Controllers plugged in take a player's place by themselves.
+    Setting<bool> auto_controllers{linkage, true, "auto_controllers", Category::UiGeneral};
+    /// The player wants the keyboard: no controller takes its place.
+    Setting<bool> keyboard_chosen{linkage, false, "keyboard_chosen", Category::UiGeneral};
+    Setting<bool> welcomed{linkage, false, "welcomed", Category::UiGeneral};
 
     // Optional key that enables the SteamGridDB icon fallback
     Setting<std::string> steamgriddb_api_key{linkage, {}, "steamgriddb_api_key", Category::Ui};

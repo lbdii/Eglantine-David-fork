@@ -50,6 +50,9 @@ public:
     // Updates input on scheduled interval
     void UpdateInput();
 
+    /// Draws the controller in `area`, as large as it goes, for a screen that is not made of widgets
+    void Draw(QPainter& p, const QRectF& area, qreal largest);
+
 protected:
     void paintEvent(QPaintEvent* event) override;
 

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "common/nx2_gpu_results.h"
 #include "common/logging.h"
 #include "core/arm/dynarmic/nx2_guest_code.h"
 #include "core/arm/dynarmic/nx2_oot_native.h"
@@ -95,10 +96,13 @@ struct ExposureState {
     std::atomic<u64> table{};
     std::atomic<u32> last{};
     std::atomic<u32> reused{}; ///< In a row.
+    std::atomic<u32> results{}; ///< Of those that came back (Nx2GpuResults), the last used
 };
 /// A measurement missing for longer than that is really zero. (120 until v431: with frames held up
 /// for seconds while Windows read memory back from the disk, the picture turned white.)
-constexpr u32 MaxReuse = 36000;
+/// The third one is zero most of the time, for good: kept that long, a value read inside a house lit
+/// the fields for minutes.
+constexpr std::array<u32, 3> MaxReuse{36000, 36000, 3};
 std::array<ExposureState, ExposureHooks.size()> g_exposure;
 
 struct Stats {
@@ -612,6 +616,17 @@ void LoadMeasurement(const ExposureHook& hook, Dynarmic::A64::Jit& jit, Memory::
     // The last one is kept when the table moves too: the first read of the new table can come before
     // the GPU's result, and any earlier light is closer than none.
     const bool moved = state.table.exchange(table, std::memory_order_relaxed) != table;
+    auto& watched = Common::Nx2GpuResults::g_watched[which];
+    if (moved) {
+        watched.place.store(memory.GetPointerSilent(table), std::memory_order_relaxed);
+        Common::Nx2GpuResults::g_any.store(true, std::memory_order_relaxed);
+    }
+    const u32 results = watched.count.load(std::memory_order_acquire);
+    if (state.results.exchange(results, std::memory_order_relaxed) != results &&
+        (value & 0x7fffffff) == 0) {
+        value = watched.value.load(std::memory_order_relaxed);
+        stats.caught.fetch_add(1, std::memory_order_relaxed);
+    }
     if ((value & 0x7fffffff) != 0) {
         state.last.store(value, std::memory_order_relaxed);
         state.reused.store(0, std::memory_order_relaxed);
@@ -623,7 +638,7 @@ void LoadMeasurement(const ExposureHook& hook, Dynarmic::A64::Jit& jit, Memory::
                      hook.svc - ExposureHooks[0].svc, missing + 1,
                      state.reused.load(std::memory_order_relaxed) + 1, table, moved ? ", moved" : "");
         }
-        if (state.reused.fetch_add(1, std::memory_order_relaxed) >= MaxReuse) {
+        if (state.reused.fetch_add(1, std::memory_order_relaxed) >= MaxReuse[which]) {
             state.last.store(0, std::memory_order_relaxed);
         } else if (stats.keep.load(std::memory_order_relaxed)) {
             value = last;

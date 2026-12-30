@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 #include <QDateTime>
@@ -17,6 +18,8 @@
 #include <QJsonObject>
 #include <QWidget>
 #include "yuzu/home/home_sounds.h"
+
+class ScreenPace;
 
 /// The console-like home screen: a row of square pictures, the name of the chosen game over it, and
 /// a few round buttons under it. All the games can be spread out at once instead. Drawn by hand with QPainter, driven by the keyboard, the mouse or a controller (HandleKey takes the
@@ -34,6 +37,7 @@ public:
         QPixmap icon;
         qint64 last_launch{}; ///< Seconds since 1970, 0 when not known
         quint64 play_seconds{};
+        int console{2}; ///< 1: of the first Switch
     };
 
     /// A line of a page: a button, a switch, a choice or a level, all worked with the same keys.
@@ -48,6 +52,9 @@ public:
         bool heading{};                ///< Only a title over the next ones
         bool note{};                   ///< With `heading`: a text, on as many lines as it takes
         bool off{};                    ///< Shown, but not to be changed now
+        int half{-1};                  ///< On a page with a picture: 0 left of it, 1 right of it
+        QString key;                   ///< There, the console's button: "A", "ZL", "up", "stick L"…
+        int mark{-1};                  ///< There, what `picture` gets when it is chosen
     };
     struct Page {
         QString title;
@@ -56,15 +63,25 @@ public:
         std::function<void()> closed;
         int row{};
         bool wide{};
+        /// Drawn in the middle of the window, its rows on both sides. `mark`: of the chosen one.
+        std::function<void(QPainter& p, const QRectF& area, int mark)> picture;
     };
 
     explicit HomeView(QString version, QPixmap logo, QString state_file, QWidget* parent = nullptr);
+    ~HomeView() override;
 
     /// The games found, in any order: shown from the last played one.
     void SetGames(std::vector<Game> games);
     /// To call as a game starts, whoever started it.
     void NotePlayed(quint64 program_id);
     void HandleKey(int key);
+    /// The games of the Switch 1 or 2: each has its own row.
+    void ShowConsole(int which);
+    [[nodiscard]] int Console() const {
+        return console;
+    }
+    /// The version of the first Switch's firmware, empty for none.
+    void SetFirmware(const QString& text);
     /// Puts a page over the current one; B goes back to it.
     void Open(Page page);
     void ClosePage();
@@ -109,6 +126,7 @@ signals:
     void QuitRequested();
     void AddFolderRequested();
     void RefreshRequested();
+    void ConsoleChanged(int console);
     void ResumeRequested(); ///< Home, with a game behind
 
 protected:
@@ -124,7 +142,7 @@ protected:
     void hideEvent(QHideEvent* event) override;
 
 private:
-    enum class Zone { Games, Dock };
+    enum class Zone { Games, Dock, Tabs };
     enum class Tool { AllGames, Controllers, Search, Settings, Quit, Count };
     struct Entry {
         Game game;
@@ -173,12 +191,18 @@ private:
     void PrepareNeighbours();
     QRegion RingRegion() const;
     void DrawTop(QPainter& p, const QRectF& area);
+    void DrawTabs(QPainter& p, const QRectF& area);
     void DrawTile(QPainter& p, int index, const QRectF& area);
-    void DrawRow(QPainter& p, const QRectF& area);
+    void DrawHome(QPainter& p, const QRectF& area);
     void DrawGrid(QPainter& p, const QRectF& area);
     void DrawDock(QPainter& p, const QRectF& area);
     void DrawHints(QPainter& p, const QRectF& area);
     void DrawPanel(QPainter& p);
+    void DrawPicturePage(QPainter& p, const QRectF& area);
+    [[nodiscard]] bool OnPicture() const {
+        return !pages.empty() && pages.back().picture != nullptr;
+    }
+    void Tick(); ///< Once a picture of the screen
     void DrawMessage(QPainter& p);
     void DrawTyping(QPainter& p);
     void DrawAsking(QPainter& p);
@@ -197,7 +221,10 @@ private:
     QString version;
     QPixmap logo;
     QString state_file;
-    std::vector<Entry> entries;
+    std::vector<Entry> entries; ///< Of the console shown
+    std::vector<Entry> others;  ///< Of the other one
+    int console{2};
+    QString firmware;
     std::map<quint64, QString> icon_marks; ///< Of the pictures kept on disk
     bool loading_games{};
     bool looked = false; ///< The first search for games is over
@@ -236,7 +263,9 @@ private:
     Zone zone{Zone::Games};
     qreal panel_shown{}; ///< 0 to 1
     QTimer animation, clock, glow;
-    QElapsedTimer frame, ring_move, pace;
+    QElapsedTimer frame, ring_move, pace, glowed, pictured;
+    std::unique_ptr<ScreenPace> screen_pace;
+    bool full_panel{};
     int drawn{}; ///< Pictures of the move going on, and their milliseconds
     double drawing{}, slowest{};
     qreal side{}; ///< Of a picture

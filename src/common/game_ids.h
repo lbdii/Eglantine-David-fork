@@ -26,6 +26,11 @@ inline constexpr u64 YoshiProgramId = 0x0400245021D2C000ULL;
 inline constexpr u64 PokemonZAProgramId = 0x0400F43008C44000ULL;
 inline constexpr u64 PokemonZAUpdateProgramId = 0x0400F43008C44001ULL;
 [[nodiscard]] constexpr bool IsPokemonZA(u64 id) noexcept { return (id & ~0xFFFULL) == PokemonZAProgramId; }
+/// Super Mario Party Jamboree, its two programs
+inline constexpr u64 MarioPartyProgramId = 0x0400965017338000ULL;
+[[nodiscard]] constexpr bool IsMarioParty(u64 id) noexcept {
+    return (id & ~0xFFFULL) == MarioPartyProgramId;
+}
 inline constexpr u64 StarFoxProgramId = 0x0400E88025B1A000ULL;
 inline constexpr u64 SwitchSportsResortProgramId = 0x0400000000000849ULL;
 inline constexpr u64 XenobladeChronicles2ProgramId = 0x0400E95004038001ULL;

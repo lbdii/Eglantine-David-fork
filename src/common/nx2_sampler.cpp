@@ -5,6 +5,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/nx2_sampler.h"
+#include "common/common_types.h"
+#ifdef _WIN32
+#include "common/windows/cpu_layout.h"
+#endif
 
 #ifdef _WIN32
 
@@ -416,7 +420,48 @@ std::string Sample(const char* names, double seconds, const std::string& out) {
     return SampleThreads(SplitNames(names), seconds, out);
 }
 
+namespace {
+/// EDEN_NX2_SLOW_STACKS=<ms>: when no picture was presented for that long, what the GPU threads and
+/// the emulated cores are doing goes to the log, at most every 0.4 s and 200 times.
+void WatchSlowFrames() {
+    static const int limit = [] {
+        const char* value = std::getenv("EDEN_NX2_SLOW_STACKS");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    if (limit <= 0) {
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    static std::atomic<Clock::rep> last{};
+    static std::atomic<u64> count{};
+    last.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+    if (count.fetch_add(1, std::memory_order_relaxed) != 0) {
+        return;
+    }
+    std::thread{[] {
+        u64 seen = 0;
+        int logged = 0;
+        Clock::time_point before{};
+        while (logged < 200) {
+            Sleep(2);
+            const auto now = Clock::now();
+            const auto since = now - Clock::time_point{Clock::duration{last.load()}};
+            const u64 at = count.load();
+            if (at == seen || at < 600 || since < std::chrono::milliseconds{limit} ||
+                since > std::chrono::seconds{1} || now - before < std::chrono::milliseconds{400}) {
+                continue;
+            }
+            seen = at;
+            before = now;
+            ++logged;
+            Common::Windows::LogOtherThreadStacks("in a slow frame");
+        }
+    }}.detach();
+}
+} // Anonymous namespace
+
 void NotePresent() {
+    WatchSlowFrames();
     if (!recording_presents.load(std::memory_order_relaxed)) {
         return;
     }

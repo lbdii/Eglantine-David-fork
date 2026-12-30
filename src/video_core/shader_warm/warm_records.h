@@ -30,7 +30,10 @@ constexpr u32 WarmCacheVersion = 46;
 /// 7: the graphics programs too (warm-graphics.bin). 8: with the compiler's
 /// constants. 9: with the task and mesh programs. 10: without files an update replaces.
 /// 14: the compiler's constants of compute programs, behind their code.
-constexpr u32 WarmBuilderVersion = 14;
+/// 15: Switch 1 titles, G1S files (Pokopia).
+/// 16: add-ons, Bezel archives (Mario Party).
+/// 17: without the variants of the engine a game hardly uses (Pokopia).
+constexpr u32 WarmBuilderVersion = 17;
 
 using ComputeKey = std::array<u8, 24>;
 
@@ -59,7 +62,7 @@ std::optional<std::string> LowerGraphicsProgram(std::span<const u8> program, boo
 /// 8 mesh). `mesh` (task and mesh): the 23 words of their state.
 std::vector<u8> GraphicsEnvironmentRecord(std::span<const u8> code, u32 stage,
                                           std::span<const u8> constants,
-                                          std::span<const u32> mesh);
+                                          std::span<const u32> mesh, bool maxwell = false);
 
 /// The compiler constants inside a program's payload, as its control section places them.
 std::vector<u8> CompilerConstants(std::span<const u8> payload, std::span<const u8> control);

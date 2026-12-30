@@ -7,6 +7,7 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_try.h"
 #include "common/nx2_like_ocarina.h"
 #include "common/cityhash.h"
 #include "common/nx2_live.h"
@@ -66,6 +67,7 @@
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+#include "video_core/renderer_vulkan/vk_bindless_table.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/nx2_draw_stats.h"
 #include "video_core/nx2_spikes.h"
@@ -1664,7 +1666,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         frame_dump.NoteDraw(shader_hashes, pipeline->Handle(), pipeline->LinkedFromParts(),
                             [pipeline] { return pipeline->StageDebugJson(); });
         bool recorded = false;
-        if (frame_dump.CapturingSampled()) {
+        const bool wanted = VideoCore::Nx2Debug::CaptureWants(shader_hashes);
+        if (wanted && frame_dump.CapturingSampled()) {
             boost::container::small_vector<FrameDump::Sampled, 16> sampled;
             for (const auto& image : pipeline->SampledImages()) {
                 sampled.push_back({image.stage, image.tic, &texture_cache.GetImageView(image.id),
@@ -1672,7 +1675,13 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
             }
             recorded = frame_dump.NoteSampled(sampled);
         }
-        if (frame_dump.CapturingBuffers()) {
+        if (wanted && !VideoCore::Nx2Debug::g_capture_shaders.empty()) {
+            if (const auto* const table = pipeline_cache.BindlessTable()) {
+                frame_dump.NoteText("bindless", fmt::format(R"("entries":[{}])",
+                                                            table->Describe(texture_cache)));
+            }
+        }
+        if (wanted && frame_dump.CapturingBuffers()) {
             recorded |= FrameDumpBuffers(false, shader_hashes);
             recorded |= FrameDumpDrawInputs(is_indexed, shader_hashes);
             if (VideoCommon::ResourceTrace::Enabled()) {
@@ -3323,7 +3332,8 @@ void RasterizerVulkan::DispatchCompute() {
         const char* value = std::getenv("EDEN_NX2_ASYNC_COMPUTE");
         return value != nullptr && value[0] == '1';
     }();
-    if (async_compute && !pipeline->IsBuilt()) {
+    if (async_compute && !pipeline->IsBuilt() &&
+        !Common::Nx2Try::Off(Common::Nx2Try::AsyncCompute)) {
         nx2_dispatch_special = true;
         note_skip(pipeline->ShaderHash());
         return;
@@ -3380,7 +3390,8 @@ void RasterizerVulkan::DispatchCompute() {
     if (frame_dump.Capturing()) {
         const u64 shader_hash = pipeline->ShaderHash();
         frame_dump.NoteKeys(std::array{shader_hash}, std::array{pipeline_cache.ComputeNativeKey()});
-        if (frame_dump.CapturingSampled()) {
+        const bool wanted = VideoCore::Nx2Debug::CaptureWants(std::array{shader_hash});
+        if (wanted && frame_dump.CapturingSampled()) {
             boost::container::small_vector<FrameDump::Sampled, 16> sampled;
             for (const auto& image : pipeline->SampledImages()) {
                 sampled.push_back({5, image.tic, &texture_cache.GetImageView(image.id),
@@ -3388,7 +3399,7 @@ void RasterizerVulkan::DispatchCompute() {
             }
             frame_dump.NoteDispatchSampled(shader_hash, sampled);
         }
-        if (frame_dump.CapturingBuffers()) {
+        if (wanted && frame_dump.CapturingBuffers()) {
             FrameDumpBuffers(true, std::array{shader_hash});
             std::optional<std::array<u32, 3>> indirect_grid;
             if (indirect_address) {

@@ -626,7 +626,8 @@ PresentPaceInputs PaceInputsFor(Call& c, s32 present_interval) {
     const bool mkw_adaptive = process &&
                               process->GetProgramId() == Settings::MarioKartWorldProgramId &&
                               process->IsMkwDynamicFpsPatchApplied() &&
-                              !Settings::values.mkw_30fps.GetValue();
+                              !Settings::values.mkw_30fps.GetValue() &&
+                              Settings::values.nx2_frame_rate.GetValue() != 30;
     return {
         .present_interval = AdaptivePresentInterval(present_interval, mkw_adaptive, video),
         .frame_rate_cap = Settings::FrameRateCap(),

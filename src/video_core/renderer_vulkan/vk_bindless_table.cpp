@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <span>
 
@@ -274,7 +275,7 @@ void EmulatedBindlessTable::Sync(TextureCache& texture_cache) {
     if (frame != scanned_frame) {
         scanned_frame = frame;
         if (++scanned_frames == 600) {
-            LOG_DEBUG(Render_Vulkan,
+            LOG_INFO(Render_Vulkan,
                      "Emulated bindless table: {:.3f} ms per frame ({:.3f} scanning, {:.2f} "
                      "resolves), {} depth textures, {} samplers",
                      std::chrono::duration<double, std::milli>(sync_time).count() / 600.0,
@@ -507,6 +508,30 @@ void EmulatedBindlessTable::Resolve(TextureCache& texture_cache, bool all, bool 
         });
     }
     device.GetLogical().UpdateDescriptorSets(writes, {});
+}
+
+std::string EmulatedBindlessTable::Describe(TextureCache& texture_cache) const {
+    std::string out;
+    for (size_t index = 0; index < texture_ids.size(); ++index) {
+        const Resolved& resolved = resolved_entries[texture_ids[index]];
+        u64 image_addr = 0;
+        u64 handle = 0;
+        u32 width = 0;
+        u64 tick = 0;
+        if (resolved.view && texture_cache.IsImageViewAlive(resolved.view)) {
+            const ImageView& view = texture_cache.GetImageView(resolved.view);
+            width = view.size.width;
+            if (const Image* const image = view.BackingImage()) {
+                image_addr = image->gpu_addr;
+                handle = std::bit_cast<u64>(image->Handle());
+                tick = image->modification_tick;
+            }
+        }
+        out += fmt::format("{}[{},\"{:x}\",\"{:x}\",{},\"{:x}\",{}]", out.empty() ? "" : ",",
+                           texture_ids[index], texture_addresses[index], image_addr, width, handle,
+                           tick);
+    }
+    return out;
 }
 
 } // namespace Vulkan

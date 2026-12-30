@@ -19,6 +19,7 @@
 #include <tuple>
 #include <unordered_map>
 #include "video_core/nx2_reduction_counters.h"
+#include "common/nx2_try.h"
 #include "common/scope_exit.h"
 #include <unordered_set>
 #include "video_core/fast_assert.h"
@@ -2521,7 +2522,8 @@ void KeplerCompute::FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& fs
         return value != nullptr && value[0] == '1';
     }();
     const bool inline_launch = method == 0x107;
-    if (predict_qmd && (method == 0xae || method == 0xaf || method == 0xb0 || inline_launch) &&
+    if (predict_qmd && !Common::Nx2Try::Off(Common::Nx2Try::PredictQmd) &&
+        (method == 0xae || method == 0xaf || method == 0xb0 || inline_launch) &&
         VideoCommon::GpuSplit::AcquireKnownReleaseEnabled()) {
         GPUVAddr qmd_address;
         u32 argument;
@@ -2680,7 +2682,8 @@ bool KeplerCompute::FrontTakeIndirectGrid(u32 method, GPUVAddr address) {
         const char* value = std::getenv("EDEN_NX2_INDIRECT_DISPATCH");
         return value != nullptr && (value[0] == '1' || value[0] == '2');
     }();
-    if (!enabled || !front_macros || front == nullptr || method < 0xe00 || (method & 1) != 0) {
+    if (!enabled || Common::Nx2Try::Off(Common::Nx2Try::IndirectDispatch) || !front_macros ||
+        front == nullptr || method < 0xe00 || (method & 1) != 0) {
         return false;
     }
     FrontState& fs = *front;

@@ -468,6 +468,8 @@ add_library(video_core STATIC
     shader_handle_program.h
     shader_notify.cpp
     shader_notify.h
+    shader_warm/maxwell_programs.cpp
+    shader_warm/maxwell_programs.h
     shader_warm/oodle.cpp
     shader_warm/oodle.h
     shader_warm/ooz.inc

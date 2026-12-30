@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/logging.h"
+#include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
 
 namespace Service::Nvidia::Devices {
@@ -308,7 +309,24 @@ private:
 class nx2_stub_device final : public nvdevice {
 public:
     explicit nx2_stub_device(Core::System& system_, std::string name_)
-        : nvdevice{system_}, name{std::move(name_)} {}
+        : nvdevice{system_}, name{std::move(name_)}, context{system_, "nx2_stub_device"} {}
+
+    ~nx2_stub_device() override {
+        for (const auto& [id, event] : events) {
+            context.CloseEvent(event);
+        }
+    }
+
+    // Refused, the driver waited on an invalid handle and the SDK aborted the game with 2001-0114
+    // (Super Mario Party Jamboree). These never come: nothing here fails.
+    Kernel::KEvent* QueryEvent(u32 event_id) override {
+        const auto [it, added] = events.try_emplace(event_id, nullptr);
+        if (added) {
+            it->second = context.CreateEvent("nx2_stub_device:Event");
+            LOG_WARNING(Service_NVDRV, "(STUBBED) {} event {:#x}", name, event_id);
+        }
+        return it->second;
+    }
 
     NvResult Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
                     std::span<u8> output) override {
@@ -341,6 +359,8 @@ private:
     }
 
     std::string name;
+    KernelHelpers::ServiceContext context;
+    std::map<u32, Kernel::KEvent*> events;
 };
 
 } // namespace Service::Nvidia::Devices

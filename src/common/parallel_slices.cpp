@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include "common/parallel_slices.h"
 #include "common/thread_worker.h"
@@ -13,7 +14,7 @@ namespace Common {
 namespace {
 // v369: arriving in an area, Ocarina of Time's new textures were copied out of guest memory by the
 // GPU back thread alone (42% of a 783 ms frame), while most other cores waited for it.
-constexpr size_t NumHelpers = 3;
+const size_t NumHelpers = std::thread::hardware_concurrency() >= 12 ? 5 : 3;
 
 struct Job {
     size_t count;

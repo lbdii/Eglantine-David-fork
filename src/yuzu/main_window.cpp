@@ -55,6 +55,8 @@
 #include "core/launch_timestamp_cache.h"
 #include "qt_common/util/game_art.h"
 #include "yuzu/game/game_artwork.h"
+#include "yuzu/home/console_settings.h"
+#include "yuzu/home/fork_updater.h"
 #include "yuzu/home/fork_version.h"
 #include "yuzu/home/game_bar.h"
 #include "yuzu/home/home_menus.h"
@@ -244,6 +246,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
+#include "video_core/shader_warm/warm_records.h"
 
 #include <SDL3/SDL.h>
 
@@ -403,7 +406,9 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 constexpr int default_mouse_hide_timeout = 2500;
 constexpr int default_input_update_timeout = 1;
-constexpr int EmuThreadStopTimeoutMs = 10'000;
+// After hours of play, putting everything away took more than the 10 s it had: the thread was killed
+// in the middle of it, and the emulator with it.
+constexpr int EmuThreadStopTimeoutMs = 90'000;
 
 constexpr size_t CopyBufferSize = 1_MiB;
 
@@ -463,6 +468,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     UISettings::RestoreWindowState(config);
 
+    if (const auto& chosen = UISettings::values.home_language.GetValue(); !chosen.empty()) {
+        QLocale::setDefault(QLocale{QString::fromStdString(chosen)});
+    }
     LoadTranslation();
     UserDataMigrator::ReconcileLegacyPaths(this, *config);
     FrontendCommon::GenerateSettings();
@@ -543,6 +551,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     // Set up game list mode checkboxes.
     SetGameListMode(UISettings::values.game_list_mode.GetValue());
+    ConsoleSettings::Use(home_view->Console());
     UpdateHome();
 
     // make sure menubar has the arrow cursor instead of inheriting from this
@@ -644,7 +653,132 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         }
     } else {
         MaybeStartMcpServer(false, std::nullopt, false);
+        QTimer::singleShot(900, this, &MainWindow::WelcomeOrUpdate);
     }
+}
+
+static QString HomeText(const char* english, const char* french);
+
+/// The very first start asks for a name and languages; the next ones look for a new version.
+void MainWindow::WelcomeOrUpdate() {
+    if (emulation_running || boot_in_progress) {
+        return;
+    }
+    const auto look = [this] {
+        if (UISettings::values.check_for_updates.GetValue()) {
+            LookForUpdate(false);
+        }
+    };
+    const bool welcome = first_start && !UISettings::values.welcomed.GetValue();
+    UISettings::values.welcomed = true;
+    OnSaveConfig();
+    if (!welcome) {
+        return look();
+    }
+    // As the computer is set, to begin with.
+    const QLocale here = QLocale::system();
+    static const std::map<QLocale::Language, u32> languages{
+        {QLocale::Japanese, 0}, {QLocale::English, 1},    {QLocale::French, 2},
+        {QLocale::German, 3},   {QLocale::Italian, 4},    {QLocale::Spanish, 5},
+        {QLocale::Korean, 7},   {QLocale::Dutch, 8},      {QLocale::Portuguese, 9},
+        {QLocale::Russian, 10}, {QLocale::Polish, 18},    {QLocale::Thai, 19}};
+    if (const auto it = languages.find(here.language()); it != languages.end()) {
+        Settings::values.language_index.SetValue(static_cast<Settings::Language>(it->second));
+    }
+    const u32 region = here.territory() == QLocale::UnitedStates ? 1
+                       : here.territory() == QLocale::Japan      ? 0
+                       : here.territory() == QLocale::Australia  ? 3
+                       : here.territory() == QLocale::SouthKorea ? 5
+                                                                 : 2;
+    Settings::values.region_index.SetValue(static_cast<Settings::Region>(region));
+    home_menus->OpenWelcome([this, look] {
+        OnSaveConfig();
+        QTimer::singleShot(600, this, look);
+    });
+}
+
+void MainWindow::LookForUpdate(bool asked) {
+    if (updater != nullptr || emulation_running) {
+        return;
+    }
+    updater = new ForkUpdater(this);
+    const auto end = [this] {
+        updater->deleteLater();
+        updater = nullptr;
+    };
+    if (asked) {
+        home_view->SetMessage(HomeText("Looking for a new version…",
+                                       "Recherche d'une nouvelle version…"));
+    }
+    const auto tell = [this](const QString& title, const QString& text) {
+        home_view->SetMessage({});
+        home_view->Ask(title, text, {QStringLiteral("OK")}, 0,
+                       [this](int) { home_view->EndAsking(); });
+    };
+    connect(updater, &ForkUpdater::Nothing, this, [this, asked, end, tell](bool reached) {
+        end();
+        if (asked) {
+            tell(HomeText("New version", "Nouvelle version"),
+                 reached ? HomeText("This is the latest one (%1).",
+                                    "Vous avez déjà la dernière (%1).")
+                               .arg(QString::fromUtf8(ForkVersion))
+                         : HomeText("GitHub can't be reached. Check the connection.",
+                                    "GitHub ne répond pas. Vérifiez la connexion."));
+        }
+    });
+    connect(updater, &ForkUpdater::Failed, this, [end, tell](const QString& why) {
+        end();
+        tell(HomeText("Update", "Mise à jour"),
+             (why == QStringLiteral("write")
+                  ? HomeText("The emulator's folder can't be written to.",
+                             "Impossible d'écrire dans le dossier de l'émulateur.")
+              : why == QStringLiteral("damaged")
+                  ? HomeText("The file received is damaged.", "Le fichier reçu est abîmé.")
+                  : HomeText("The download stopped.", "Le téléchargement s'est arrêté.")) +
+                 QLatin1Char{'\n'} +
+                 HomeText("Nothing was changed.", "Rien n'a été changé."));
+    });
+    connect(updater, &ForkUpdater::Progress, this, [this](int percent) {
+        home_view->SetMessage(HomeText("Downloading the new version…\n%1 %",
+                                       "Téléchargement de la nouvelle version…\n%1 %")
+                                  .arg(percent));
+    });
+    connect(updater, &ForkUpdater::Ready, this, [this] {
+        home_view->SetMessage(HomeText("Starting again…", "Redémarrage…"));
+        ForkUpdater::AskRestart();
+        QTimer::singleShot(400, this, &QWidget::close);
+    });
+    connect(updater, &ForkUpdater::Found, this,
+            [this, end](const QString& tag, const QString& notes, qint64 size) {
+                home_view->SetMessage({});
+                if (emulation_running || boot_in_progress) {
+                    return end();
+                }
+                QStringList lines = notes.split(QLatin1Char{'\n'}, Qt::SkipEmptyParts);
+                for (QString& line : lines) {
+                    line = line.remove(QLatin1Char{'#'}).remove(QStringLiteral("**")).trimmed();
+                }
+                QString text = lines.mid(0, 6).join(QLatin1Char{'\n'}).left(420);
+                text += (text.isEmpty() ? QString{} : QStringLiteral("\n\n")) +
+                        HomeText("%1 MB. Games, saves, play time and settings stay as they are.",
+                                 "%1 Mo. Jeux, sauvegardes, temps de jeu et réglages restent "
+                                 "tels quels.")
+                            .arg(size >> 20);
+                home_view->Ask(
+                    HomeText("Version %1 is out", "La version %1 est disponible").arg(tag), text,
+                    {HomeText("Update", "Mettre à jour"),
+                     HomeText("Go on without", "Continuer sans")},
+                    0, [this, end](int answer) {
+                        home_view->EndAsking();
+                        if (answer != 0) {
+                            return end();
+                        }
+                        home_view->SetMessage(HomeText("Downloading the new version…",
+                                                       "Téléchargement de la nouvelle version…"));
+                        updater->Download();
+                    });
+            });
+    updater->Check();
 }
 
 /// Sets up the MCP menu and status timer, and starts the server if enabled by CLI or setting.
@@ -1423,7 +1557,7 @@ void MainWindow::WebBrowserRequestExit() {
 
 /// The words the console home needs from this file.
 static QString HomeText(const char* english, const char* french) {
-    static const bool in_french = QLocale{}.language() == QLocale::French;
+    const bool in_french = QLocale{}.language() == QLocale::French;
     return QString::fromUtf8(in_french ? french : english);
 }
 
@@ -1461,6 +1595,7 @@ static std::vector<HomeMenus::Addon> GameAddons(const QString& path, u64 program
 
 void MainWindow::InitializeHome() {
     const auto state = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "home.json";
+    first_start = !std::filesystem::exists(state);
     home_view = new HomeView(QString::fromUtf8(ForkVersion), QPixmap{QStringLiteral(":/home/grapes.png")},
                              QString::fromStdString(Common::FS::PathToUTF8String(state)), this);
     home_view->hide();
@@ -1516,6 +1651,7 @@ void MainWindow::InitializeHome() {
     hooks.games_changed = [this] { OnGameListRefresh(); };
     hooks.save = [this] {
         OnSaveConfig();
+        ConsoleSettings::Keep();
         StoreGameChoices();
         UpdateStatusButtons();
     };
@@ -1574,6 +1710,14 @@ void MainWindow::InitializeHome() {
     };
     hooks.logs = [this] { OnOpenLogFolder(); };
     hooks.quit = [this] { close(); };
+    hooks.look_for_update = [this] { LookForUpdate(true); };
+    hooks.set_language = [this](const QString& language) {
+        UISettings::values.home_language = language.toStdString();
+        QLocale::setDefault(QLocale{language});
+        OnLanguageChanged(QStringLiteral("en"));
+        home_view->Reload();
+        OnSaveConfig();
+    };
     home_menus = new HomeMenus(home_view, *QtCommon::system, input_subsystem.get(),
                                std::move(hooks), this);
 
@@ -1594,6 +1738,18 @@ void MainWindow::InitializeHome() {
 
     connect(home_view, &HomeView::PlayRequested, this, &MainWindow::PlayFromHome);
     connect(home_view, &HomeView::OptionsRequested, home_menus, &HomeMenus::OpenGame);
+    connect(home_view, &HomeView::ConsoleChanged, this, [this](int console) {
+        if (!emulation_running) {
+            ConsoleSettings::Use(console);
+            UpdateStatusButtons();
+        }
+    });
+    auto* const controllers = new QTimer(this);
+    connect(controllers, &QTimer::timeout, home_menus, [this] {
+        home_menus->AssignControllers();
+        home_menus->NoticeControllers();
+    });
+    controllers->start(1500);
     connect(home_view, &HomeView::SettingsRequested, home_menus, &HomeMenus::OpenSettings);
     connect(home_view, &HomeView::ControllersRequested, home_menus, &HomeMenus::OpenControllers);
     connect(home_view, &HomeView::QuitRequested, this, [this] {
@@ -2018,8 +2174,14 @@ void MainWindow::TellNoDriver() {
 }
 
 void MainWindow::ShowHomeOverGame() {
-    if (!emulation_running || home_over_game || boot_in_progress || loading_screen->isVisible() ||
+    if (!emulation_running || home_over_game || boot_in_progress ||
         QtCommon::system->IsShuttingDown() || !ui->action_Single_Window_Mode->isChecked()) {
+        return;
+    }
+    if (loading_screen->isVisible()) {
+        // Nothing to come back to yet, and a game that never starts must not keep the player here.
+        LOG_INFO(Frontend, "Home while the game starts: closing it");
+        OnStopGame();
         return;
     }
     LOG_INFO(Frontend, "Home over the game");
@@ -2080,6 +2242,24 @@ QSettings FirstStarts() {
                      QSettings::IniFormat};
 }
 
+QString StartGroup(u64 program_id) {
+    return QString::fromStdString(fmt::format("{:016X}/", program_id));
+}
+
+/// One of the two choices is done. A few sets may refuse to build, which is as far as it goes.
+bool ShadersPrepared(const VideoCommon::ShaderWarm::PrecompileSummary& summary) {
+    const auto done = [](const auto& choice) {
+        return choice.sets != 0 && choice.done * 100 >= choice.sets * 97;
+    };
+    return done(summary.heavy) || done(summary.all);
+}
+
+/// Noted for a game whose files were read and have no shaders: an update of the game or of what
+/// reads them may find some.
+QString NoShadersMark(const QString& version) {
+    return QStringLiteral("%1/%2").arg(VideoCommon::ShaderWarm::WarmBuilderVersion).arg(version);
+}
+
 /// Empty when it is not known.
 QString InstalledVersion(const QString& path, u64 program_id) {
     // An update found in the game's own file counts too.
@@ -2129,57 +2309,83 @@ bool ModestComputer() {
 
 void MainWindow::AskBeforeStart(const QString& path, u64 program_id, std::function<void()> play) {
     namespace ShaderWarm = VideoCommon::ShaderWarm;
-    // Those of the first Switch are not prepared.
-    const bool can_prepare = path.endsWith(QStringLiteral(".nup"), Qt::CaseInsensitive);
+    const bool can_prepare =
+        std::ranges::any_of(std::array{".nup", ".nsp", ".xci"}, [&](const char* extension) {
+            return path.endsWith(QString::fromLatin1(extension), Qt::CaseInsensitive);
+        });
     if (program_id == 0 || !can_prepare || emulation_running ||
         (shader_warm_dialog && shader_warm_dialog->IsRunning())) {
         return play();
     }
-    const QString group = QString::fromStdString(fmt::format("{:016X}/", program_id));
+    // Asked at every start until the shaders are prepared, and again after an update of the game,
+    // unless the player said never for this game or its files have none.
+    const QString group = StartGroup(program_id);
+    const QSettings starts = FirstStarts();
+    if (starts.value(group + QStringLiteral("never_prepare")).toBool()) {
+        return AskFrameRate(program_id, std::move(play));
+    }
     const QString version = InstalledVersion(path, program_id);
+    if (starts.value(group + QStringLiteral("no_shaders")).toString() == NoShadersMark(version)) {
+        return AskFrameRate(program_id, std::move(play));
+    }
     const auto summary = ShaderWarm::ReadPrecompileSummary(program_id);
-    const bool prepared = summary && (summary->heavy.done != 0 || summary->all.done != 0);
-    QSettings starts = FirstStarts();
+    const bool prepared = summary && ShadersPrepared(*summary);
+    const bool begun = summary && (summary->heavy.done != 0 || summary->all.done != 0);
     const QString known = starts.value(group + QStringLiteral("version")).toString();
-    const bool updated =
-        prepared && !known.isEmpty() && !version.isEmpty() && known != version;
-    if (!updated && (prepared || starts.contains(group + QStringLiteral("version")))) {
+    const bool updated = begun && !known.isEmpty() && !version.isEmpty() && known != version;
+    if (prepared && !updated) {
         if (known.isEmpty()) { // Prepared before this was noted down
-            starts.setValue(group + QStringLiteral("version"), version);
+            FirstStarts().setValue(group + QStringLiteral("version"), version);
         }
         return AskFrameRate(program_id, std::move(play));
     }
     home_view->Ask(
         updated ? HomeText("The game was updated", "Le jeu a été mis à jour")
-                : HomeText("First start of this game", "Premier lancement de ce jeu"),
-        updated
-            ? HomeText("Its shaders were prepared for version %1, and version %2 may bring new "
-                       "ones. Preparing them again only does what is missing and avoids stutters.",
-                       "Ses shaders ont été préparés pour la version %1, et la version %2 peut en "
-                       "apporter de nouveaux. Refaire la préparation n'ajoute que ce qui manque et "
-                       "évite des saccades.")
-                  .arg(known, version)
-            : HomeText("Preparing the shaders avoids stutters the first time a place or an effect "
-                       "shows up. It is done once, can take several minutes, and can be stopped and "
-                       "taken up again. You can also play now and do it later: X on the game, "
-                       "Prepare the game.",
-                       "Préparer les shaders évite les saccades la première fois qu'un décor ou un "
-                       "effet apparaît. Cela se fait une seule fois, peut prendre plusieurs minutes, "
-                       "et peut s'arrêter puis reprendre. Vous pouvez aussi jouer maintenant et le "
-                       "faire plus tard : X sur le jeu, Préparer le jeu."),
-        {HomeText("Prepare the shaders", "Préparer les shaders"),
-         HomeText("Play now", "Jouer maintenant")},
-        0, [this, path, program_id, group, version, play = std::move(play)](int answer) {
+        : begun ? HomeText("The shaders are not all prepared",
+                           "Les shaders ne sont pas tous préparés")
+                : HomeText("The shaders are not prepared yet",
+                           "Les shaders ne sont pas encore préparés"),
+        (updated
+             ? HomeText("The shaders were prepared for version %1, and version %2 may bring new "
+                        "ones. Preparing them again only does what is missing and avoids stutters.",
+                        "Les shaders ont été préparés pour la version %1, et la version %2 peut en "
+                        "apporter de nouveaux. Refaire la préparation n'ajoute que ce qui manque et "
+                        "évite des saccades.")
+                   .arg(known, version)
+         : begun
+             ? HomeText("The preparation of this game was stopped before the end. It goes on from "
+                        "where it was, and avoids stutters while playing.",
+                        "La préparation de ce jeu s'est arrêtée avant la fin. Elle reprend là où "
+                        "elle en était, et évite des saccades en jeu.")
+             : HomeText("Preparing the shaders avoids stutters the first time a place or an effect "
+                        "shows up. It is done once, can take several minutes, and can be stopped "
+                        "and taken up again.",
+                        "Préparer les shaders évite les saccades la première fois qu'un décor ou un "
+                        "effet apparaît. Cela se fait une seule fois, peut prendre plusieurs "
+                        "minutes, et peut s'arrêter puis reprendre.")) +
+            QStringLiteral("\n\n") +
+            HomeText("With \"Never ask again\", this message no longer shows for this game, even "
+                     "after an update. The shaders can still be prepared: X on the game, Prepare "
+                     "the game.",
+                     "Avec « Ne plus demander », ce message n'apparaît plus pour ce jeu, même après "
+                     "une mise à jour. La préparation reste possible : X sur le jeu, Préparer le "
+                     "jeu."),
+        {updated || begun ? HomeText("Go on preparing", "Compléter")
+                          : HomeText("Prepare the shaders", "Préparer les shaders"),
+         HomeText("Play now", "Jouer maintenant"), HomeText("Never ask again", "Ne plus demander")},
+        0, [this, path, program_id, group, play = std::move(play)](int answer) {
             home_view->EndAsking();
             if (answer < 0) {
-                return; // B: not started, asked again next time
+                return; // B: not started
             }
-            FirstStarts().setValue(group + QStringLiteral("version"), version);
             if (answer == 0) {
                 OnGameListPrepareShaderWarm(program_id, path.toStdString());
-            } else {
-                AskFrameRate(program_id, play);
+                return;
             }
+            if (answer == 2) {
+                FirstStarts().setValue(group + QStringLiteral("never_prepare"), true);
+            }
+            AskFrameRate(program_id, play);
         });
 }
 
@@ -2278,6 +2484,9 @@ void MainWindow::UpdateGameBar() {
                                                  Common::FrameRateModes::Thirty) &&
              !Common::FrameRateModes::KeepsSpeed(running_program_id,
                                                  Common::FrameRateModes::Ninety)),
+        .frame_rate_waits =
+            Common::FrameRateModes::AtLoad(running_program_id) &&
+            Common::FrameRateModes::Current(running_program_id) != frame_rate_at_start,
         .volume = Settings::values.volume.GetValue(),
         .muted = Settings::values.audio_muted.GetValue(),
         .full_screen = ui->action_Fullscreen->isChecked(),
@@ -2345,6 +2554,7 @@ void MainWindow::FillHome() {
                                    ? 0
                                    : Core::LaunchTimestampCache::GetLaunchTimestamp(id),
                 .play_seconds = play_time_manager->GetPlayTime(id),
+                .console = index.data(GameListItemPath::Switch2Role).toBool() ? 2 : 1,
             });
             if (std::getenv("EDEN_NX2_WINDOW_SHOTS") != nullptr && games.back().icon.isNull()) {
                 std::vector<u8> raw;
@@ -3683,6 +3893,12 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         StoreRecentFile(filename); // Put the filename on top of the list
     }
 
+    // Each console has its own settings.
+    if (const auto file = QtCommon::vfs->OpenFile(filename.toStdString(), FileSys::OpenMode::Read)) {
+        const int console = Loader::IsSwitch2Program(file) ? 2 : 1;
+        ConsoleSettings::Use(console);
+    }
+
     // Save configurations
     UpdateUISettings();
     game_list->SaveInterfaceLayout();
@@ -3913,9 +4129,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     session_timer.start();
     UpdateSessionTimer();
     status_bar_update_timer.start(500);
-    if (Settings::values.fullscreen_on_launch.GetValue()) {
-        ui->action_Fullscreen->setChecked(true);
-    }
+    // In a window or not: as the player left it, for every game and the home alike.
+    frame_rate_at_start = Common::FrameRateModes::Current(title_id);
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
     } else {
@@ -4053,7 +4268,7 @@ void MainWindow::OnEmulationStopped() {
 
     emulation_running = false;
     home_over_game = false;
-    running_program_id = 0;
+    const u64 stopped_program_id = std::exchange(running_program_id, 0);
     home_view->SetRunning(0);
     {
         // A pre-compilation says what it did, once the list is back.
@@ -4065,6 +4280,15 @@ void MainWindow::OnEmulationStopped() {
                                std::getenv("EDEN_NX2_PRECOMPILE_RESUMED") != nullptr)) {
             const size_t done = precompile.done.load();
             const size_t total = precompile.total.load();
+            if (const auto summary = ShaderWarm::ReadPrecompileSummary(stopped_program_id);
+                summary && ShadersPrepared(*summary)) {
+                QSettings starts = FirstStarts();
+                const QString group = StartGroup(stopped_program_id);
+                if (const auto version = starts.value(group + QStringLiteral("preparing"));
+                    version.isValid()) {
+                    starts.setValue(group + QStringLiteral("version"), version);
+                }
+            }
             const QString text =
                 total == 0 ? tr("Nothing was left to compile.")
                 : done >= total
@@ -5169,6 +5393,7 @@ void MainWindow::ToggleFullscreen() {
     } else {
         HideFullscreen();
     }
+    UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
 }
 
 // We're going to return the screen that the given window has the most pixels on
@@ -5184,8 +5409,8 @@ static QScreen* GuessCurrentScreen(QWidget* window) {
 }
 
 bool MainWindow::UsingExclusiveFullscreen() {
-    return Settings::values.fullscreen_mode.GetValue() == Settings::FullscreenMode::Exclusive ||
-           QGuiApplication::platformName() == QStringLiteral("wayland") ||
+    // Without a border everywhere else: games and home with two modes got in each other's way.
+    return QGuiApplication::platformName() == QStringLiteral("wayland") ||
            QGuiApplication::platformName() == QStringLiteral("wayland-egl");
 }
 
@@ -5223,7 +5448,8 @@ void MainWindow::ShowFullscreen() {
 
 void MainWindow::HideFullscreen() {
     if (ui->action_Single_Window_Mode->isChecked()) {
-        if (UsingExclusiveFullscreen()) {
+        // As it was entered: a game may have had another mode than the home.
+        if (!(windowFlags() & Qt::FramelessWindowHint)) {
             showNormal();
             restoreGeometry(UISettings::values.geometry);
         } else {
@@ -6233,6 +6459,25 @@ void MainWindow::OnGameListPrepareShaderWarm(u64 program_id, const std::string& 
     }
     shader_warm_dialog = new ShaderWarmDialog(*QtCommon::system, path, program_id, this);
     shader_warm_dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(shader_warm_dialog, &ShaderWarmDialog::BuildFinished, this,
+            [program_id, game = QString::fromStdString(game_path)](bool ok) {
+                const auto summary = VideoCommon::ShaderWarm::ReadPrecompileSummary(program_id);
+                if (!ok || !summary) {
+                    return;
+                }
+                // See AskBeforeStart.
+                const QString group = StartGroup(program_id);
+                const QString version = InstalledVersion(game, program_id);
+                QSettings starts = FirstStarts();
+                starts.remove(group + QStringLiteral("never_prepare"));
+                if (summary->all.sets == 0) {
+                    starts.setValue(group + QStringLiteral("no_shaders"), NoShadersMark(version));
+                } else if (ShadersPrepared(*summary)) {
+                    starts.setValue(group + QStringLiteral("version"), version);
+                } else {
+                    starts.setValue(group + QStringLiteral("preparing"), version);
+                }
+            });
     connect(
         shader_warm_dialog, &ShaderWarmDialog::PrecompileRequested, this,
         [this, path](bool all) {
@@ -7332,6 +7577,7 @@ void MainWindow::SetFirmwareVersion() {
         ui->menu_Applets->setEnabled(false);
         ui->menu_Create_Shortcuts->setEnabled(false);
         firmware_label->setVisible(false);
+        home_view->SetFirmware({});
         return;
     }
 
@@ -7345,6 +7591,7 @@ void MainWindow::SetFirmwareVersion() {
     LOG_INFO(Frontend, "Installed firmware: {}", display_version);
 
     firmware_label->setText(QString::fromStdString(display_version));
+    home_view->SetFirmware(QString::fromStdString(display_version));
     firmware_label->setToolTip(QString::fromStdString(display_title));
 }
 
@@ -7900,6 +8147,7 @@ void MainWindow::UpdateUITheme() {
 }
 
 void MainWindow::LoadTranslation() {
+    qApp->removeTranslator(&french);
     bool loaded = false;
     const auto lang = UISettings::values.language.GetValue();
     const QString lang_str = QString::fromStdString(lang);

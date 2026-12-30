@@ -1464,15 +1464,26 @@ private:
         // EDEN_NX2_CPU_LAYOUT applies to every title (it follows the host CPU, not the game).
         // Whether the split GPU thread runs decides where "GPU" goes: as seen a second before.
         bool back = false;
+        // The placement was made for what Switch 2 games run: with a game of the first Switch (few
+        // threads, each waiting for the last one) Pokemon FireRed ran at 50 frames a second instead
+        // of 60. Its threads go where Windows puts them.
+        const bool placed = Settings::CurrentProgramIsSwitch2();
+        DWORD_PTR everywhere{}, system{};
+        GetProcessAffinityMask(GetCurrentProcess(), &everywhere, &system);
         ForEachThread([&](HANDLE thread, std::wstring_view name) {
             back |= name == L"GPUBack";
-            const u64 mask = Mask(name);
+            u64 mask = Mask(name);
+            if (!placed && mask != 0) {
+                mask = static_cast<u64>(everywhere);
+            }
             GROUP_AFFINITY current{};
             if (mask != 0 && GetThreadGroupAffinity(thread, &current) && current.Group == 0 &&
                 static_cast<u64>(current.Mask) != mask) {
                 // The thread's CPU sets (SetCurrentThreadToPerformanceCores) would keep it off
                 // the efficiency cores: clear them so the affinity decides.
-                SetThreadSelectedCpuSets(thread, nullptr, 0);
+                if (placed) {
+                    SetThreadSelectedCpuSets(thread, nullptr, 0);
+                }
                 SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(mask));
             }
         });

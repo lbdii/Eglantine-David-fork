@@ -24,6 +24,7 @@ public:
         bool fsr_never{};    ///< The game gives nothing to replace
         unsigned frame_rate{};   ///< Asked for, 0: the game's own
         bool frame_rate_fixed{}; ///< Another one would change the speed of the game
+        bool frame_rate_waits{}; ///< Counts from the next start of the game
         int volume{};
         bool muted{};
         bool full_screen{};

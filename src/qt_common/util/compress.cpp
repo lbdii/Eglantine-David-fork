@@ -11,6 +11,10 @@
 /** This is a modified version of JlCompress **/
 namespace QtCommon::Compress {
 
+bool UnzipFolder(const QString& file, const QString& folder) {
+    return !extractDir(file, folder, [](std::size_t, std::size_t) { return true; }).isEmpty();
+}
+
 bool ZipFolder(const QString& file, const QString& folder) {
     return compressDir(file, folder, Options(), [](std::size_t, std::size_t) { return true; });
 }

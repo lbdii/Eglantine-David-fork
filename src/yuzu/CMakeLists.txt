@@ -170,10 +170,13 @@ add_executable(yuzu
 
     game/game_list.cpp game/game_list.h
     home/fork_version.h
+    home/fork_updater.cpp home/fork_updater.h
+    home/console_settings.cpp home/console_settings.h
     home/dialog_pages.cpp home/dialog_pages.h
     home/french.cpp
     home/french.h
     home/game_bar.cpp home/game_bar.h
+    home/pad_notice.cpp home/pad_notice.h
     home/home_sounds.cpp home/home_sounds.h
     home/home_menus.cpp home/home_menus.h
     home/home_view.cpp home/home_view.h
@@ -493,6 +496,8 @@ if (ENABLE_MCP_SERVER)
 endif()
 target_link_libraries(yuzu PRIVATE common core input_common frontend_common network video_core qt_common)
 target_link_libraries(yuzu PRIVATE Boost::headers Qt6::Widgets Qt6::Charts Qt6::Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Network)
+target_link_libraries(yuzu PRIVATE Qt6::Network)
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(yuzu PRIVATE ZLIB::ZLIB)
 target_link_libraries(yuzu PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)

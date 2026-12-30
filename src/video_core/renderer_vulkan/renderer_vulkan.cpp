@@ -308,7 +308,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
             Common::g_nx2_spike_us.store(static_cast<unsigned>(wall * 1000.0));
             Common::g_nx2_spike_count.fetch_add(1);
         }
-        if (wall > 28.0 && spikes++ < 30) {
+        // A title running at 30 images/s isn't a spike at every image: those lines hid its real ones.
+        static double usual = 16.7;
+        const bool is_spike = wall > 28.0 && wall > usual * 1.35;
+        usual += (std::clamp(wall, 4.0, 60.0) - usual) * 0.05;
+        if (is_spike && spikes++ < 30) {
             LOG_WARNING(Render_Vulkan,
                         "Spike frame {:.1f} ms: back waited {:.1f} ms ({} entries), front waited "
                         "for the back {:.1f} ms, {} draws, CPU reads of GPU data {} ({:.1f} ms); "

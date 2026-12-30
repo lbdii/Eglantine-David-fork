@@ -227,6 +227,36 @@ bool CopyWholeGobs(MemoryManager& memory_manager, const Fermi2D::Surface& src,
         to.Offset(width - 1, lines - 1) + GOB_SIZE > dst_part.size) {
         return false;
     }
+    const u32 slice = (std::max)(static_cast<u32>(256_KiB / (size_t{width} * GOB_SIZE)), 1U);
+    const auto copy_all = [&](u8* out, const u8* in) {
+        Common::ParallelSlices(Common::DivCeil(lines, slice), [&](size_t index) {
+            const u32 begin = static_cast<u32>(index) * slice;
+            CopyGobsPartial(out, to, in, from, width, lines, last_bytes, last_lines, begin,
+                            (std::min)(begin + slice, lines));
+        });
+    };
+    const bool whole =
+        bytes == dst_part.size && last_bytes == GOB_SIZE_X && last_lines == GOB_SIZE_Y;
+    // v564: straight from one place to the other: the two buffers made three copies of it.
+    // EDEN_NX2_GOB_DIRECT=0: through them.
+    static const bool direct = [] {
+        const char* const value = std::getenv("EDEN_NX2_GOB_DIRECT");
+        return value == nullptr || value[0] != '0';
+    }();
+    const auto copy_pages = [&](const MemoryManager::Paged& out, const MemoryManager::Paged& in) {
+        Common::ParallelSlices(Common::DivCeil(lines, slice), [&](size_t index) {
+            const u32 begin = static_cast<u32>(index) * slice;
+            CopyGobPages(out, to, in, from, width, lines, last_bytes, last_lines, begin,
+                         (std::min)(begin + slice, lines));
+        });
+    };
+    if (direct && (dst.Address() + dst_part.offset) % GOB_SIZE == 0 &&
+        (src.Address() + src_part.offset) % GOB_SIZE == 0 &&
+        memory_manager.CopyInPlace(dst.Address() + dst_part.offset, dst_part.size,
+                                   src.Address() + src_part.offset, src_part.size, whole,
+                                   copy_pages)) {
+        return true;
+    }
     // One pair for all 2D engines, kept between copies: getting this much memory from Windows
     // again for each took as long as the copy.
     static std::mutex mutex;
@@ -235,17 +265,12 @@ bool CopyWholeGobs(MemoryManager& memory_manager, const Fermi2D::Surface& src,
     src_memory.resize_destructive(src_part.size);
     dst_memory.resize_destructive(dst_part.size);
     memory_manager.ReadBlock(src.Address() + src_part.offset, src_memory.data(), src_part.size);
-    if (bytes != dst_part.size || last_bytes != GOB_SIZE_X || last_lines != GOB_SIZE_Y) {
+    if (!whole) {
         // Not all of what is written back is part of the copy.
         memory_manager.ReadBlock(dst.Address() + dst_part.offset, dst_memory.data(),
                                  dst_part.size);
     }
-    const u32 slice = (std::max)(static_cast<u32>(256_KiB / (size_t{width} * GOB_SIZE)), 1U);
-    Common::ParallelSlices(Common::DivCeil(lines, slice), [&](size_t index) {
-        const u32 begin = static_cast<u32>(index) * slice;
-        CopyGobsPartial(dst_memory.data(), to, src_memory.data(), from, width, lines, last_bytes,
-                        last_lines, begin, (std::min)(begin + slice, lines));
-    });
+    copy_all(dst_memory.data(), src_memory.data());
     memory_manager.WriteBlockLarge(dst.Address() + dst_part.offset, dst_memory.data(),
                                    dst_part.size);
     constexpr size_t Kept = 64_MiB;

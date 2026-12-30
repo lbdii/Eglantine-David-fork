@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cmath>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLocale>
@@ -13,7 +14,7 @@
 
 namespace {
 QString L(const char* english, const char* french) {
-    static const bool in_french = QLocale{}.language() == QLocale::French;
+    const bool in_french = QLocale{}.language() == QLocale::French;
     return QString::fromUtf8(in_french ? french : english);
 }
 
@@ -91,15 +92,16 @@ GameBar::GameBar(QWidget* parent) : QWidget{parent} {
 void GameBar::Show(const State& state) {
     docked->setText(state.docked ? L("Docked", "Docké") : L("Handheld", "Portable"));
     fsr->setChecked(state.fsr_on && !state.fsr_never);
-    fsr->setEnabled(!state.fsr_never);
-    fsr->setText(state.fsr_never     ? L("No FSR in this game", "FSR non géré par ce jeu")
-                 : !state.fsr_on     ? L("FSR off", "FSR coupé")
+    fsr->setVisible(!state.fsr_never); // Nothing to choose: it read as something broken
+    fsr->setText(!state.fsr_on ? L("FSR off", "FSR coupé")
                  : state.fsr.isEmpty() ? L("FSR waiting", "FSR en attente")
                                        : state.fsr);
     frame_rate->setVisible(!state.frame_rate_fixed);
     frame_rate->setChecked(state.frame_rate != 0);
     frame_rate->setText(L("%1 fps mode", "Mode %1 images/s")
-                            .arg(state.frame_rate == 0 ? 60 : state.frame_rate));
+                            .arg(state.frame_rate == 0 ? 60 : state.frame_rate) +
+                        (state.frame_rate_waits ? L(" at the next start", " au prochain lancement")
+                                                : QString{}));
     mute->setText(state.muted ? L("Muted", "Son coupé")
                               : L("Sound %1 %", "Son %1 %").arg(state.volume));
     const QSignalBlocker quiet{volume};
@@ -111,7 +113,8 @@ void GameBar::Show(const State& state) {
 
 void GameBar::ShowFigures(int fps_, double ms_, const QString& time_, int shaders_) {
     fps->setText(L("%1 fps", "%1 images/s").arg(fps_));
-    ms->setText(QStringLiteral("%1 ms").arg(QLocale{}.toString(ms_, 'f', 1)));
+    ms->setText(std::isfinite(ms_) ? QStringLiteral("%1 ms").arg(QLocale{}.toString(ms_, 'f', 1))
+                                   : QString{});
     time->setText(time_);
     time->setVisible(!time_.isEmpty());
     shaders->setVisible(shaders_ > 0);

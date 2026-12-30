@@ -1637,6 +1637,9 @@ public:
         RegisterHandlersTipc({
             {1, &INx2ChatGsvSession::GetEventId, "GetEventId (guessed)"},
             {11, &INx2ChatGsvSession::GetEvent, "GetEvent (guessed)"},
+            {21, &INx2ChatGsvSession::TakeReleased, "TakeReleasedPools (guessed)"},
+            {121, &INx2ChatGsvSession::CreatePool, "CreateMetadataPool"},
+            {122, &INx2ChatGsvSession::DestroyPool, "DestroyMetadataPool"},
         });
     }
 
@@ -1664,8 +1667,52 @@ private:
         rb.PushCopyObjects(ctx, event->GetReadableEvent());
     }
 
+    // nn::chat::gsv::CreateMetadataPool: 121(u64 the pool's address in the game, u64 count, u32 the
+    // number the SDK gave it, under 1024).
+    void CreatePool(HLERequestContext& ctx) {
+        const u32* w = ctx.CommandBuffer();
+        const u64 pool = u64{w[2]} | (u64{w[3]} << 32);
+        LOG_INFO(Service, "nx2:chat:gsv 121 metadata pool {:#x} is number {}", pool, w[6]);
+        m_pools[pool] = w[6];
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(ResultSuccess);
+    }
+
+    // 122(u64 its address). The SDK then waits, a second at a time and for ever, for the event of 11
+    // and for the pool's bit in what 21 returns: Super Mario Party Jamboree hung there as its local
+    // game started (FinalizeLocalCameraVideoStorage). Nothing else uses the pool here: it is free
+    // at once.
+    void DestroyPool(HLERequestContext& ctx) {
+        const u32* w = ctx.CommandBuffer();
+        const u64 pool = u64{w[2]} | (u64{w[3]} << 32);
+        const auto it = m_pools.find(pool);
+        LOG_INFO(Service, "nx2:chat:gsv 122 metadata pool {:#x} released", pool);
+        if (it != m_pools.end()) {
+            m_released[it->second / 32 % m_released.size()] |= 1U << (it->second % 32);
+            m_pools.erase(it);
+            for (auto& [id, event] : m_events) {
+                event->Signal(system.Kernel());
+            }
+        }
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(ResultSuccess);
+    }
+
+    // 21(buffer of 128 bytes): one bit for each pool released since the last call.
+    void TakeReleased(HLERequestContext& ctx) {
+        ctx.WriteBufferB(m_released.data(), sizeof(m_released), 0);
+        m_released.fill(0);
+        for (auto& [id, event] : m_events) {
+            event->Clear(system.Kernel());
+        }
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(ResultSuccess);
+    }
+
     KernelHelpers::ServiceContext m_context;
     std::map<u32, Kernel::KEvent*> m_events;
+    std::map<u64, u32> m_pools; ///< Address in the game to number
+    std::array<u32, 32> m_released{};
 };
 
 // nn::camera::sdk camera context (gsv 602). GameChat builds its local camera video storage from it
@@ -1674,15 +1721,60 @@ private:
 // and the game runs on an empty success, so they answer that without a log line per call.
 class INx2CameraSession final : public ServiceFramework<INx2CameraSession> {
 public:
-    explicit INx2CameraSession(Core::System& system_) : ServiceFramework{system_, "nx2:camera"} {
+    explicit INx2CameraSession(Core::System& system_) : ServiceFramework{system_, "nx2:camera"}, m_context{system_, "nx2:camera"} {
+        m_event = m_context.CreateEvent("nx2:camera:Event");
         RegisterHandlersTipc({
             {3, &INx2CameraSession::Stub, "Unknown3 (camera name \"Default\")"},
             {21, &INx2CameraSession::Stub, "Unknown21 (camera name \"Default\")"},
             {29, &INx2CameraSession::Stub, "Unknown29 (u32 0x180, polled every frame)"},
         });
+        // Super Mario Party Jamboree asks the old way, and waits on what 21 returns: without a
+        // handle there the SDK aborted with 2001-0114 as the game started.
+        static const FunctionInfo functions[] = {
+            {3, &INx2CameraSession::Stub, "Unknown3"},
+            {21, &INx2CameraSession::GetEvent, "Unknown21 (event)"},
+            // Jamboree's local mode, in this order, all but 25 with the camera name "Default".
+            {25, &INx2CameraSession::Control, "Unknown25 (0x280)"},
+            {22, &INx2CameraSession::Control, "Unknown22 (fills a buffer)"},
+            {19, &INx2CameraSession::Control, "Unknown19"},
+            {28, &INx2CameraSession::Control, "Unknown28 (fills a buffer)"},
+            {24, &INx2CameraSession::Control, "Unknown24"},
+            {9, &INx2CameraSession::Stub, "Unknown9"},
+            {23, &INx2CameraSession::Stub, "Unknown23"},
+            {29, &INx2CameraSession::Stub, "Unknown29"},
+        };
+        RegisterHandlers(functions);
+    }
+
+    ~INx2CameraSession() override {
+        m_context.CloseEvent(m_event);
     }
 
 private:
+    // As a console without a camera: opening one (25) is refused with 2452-0004 and the rest with
+    // 2452-0002: Jamboree's code goes on without a picture then. (2452-0003 and 0007 are accepted
+    // too, but it shows an error to the player; the others make it abort.) A
+    // success with nothing in the buffers made it create a transfer memory of no size and abort.
+    void Control(HLERequestContext& ctx) {
+        constexpr Result ResultNoCamera{0x9C4}, ResultCameraGone{0x5C4};
+        const u32 command = ctx.GetCommand();
+        if (m_logged.insert(command).second) {
+            LOG_WARNING(Service, "(STUBBED) nx2:camera {}: no camera", command);
+        }
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(command == 25 ? ResultNoCamera : ResultCameraGone);
+    }
+
+    void GetEvent(HLERequestContext& ctx) {
+        LOG_WARNING(Service, "(STUBBED) nx2:camera 21, returning an event");
+        IPC::ResponseBuilder rb{ctx, 2, 1};
+        rb.Push(ResultSuccess);
+        rb.PushCopyObjects(ctx, &m_event->GetReadableEvent());
+    }
+
+    KernelHelpers::ServiceContext m_context;
+    Kernel::KEvent* m_event;
+
     void Stub(HLERequestContext& ctx) {
         const u32 command = ctx.GetCommand();
         if (m_logged.insert(command).second) {
@@ -1941,6 +2033,7 @@ private:
         if (m_presents <= 4 || (m_presents % 600) == 0) {
             LOG_INFO(Service, "nx2:vi2 229 present #{} token={:#x} slot={} image={}", m_presents,
                      u64{w[2]} | (u64{w[3]} << 32), w[4], w[5]);
+            LOG_INFO(Service, "nx2:vi2 229 words: {:x}", fmt::join(w + 6, w + 34, " "));
         }
         // Wait for this frame's fence, so the game doesn't write the next frame's data (constant
         // buffers holding texture handles, vertex data, Pokopia's glyph atlas) while the GPU
@@ -1974,6 +2067,7 @@ private:
         const u64 app_program_id = system.GetApplicationProcessProgramID();
         if (frames_ahead == -1 && (app_program_id == Common::GameIds::DonkeyKongBananzaProgramId ||
                                    app_program_id == Common::GameIds::OcarinaOfTimeProgramId ||
+                                   Common::GameIds::IsMarioParty(app_program_id) ||
                                    app_program_id == Settings::SplatoonRaidersProgramId)) {
             frames_ahead = 0;
         }
@@ -2009,8 +2103,13 @@ private:
             }();
             const bool back_wait_start =
                 back_wait_setting == '1' ||
+                // v579: Mario Kart World too, a frame ahead until then: a picture now and then had
+                // the sea of another one. And Mario Party, which waited for the GPU to finish each
+                // picture before the game began the next (44 fps with the GPU half idle).
                 (back_wait_setting == '\0' &&
-                 Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::BackWait));
+                 (Common::Nx2LikeOcarina::Has(Common::Nx2LikeOcarina::BackWait) ||
+                  app_program_id == Common::GameIds::MarioKartWorldProgramId ||
+                  Common::GameIds::IsMarioParty(app_program_id)));
             if (VideoCommon::Nx2Knob::Live(back_wait_start, VideoCommon::Nx2Knob::BackWait)) {
                 // The GPU back thread has read the guest memory this frame's commands use and
                 // recorded them (what the guest must not overwrite yet), but the GPU may still be
@@ -2046,7 +2145,9 @@ private:
                          wake, waited_ms, front_busy, back_busy);
             });
         }
-        Composite(w[5], ~w[22], w[24], w[7]);
+        // Word 8, bit 18: the image has its first line at the bottom (Kirby and the Forgotten
+        // Land, whose NVN window starts at the lower left).
+        Composite(w[5], ~w[22], w[24], w[7], (w[8] & 0x40000) != 0);
         const auto composited = std::chrono::steady_clock::now();
         const auto release = PresentQueue() ? QueueRelease(w[12]) : std::array<u32, 4>{};
         if (PresentQueue()) {
@@ -2335,6 +2436,7 @@ private:
         // Chosen by the player, where the game keeps its speed (its videos too: Donkey Kong Bananza
         // decodes one in its scenery all along). A game already at 30 stays there.
         if (process != nullptr && swap_interval == 1 &&
+            !Common::FrameRateModes::AtLoad(process->GetProgramId()) &&
             Common::FrameRateModes::Current(process->GetProgramId()) ==
                 Common::FrameRateModes::Thirty) {
             swap_interval = 2;
@@ -2742,7 +2844,7 @@ private:
     // RGBA8 surface in the console's native GOB layout at GPU address == CPU address.
     // shown_size: the present's word 7, ((height - 1) << 16) | (width - 1) of the area the game drew
     // into from the image's top-left corner (0 when it gives none).
-    void Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 shown_size) {
+    void Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 shown_size, bool upside_down) {
         u64 address{};
         Nx2ImageLayout layout{};
         u32 image_format{};
@@ -2822,7 +2924,8 @@ private:
             // Preference word 6: 1 = RGBA8, 4 = RGB10A2.
             .pixel_format = image_format == 4 ? android::PixelFormat::Rgba1010102
                                               : android::PixelFormat::Rgba8888,
-            .transform_flags = android::BufferTransformFlags::Unset,
+            .transform_flags = upside_down ? android::BufferTransformFlags::FlipV
+                                           : android::BufferTransformFlags::Unset,
             .crop_rect = {0, 0, static_cast<int>(crop_width), static_cast<int>(crop_height)},
             .blending = Tegra::BlendMode::Opaque,
             .native_tiling = true,

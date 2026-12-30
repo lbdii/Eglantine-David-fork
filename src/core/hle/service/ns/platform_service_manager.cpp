@@ -155,6 +155,7 @@ IPlatformServiceManager::IPlatformServiceManager(Core::System& system_, const ch
         {1001, nullptr, "GetNgWordDataSizeForPlatformRegionChina"},
         {2100, &IPlatformServiceManager::RequestLoadNxFont, "RequestLoadNxFont"},
         {2000, &IPlatformServiceManager::GetBuiltInFontSharedMemory, "GetBuiltInFontSharedMemory (Switch 2)"},
+        {2020, &IPlatformServiceManager::GetBuiltInFontDataSet, "GetBuiltInFontDataSet (Switch 2)"},
         {2010, &IPlatformServiceManager::GetBuiltInFontData, "GetBuiltInFontData (Switch 2)"},
     };
     // clang-format on
@@ -316,6 +317,32 @@ void IPlatformServiceManager::GetBuiltInFontData(HLERequestContext& ctx) {
     rb.Push<u32>(region.offset);
     rb.Push<u32>(region.size);
     rb.Push<u32>(0);
+}
+
+// nn::pl::GetBuiltInFontDataSet(int* count, BuiltInFontDataOunce*, const BuiltInFontTypeOunce*, int,
+// LanguageCode, bool): the same for up to six types at once, as bytes in a buffer; the descriptors
+// come back in another one (12 bytes each: u8 type, u8 flag, u16, u32 offset, u32 size), with
+// whether they are ready and their number. Kirby and the Forgotten Land asks until they are, every
+// 100 ms: with the empty reply given to unknown commands it stayed there for good.
+void IPlatformServiceManager::GetBuiltInFontDataSet(HLERequestContext& ctx) {
+    const auto types = ctx.ReadBuffer();
+    const auto& regions = impl->builtin_font_regions;
+    std::vector<u32> found;
+    const size_t room = ctx.CanWriteBuffer() ? ctx.GetWriteBufferSize() / 12 : 0;
+    for (const u8 type : types) {
+        if (found.size() / 3 < room && type < regions.size() && regions[type].size != 0) {
+            found.insert(found.end(), {type, regions[type].offset, regions[type].size});
+        }
+    }
+    LOG_INFO(Service_NS, "Switch 2 GetBuiltInFontDataSet: {} of {} fonts", found.size() / 3,
+             types.size());
+    if (!found.empty()) {
+        ctx.WriteBuffer(found);
+    }
+    IPC::ResponseBuilder rb{ctx, 4};
+    rb.Push(ResultSuccess);
+    rb.Push<u32>(1);
+    rb.Push<u32>(static_cast<u32>(found.size() / 3));
 }
 
 IPlatformServiceManager::~IPlatformServiceManager() {

@@ -505,6 +505,29 @@ bool FrameDump::RecordSampled(const Sampled& texture, u32 index, std::string nam
                          target->depth, target->level, target->layer, target->gpu_addr)});
             return false;
         }
+        const auto& range = texture.view->range;
+        if (!VideoCore::Nx2Debug::g_capture_shaders.empty() && target->depth <= 1 &&
+            (range.extent.levels > 1 || range.extent.layers > 1)) {
+            // Chosen programs: every level and layer they can read.
+            const auto& resources = texture.view->BackingImage()->info.resources;
+            bool recorded = false;
+            for (s32 level = range.base.level;
+                 level < std::min(range.base.level + range.extent.levels, resources.levels);
+                 ++level) {
+                for (s32 layer = range.base.layer;
+                     layer < std::min(range.base.layer + range.extent.layers, resources.layers);
+                     ++layer) {
+                    Target part = *target;
+                    part.width = std::max(1U, target->width >> (level - range.base.level));
+                    part.height = std::max(1U, target->height >> (level - range.base.level));
+                    part.level = level;
+                    part.layer = layer;
+                    recorded |= Record(part, fmt::format("{}_mip{}_layer{}", name, level, layer),
+                                       tags);
+                }
+            }
+            return recorded;
+        }
         return Record(*target, std::move(name), std::move(tags));
     }
     const Image& image = *texture.view->BackingImage();
@@ -653,7 +676,15 @@ bool FrameDump::NoteBuffers(bool compute, std::span<const u64> shader_hashes,
                 buffer.bound_size, buffer.size, buffer.gpu_modified, source);
         };
         if (!from_host) {
-            Enqueue({.tags = make_tags("guest"), .data = std::move(buffer.guest), .raw = true});
+            const bool of_program = !VideoCore::Nx2Debug::g_capture_shaders.empty();
+            if (!of_program || buffer.size <= (256U << 10)) {
+                Enqueue({.tags = make_tags("guest"), .data = std::move(buffer.guest), .raw = true});
+                if (of_program && buffer.host != VK_NULL_HANDLE) {
+                    // What the host really reads, which should be the same.
+                    recorded |= RecordBuffer(buffer.host, buffer.host_offset, buffer.size,
+                                             make_tags("host_copy"));
+                }
+            }
             continue;
         }
         std::string tags = make_tags("host");
@@ -741,6 +772,11 @@ void FrameDump::NoteLaunch(u64 shader_hash, const std::array<u32, 3>& grid,
                             (*indirect_grid)[1], (*indirect_grid)[2]);
     }
     Enqueue({.tags = tags + "}"});
+}
+
+void FrameDump::NoteText(std::string_view kind, std::string_view text) {
+    Enqueue({.tags = fmt::format(R"({{"kind":"{}","frame_in_capture":{},"draw":{},{}}})", kind,
+                                 frame_in_capture, draws, text)});
 }
 
 void FrameDump::NoteKeys(std::span<const u64> shader_hashes, std::span<const u64> keys) {
@@ -840,7 +876,9 @@ bool FrameDump::Record(const Target& target, std::string name, std::string tags)
                                            target.height, target.gpu_addr);
     if (VideoCore::Nx2Debug::g_capture_frames > 1) {
         const auto& only = VideoCore::Nx2Debug::g_capture_only;
-        if (!only.empty() && std::ranges::none_of(only, [&](const std::string& part) {
+        const bool of_program = !VideoCore::Nx2Debug::g_capture_shaders.empty() &&
+                                name.find("_tex") != std::string::npos;
+        if (!of_program && !only.empty() && std::ranges::none_of(only, [&](const std::string& part) {
                 return name.find(part) != std::string::npos;
             })) {
             return false;

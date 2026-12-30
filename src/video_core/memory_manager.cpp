@@ -871,6 +871,61 @@ void MemoryManager::WriteBlockLarge(GPUVAddr gpu_dest_addr, const void* src_buff
     }
 }
 
+bool MemoryManager::CopyInPlace(GPUVAddr dst, std::size_t dst_size, GPUVAddr src,
+                                std::size_t src_size, bool whole,
+                                const std::function<void(const Paged&, const Paged&)>& copy) {
+    if (dst < src + src_size && src < dst + dst_size) {
+        return false;
+    }
+    // Kept between copies: this runs a hundred times in the frames that load a piece of a world.
+    static thread_local Paged out, in;
+    static thread_local std::vector<std::pair<DAddr, std::size_t>> parts;
+    const auto look = [this](Paged& view, GPUVAddr address, std::size_t size, bool note) {
+        view.pages.clear();
+        view.skew = address & 0xfff;
+        const GPUVAddr end = address + size;
+        for (GPUVAddr page = address & ~GPUVAddr{0xfff}; page < end; page += 0x1000) {
+            u8* const pointer = GetPointer(page);
+            if (pointer == nullptr) {
+                return false;
+            }
+            view.pages.push_back(pointer);
+            if (note) {
+                const auto device = GpuToCpuAddress(page);
+                if (!device) {
+                    return false;
+                }
+                const GPUVAddr from = (std::max)(page, address);
+                const DAddr at = *device + (from - page);
+                const std::size_t bytes = (std::min)(page + 0x1000, end) - from;
+                if (!parts.empty() && parts.back().first + parts.back().second == at) {
+                    parts.back().second += bytes;
+                } else {
+                    parts.emplace_back(at, bytes);
+                }
+            }
+        }
+        return true;
+    };
+    parts.clear();
+    if (!look(out, dst, dst_size, true) || !look(in, src, src_size, false)) {
+        return false;
+    }
+    FlushRegion(src, src_size, VideoCommon::CacheType::All);
+    if (!whole) { // What the GPU wrote around the copy stays
+        FlushRegion(dst, dst_size, VideoCommon::CacheType::All);
+    }
+    Nx2BackWrite();
+    for (const auto& [address, bytes] : parts) {
+        rasterizer->PrepareRegionWrite(address, bytes, VideoCommon::CacheType::All);
+    }
+    copy(out, in);
+    for (const auto& [address, bytes] : parts) {
+        rasterizer->InvalidateRegion(address, bytes, VideoCommon::CacheType::All);
+    }
+    return true;
+}
+
 void MemoryManager::WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer,
                                      std::size_t size) {
     static constexpr bool short_write = true;

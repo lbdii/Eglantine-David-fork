@@ -3311,7 +3311,11 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::BuildFromGameFiles(
     const VideoCommon::ShaderWarm::GraphicsWarmFile& file,
     const VideoCommon::ShaderWarm::GraphicsVariation& variation,
     const GraphicsPipelineCacheKey& key) {
-    static const VideoCommon::GuessMissing guess{};
+    static const VideoCommon::GuessMissing native_guess{};
+    // Of 649 programs three Switch 1 titles drew, all translated the same with these.
+    static const VideoCommon::GuessMissing maxwell_guess{
+        .texture_type = Shader::TextureType::Color2D,
+    };
     boost::container::static_vector<FileEnvironment, 5> envs;
     boost::container::static_vector<Shader::Environment*, 5> env_ptrs;
     constexpr u32 None = ~u32{0};
@@ -3331,13 +3335,13 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::BuildFromGameFiles(
         const bool has_mesh_state = slot >= 5;
         const auto record = VideoCommon::ShaderWarm::GraphicsEnvironmentRecord(
             program.code, program.stage, program.constants,
-            has_mesh_state ? std::span<const u32>{mesh} : std::span<const u32>{});
+            has_mesh_state ? std::span<const u32>{mesh} : std::span<const u32>{}, program.maxwell);
         std::istringstream in(
             std::string(reinterpret_cast<const char*>(record.data()), record.size()));
         in.exceptions(std::istream::failbit);
         auto& env = envs.emplace_back();
         env.Deserialize(in, has_mesh_state, record.size());
-        env.SetGuessMissing(&guess);
+        env.SetGuessMissing(program.maxwell ? &maxwell_guess : &native_guess);
     }
     for (auto& env : envs) {
         env_ptrs.push_back(&env);
@@ -4266,7 +4270,11 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline,
         const bool wide_async =
             native_async_env == 2 ||
             (native_async_env < 0 &&
-             Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL);
+             (Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL ||
+              // Mario Party shades its characters over the picture without a depth buffer: each new
+              // one held the game 90 to 280 ms. Not its small targets, which may be drawn once.
+              (Common::GameIds::IsMarioParty(Settings::GetCurrentProgramID()) &&
+               maxwell3d->regs.rt[0].width >= 1280)));
         const auto& regs = maxwell3d->regs;
         if (wide_async && native_async && ActiveColorTargetCount(regs) != 0 &&
             texture_cache.ColorTargetWrittenBeforeThisFrame()) {
@@ -4357,6 +4365,10 @@ bool PipelineCache::CanSkipDraw() noexcept {
                    : (draw_state.draw_element_count <= 6);
     if (is_small_draw) {
         return stale_skip && texture_cache.ColorTargetHasPriorFrameOutput();
+    }
+    if (Common::GameIds::IsMarioParty(Settings::GetCurrentProgramID()) &&
+        regs.rt[0].width >= 1280) { // See BuiltPipeline
+        return texture_cache.ColorTargetWrittenBeforeThisFrame();
     }
     // Switch 2 titles draw things they keep without depth, such as font glyphs (BuiltPipeline).
     return !Settings::CurrentProgramIsSwitch2();
@@ -5519,15 +5531,33 @@ void PipelineCache::StoreGraphicsPipeline(const GraphicsPipelineCacheKey& key,
 // It waits within translation_wait (and what is left of translation_frame_budget) for the result;
 // a pipeline not ready by then skips the draw like one whose driver compile isn't done, and a
 // later draw adopts it. Draws that can't be skipped (CanSkipDraw) translate on the GPU thread, or
-// wait for a translation already queued. Compute pipelines and Switch 1 programs, whose code is
-// read from guest memory while translating, stay on the GPU thread.
+// wait for a translation already queued. Compute pipelines of Switch 1 titles stay on the GPU
+// thread.
 bool PipelineCache::CanTranslateAsynchronously() {
     return CanSkipDraw() && CanQueueGraphicsTranslation();
 }
 
 bool PipelineCache::CanQueueGraphicsTranslation() {
-    if (!translation_workers || !maxwell3d->GetNativeMacroEngine().native_turing) {
+    if (!translation_workers) {
         return false;
+    }
+    if (!maxwell3d->GetNativeMacroEngine().native_turing) {
+        // Switch 1 programs: the environments hold a copy of the code (SetCachedSize) and Detach
+        // copies the rest. EDEN_NX2_ASYNC_MAXWELL=0 translates them on the GPU thread again, which
+        // stopped the picture for every new shader (Luigi's Mansion 2).
+        static const bool maxwell_async = [] {
+            const char* const value = std::getenv("EDEN_NX2_ASYNC_MAXWELL");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (!maxwell_async) {
+            return false;
+        }
+        for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+            if (graphics_key.unique_hashes[index] != 0 && !shader_infos[index]) {
+                return false;
+            }
+        }
+        return true;
     }
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
         if (graphics_key.unique_hashes[index] != 0 &&
@@ -5687,6 +5717,7 @@ std::optional<std::shared_future<void>> PipelineCache::QueueGraphicsTranslation(
     auto task{std::make_shared<PendingGraphicsTranslation>()};
     task->envs = std::move(environments.envs);
     task->queued_at = begin;
+    task->native_turing = maxwell3d->GetNativeMacroEngine().native_turing;
     std::shared_future<void> done{task->done.get_future().share()};
     translating_graphics.emplace(graphics_key, QueuedGraphicsTranslation{done, task});
     report.peak_queued = std::max(report.peak_queued, translating_graphics.size());
@@ -5695,7 +5726,7 @@ std::optional<std::shared_future<void>> PipelineCache::QueueGraphicsTranslation(
         PrioritizeTranslationThread();
         if (!task->claimed.exchange(true)) {
             TranslateGraphicsPipeline(key, std::move(task->envs), std::move(task->done),
-                                      task->queued_at);
+                                      task->queued_at, task->native_turing);
         }
     });
     ++report.queued;
@@ -5740,7 +5771,8 @@ void PipelineCache::FinishGraphicsTranslation(const QueuedGraphicsTranslation& q
         // Still in the queue, possibly behind hundreds of others: translate it here.
         ++report.claimed;
         TranslateGraphicsPipeline(graphics_key, std::move(queued.task->envs),
-                                  std::move(queued.task->done), queued.task->queued_at);
+                                  std::move(queued.task->done), queued.task->queued_at,
+                                  queued.task->native_turing);
     }
     // A worker that started it first finishes one translation.
     queued.done.wait();
@@ -5751,7 +5783,8 @@ void PipelineCache::FinishGraphicsTranslation(const QueuedGraphicsTranslation& q
 void PipelineCache::TranslateGraphicsPipeline(const GraphicsPipelineCacheKey& key,
                                               GraphicsEnvironmentArray envs,
                                               std::promise<void> done,
-                                              std::chrono::steady_clock::time_point queued_at) {
+                                              std::chrono::steady_clock::time_point queued_at,
+                                              bool native_turing) {
     const auto begin = std::chrono::steady_clock::now();
     std::unique_ptr<GraphicsPipeline> pipeline;
     {
@@ -5764,7 +5797,7 @@ void PipelineCache::TranslateGraphicsPipeline(const GraphicsPipelineCacheKey& ke
         }
         try {
             pipeline = CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs), nullptr, true,
-                                              true, true, true);
+                                              native_turing, true, true);
         } catch (const std::exception& exception) {
             // Shader errors are handled inside; nothing else may end the worker thread.
             LOG_ERROR(Render_Vulkan, "Graphics pipeline translation failed: {}", exception.what());

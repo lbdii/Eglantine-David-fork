@@ -46,15 +46,18 @@
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/game_art.h"
 #include "qt_common/util/zip_folder.h"
+#include "yuzu/home/console_settings.h"
 #include "yuzu/home/fork_version.h"
 #include "yuzu/home/home_menus.h"
+#include "yuzu/home/pad_notice.h"
+#include "yuzu/configuration/configure_input_player_widget.h"
 #include "common/frame_rate_modes.h"
 
 namespace {
 using Core::HID::NpadStyleIndex;
 
 QString L(const char* english, const char* french) {
-    static const bool in_french = QLocale{}.language() == QLocale::French;
+    const bool in_french = QLocale{}.language() == QLocale::French;
     return QString::fromUtf8(in_french ? french : english);
 }
 
@@ -439,8 +442,8 @@ void HomeMenus::OpenSettings() {
                                  "Plein écran, capture, son, à la manette ou au clavier."),
                      .act = [this] { OpenShortcuts(); }},
                     {.title = L("Picture", "Image"),
-                     .detail = L("Docked or handheld, FSR, full screen.",
-                                 "Mode docké ou portable, FSR, plein écran."),
+                     .detail = L("Docked or handheld, FSR. Each console has its own.",
+                                 "Mode docké ou portable, FSR. Chaque console a les siens."),
                      .act = [this] { OpenPicture(); }},
                     {.title = L("Sound", "Son"), .act = [this] { OpenSound(); }},
                     {.title = L("Console", "Console"),
@@ -464,6 +467,14 @@ void HomeMenus::OpenSettings() {
                                  "Un seul fichier avec le journal et le matériel, à envoyer en cas "
                                  "de problème."),
                      .act = [this] { MakeReport(); }},
+                    {.title = L("Look for a new version", "Chercher une nouvelle version"),
+                     .detail = QStringLiteral("%1").arg(QString::fromUtf8(ForkVersion)),
+                     .act = [this] { hooks.look_for_update(); },
+                     .off = any},
+                    {.title = L("First steps", "Personnalisation de départ"),
+                     .detail = L("Name, languages, region.", "Nom, langues, région."),
+                     .act = [this] { OpenWelcome({}); },
+                     .off = any},
                     {.title = L("About", "À propos"), .act = [this] { hooks.about(); }},
                     {.title = L("Quit", "Quitter"), .act = [this] { hooks.quit(); }},
                 };
@@ -644,6 +655,9 @@ HomeView::Row HomeMenus::FrameRateRow(bool own) {
     Row row = Choice(Settings::values.nx2_frame_rate, L("Frames a second", "Images par seconde"),
                      title == 0 ? L("Only used by the games that keep their speed with it.",
                                     "Ne sert qu'aux jeux qui gardent leur vitesse avec.")
+                     : AtLoad(title)
+                         ? L("The game keeps its speed. Counts from its next start.",
+                             "Le jeu garde sa vitesse. Compte à partir du prochain lancement.")
                                 : L("The game keeps its speed. 30 is steadier on a slow computer.",
                                     "Le jeu garde sa vitesse. 30 : plus régulier sur un PC lent."),
                      choices, own);
@@ -720,7 +734,7 @@ std::vector<HomeView::Row> HomeMenus::PictureRows(bool own) {
 
 void HomeMenus::OpenPicture() {
     view->Open({
-        .title = L("Picture", "Image"),
+        .title = L("Picture, Switch %1", "Image, Switch %1").arg(ConsoleSettings::Current()),
         .rows =
             [this] {
                 std::vector<Row> rows = PictureRows(false);
@@ -766,30 +780,30 @@ void HomeMenus::OpenSound() {
     });
 }
 
-void HomeMenus::OpenConsole() {
-    view->Open({
-        .title = L("Console", "Console"),
-        .rows =
-            [this] {
-                auto& v = Settings::values;
-                Common::UUID uuid{};
-                Service::Account::ProfileManager& profiles = system.GetProfileManager();
-                Service::Account::ProfileBase profile{};
-                QString user = L("None", "Aucun");
-                if (const auto id = profiles.GetUser(v.current_user.GetValue());
-                    id && profiles.GetProfileBase(*id, profile)) {
-                    user = QString::fromUtf8(
-                        reinterpret_cast<const char*>(profile.username.data()),
-                        static_cast<int>(qstrnlen(
-                            reinterpret_cast<const char*>(profile.username.data()),
-                            static_cast<uint>(profile.username.size()))));
-                }
-                return std::vector<Row>{
-                    {.title = L("User", "Utilisateur"),
-                     .value = user,
-                     .act = [this] { OpenUsers(); },
-                     .off = hooks.running() != 0},
-                    Choice(v.language_index, L("Language of the games", "Langue des jeux"), {},
+QString HomeMenus::UserName() const {
+    Service::Account::ProfileManager& profiles = system.GetProfileManager();
+    Service::Account::ProfileBase profile{};
+    const auto id = profiles.GetUser(Settings::values.current_user.GetValue());
+    if (!id || !profiles.GetProfileBase(*id, profile)) {
+        return L("None", "Aucun");
+    }
+    const char* const name = reinterpret_cast<const char*>(profile.username.data());
+    return QString::fromUtf8(
+        name, static_cast<int>(qstrnlen(name, static_cast<uint>(profile.username.size()))));
+}
+
+HomeView::Row HomeMenus::HomeLanguageRow() {
+    const bool french = QLocale{}.language() == QLocale::French;
+    return {.title = L("Language of the emulator", "Langue de l'émulateur"),
+            .value = french ? QStringLiteral("Français") : QStringLiteral("English"),
+            .step = [this, french](int) {
+                hooks.set_language(french ? QStringLiteral("en") : QStringLiteral("fr"));
+            }};
+}
+
+HomeView::Row HomeMenus::GameLanguageRow() {
+    auto& v = Settings::values;
+    return Choice(v.language_index, L("Language of the games", "Langue des jeux"), {},
                            {{2, QStringLiteral("Français")},
                             {1, QStringLiteral("English (US)")},
                             {12, QStringLiteral("English (UK)")},
@@ -807,15 +821,218 @@ void HomeMenus::OpenConsole() {
                             {7, QStringLiteral("한국어")},
                             {15, QStringLiteral("简体中文")},
                             {16, QStringLiteral("繁體中文")},
-                            {19, QStringLiteral("ไทย")}}),
-                    Choice(v.region_index, L("Region", "Région"), {},
+                            {19, QStringLiteral("ไทย")}});
+}
+
+HomeView::Row HomeMenus::RegionRow() {
+    auto& v = Settings::values;
+    return Choice(v.region_index, L("Region", "Région"), {},
                            {{2, L("Europe", "Europe")},
                             {1, L("United States", "États-Unis")},
                             {0, L("Japan", "Japon")},
                             {3, L("Australia", "Australie")},
                             {4, L("China", "Chine")},
                             {5, L("Korea", "Corée")},
-                            {6, L("Taiwan", "Taïwan")}}),
+                            {6, L("Taiwan", "Taïwan")}});
+}
+
+void HomeMenus::OpenWelcome(std::function<void()> done) {
+    view->Open({
+        .title = L("Welcome", "Bienvenue"),
+        .rows =
+            [this] {
+                return std::vector<Row>{
+                    {.title = L("A few choices before playing. They can be changed later in "
+                                "Settings, Console.",
+                                "Quelques choix avant de jouer. Ils se changent plus tard dans "
+                                "Réglages, Console."),
+                     .heading = true,
+                     .note = true},
+                    {.title = L("Your name", "Votre nom"),
+                     .detail = L("Seen in the games.", "Affiché dans les jeux."),
+                     .value = UserName(),
+                     .act =
+                         [this] {
+                             view->AskText(L("Your name", "Votre nom"), UserName(), 10,
+                                           [this](const QString& chosen) {
+                                               const auto id = system.GetProfileManager().GetUser(
+                                                   Settings::values.current_user.GetValue());
+                                               if (id) {
+                                                   RenameUser(*id, chosen);
+                                               }
+                                           });
+                         }},
+                    HomeLanguageRow(),
+                    GameLanguageRow(),
+                    RegionRow(),
+                    {.title = L("Start", "C'est parti"),
+                     .act = [this] { view->ClosePage(); },
+                     .main = true},
+                };
+            },
+        .closed = std::move(done),
+        .wide = true,
+    });
+}
+
+namespace {
+bool SamePad(const Common::ParamPackage& a, const Common::ParamPackage& b) {
+    return a.Get("engine", "") == b.Get("engine", "") && a.Get("port", 0) == b.Get("port", 0) &&
+           (a.Get("guid", "") == b.Get("guid", "") || a.Get("guid2", "-") == b.Get("guid", ""));
+}
+std::string PadKey(const Common::ParamPackage& pad) {
+    return pad.Get("guid", "") + ":" + pad.Get("port", "0");
+}
+} // Anonymous namespace
+
+std::vector<Common::ParamPackage> HomeMenus::Pads() const {
+    std::vector<Common::ParamPackage> pads;
+    for (const Common::ParamPackage& device : input->GetInputDevices()) {
+        if (device.Get("engine", "") == "sdl" && input->IsController(device)) {
+            pads.push_back(device);
+        }
+    }
+    // Two Joy-Con that make a pair come a third time, as the pair: that one is kept.
+    std::vector<Common::ParamPackage> pairs;
+    std::ranges::copy_if(pads, std::back_inserter(pairs),
+                         [](const auto& pad) { return pad.Has("guid2"); });
+    std::erase_if(pads, [&](const Common::ParamPackage& pad) {
+        return !pad.Has("guid2") &&
+               std::ranges::any_of(pairs, [&](const auto& pair) { return SamePad(pair, pad); });
+    });
+    return pads;
+}
+
+void HomeMenus::NoticeControllers() {
+    if (set_input) { // A button being chosen
+        return;
+    }
+    const auto pads = Pads();
+    std::set<std::string> now;
+    for (const auto& pad : pads) {
+        now.insert(PadKey(pad));
+    }
+    std::erase_if(noticed_pads, [&](const std::string& pad) { return !now.contains(pad); });
+    if (notice == nullptr) {
+        notice = new PadNotice{view};
+    }
+    constexpr int Players = 8;
+    for (const auto& pad : pads) {
+        if (!noticed_pads.insert(PadKey(pad)).second) {
+            continue;
+        }
+        int holder = -1;
+        for (int player = 0; player < Players && holder < 0; ++player) {
+            const auto* const used = Used(system.HIDCore(), player);
+            const auto devices = used->GetMappedDevices();
+            if (used->IsConnected(true) &&
+                std::ranges::any_of(devices, [&](const auto& d) { return SamePad(pad, d); })) {
+                holder = player;
+            }
+        }
+        const QString name =
+            PadNotice::DeviceName(QString::fromStdString(pad.Get("display", "")));
+        LOG_INFO(Frontend, "Controller \"{}\" ({}): player {}", pad.Get("display", ""),
+                 name.toStdString(), holder + 1);
+        notice->Show(holder, name);
+    }
+    // As the program opens, the keyboard too when the first player has only that.
+    if (!noticed_once && pads.empty()) {
+        const auto* const first = Used(system.HIDCore(), 0);
+        if (first->IsConnected(true)) {
+            notice->Show(0, L("Keyboard", "Clavier"));
+        }
+    }
+    noticed_once = true;
+}
+
+void HomeMenus::AssignControllers() {
+    if (!UISettings::values.auto_controllers.GetValue() || set_input) { // A button being chosen
+        return;
+    }
+    const auto same = SamePad;
+    const auto key = PadKey;
+    const std::vector<Common::ParamPackage> pads = Pads();
+    std::set<std::string> now;
+    for (const auto& pad : pads) {
+        now.insert(key(pad));
+    }
+    std::erase_if(seen_pads, [&](const std::string& pad) { return !now.contains(pad); });
+
+    constexpr int Players = 4;
+    enum class Held { Nothing, Keyboard, Gone, Pad };
+    const auto held = [&](int player) {
+        const auto* const used = Used(system.HIDCore(), player);
+        if (!used->IsConnected(true)) {
+            return Held::Nothing;
+        }
+        const auto devices = used->GetMappedDevices();
+        for (const auto& device : devices) {
+            const std::string engine = device.Get("engine", "");
+            if (engine == "keyboard" || engine == "mouse") {
+                continue;
+            }
+            return engine != "sdl" || std::ranges::any_of(pads, [&](const auto& pad) {
+                       return same(pad, device);
+                   })
+                       ? Held::Pad
+                       : Held::Gone;
+        }
+        return Held::Keyboard;
+    };
+    for (const auto& pad : pads) {
+        if (!seen_pads.insert(key(pad)).second) {
+            continue;
+        }
+        bool taken = false;
+        for (int player = 0; player < Players && !taken; ++player) {
+            const auto* const used = Used(system.HIDCore(), player);
+            const auto devices = used->GetMappedDevices();
+            taken = used->IsConnected(true) &&
+                    std::ranges::any_of(devices, [&](const auto& d) { return same(pad, d); });
+        }
+        for (int player = 0; player < Players && !taken; ++player) {
+            const Held has = held(player);
+            const bool free = has == Held::Nothing || has == Held::Gone ||
+                              (has == Held::Keyboard &&
+                               !(player == 0 && UISettings::values.keyboard_chosen.GetValue()));
+            if (free) {
+                LOG_INFO(Frontend, "{} goes to player {}", pad.Get("display", "?"), player + 1);
+                ApplyDevice(player, pad);
+                given.insert(player);
+                taken = true;
+                view->Reload();
+            }
+        }
+    }
+    // Those that came with a controller leave with it; the first one stays.
+    if (hooks.running() == 0) {
+        for (int player = 1; player < Players; ++player) {
+            if (given.contains(player) && held(player) == Held::Gone) {
+                Change(system.HIDCore(), player,
+                       [](const auto& all) { all[0]->Disconnect(); });
+                given.erase(player);
+                hooks.save();
+                view->Reload();
+            }
+        }
+    }
+}
+
+void HomeMenus::OpenConsole() {
+    view->Open({
+        .title = L("Console", "Console"),
+        .rows =
+            [this] {
+                const QString user = UserName();
+                return std::vector<Row>{
+                    {.title = L("User", "Utilisateur"),
+                     .value = user,
+                     .act = [this] { OpenUsers(); },
+                     .off = hooks.running() != 0},
+                    HomeLanguageRow(),
+                    GameLanguageRow(),
+                    RegionRow(),
                     Switch(UISettings::values.pause_when_in_background,
                            L("Pause in the background", "Pause en arrière-plan"),
                            L("When another window is in front.",
@@ -831,9 +1048,9 @@ void HomeMenus::OpenConsole() {
                              hooks.save();
                          },
                      .check = UISettings::values.enable_discord_presence.GetValue()},
-                    Switch(v.fullscreen_on_launch,
-                           L("Games in full screen", "Jeux en plein écran"),
-                           L("As soon as they start.", "Dès leur lancement.")),
+                    Switch(UISettings::values.check_for_updates,
+                           L("Look for new versions", "Chercher les nouvelles versions"),
+                           L("Each time the emulator starts.", "À chaque ouverture de l'émulateur.")),
                 };
             },
         .wide = true,
@@ -1404,6 +1621,10 @@ void HomeMenus::OpenControllers() {
                                     .value = on ? QStringLiteral("›") : L("Off ›", "Absent ›"),
                                     .act = [this, i] { OpenPlayer(i); }});
                 }
+                rows.push_back(Switch(UISettings::values.auto_controllers,
+                                      L("By themselves", "Toutes seules"),
+                                      L("A controller plugged in takes the next player's place.",
+                                        "Une manette branchée prend la place du joueur suivant.")));
                 rows.push_back({.title = L("Vibration", "Vibrations"), .heading = true});
                 rows.push_back(Switch(v.vibration_enabled, L("Vibration", "Vibrations"), {}));
                 rows.push_back(Level(v.hd_rumble_gain, L("Strength", "Force"),
@@ -1527,6 +1748,10 @@ void HomeMenus::OpenDevices(int player) {
                                 .act =
                                     [this, player, keyboard] {
                                         ApplyDevice(player, keyboard);
+                                        if (player == 0) {
+                                            UISettings::values.keyboard_chosen = true;
+                                            hooks.save();
+                                        }
                                         view->ClosePage();
                                     },
                                 .check = now == L("Keyboard", "Clavier")});
@@ -1538,6 +1763,9 @@ void HomeMenus::OpenDevices(int player) {
                     rows.push_back({.title = name,
                                     .act =
                                         [this, player, device] {
+                                            if (player == 0) {
+                                                UISettings::values.keyboard_chosen = false;
+                                            }
                                             ApplyDevice(player, device);
                                             view->ClosePage();
                                         },
@@ -1726,6 +1954,7 @@ void HomeMenus::StopListening() {
 void HomeMenus::OpenButtons(int player) {
     view->Open({
         .title = L("Buttons of player %1", "Touches du joueur %1").arg(player + 1),
+        .facts = {{QString{}, DeviceText(player)}},
         .rows =
             [this, player] {
                 namespace B = Settings::NativeButton;
@@ -1735,12 +1964,14 @@ void HomeMenus::OpenButtons(int player) {
                 const bool right = type != NpadStyleIndex::JoyconLeft;
                 const bool single = !left || !right;
                 std::vector<Row> rows;
-                const auto heading = [&rows](QString title) {
-                    rows.push_back({.title = std::move(title), .heading = true});
+                int half = 0;
+                const auto heading = [&](QString title) {
+                    rows.push_back({.title = std::move(title), .heading = true, .half = half});
                 };
-                const auto button = [&](int index, QString name) {
+                const auto button = [&](int index, QString name, const char* key = "",
+                                        bool plain = false) {
                     rows.push_back(
-                        {.title = name,
+                        {.title = plain ? QString{} : name,
                          .value = InputText(used->GetButtonParam(index)),
                          .act =
                              [this, player, index, name] {
@@ -1755,9 +1986,16 @@ void HomeMenus::OpenButtons(int player) {
                                             });
                                             hooks.save();
                                         });
-                             }});
+                             },
+                         .half = half,
+                         .key = QString::fromLatin1(key),
+                         .mark = index});
                 };
+                constexpr int Sticks = 1000; // Marks of the picture
+                const QString stick_key = QStringLiteral("stick ");
                 const auto stick = [&](int index, QString name) {
+                    const QString key =
+                        stick_key + QLatin1Char{index == Settings::NativeAnalog::LStick ? 'L' : 'R'};
                     const Common::ParamPackage now = used->GetStickParam(index);
                     const bool keys = now.Get("engine", "") == "analog_from_button";
                     if (!keys) {
@@ -1779,7 +2017,10 @@ void HomeMenus::OpenButtons(int player) {
                                                        });
                                                 hooks.save();
                                             });
-                                 }});
+                                 },
+                             .half = half,
+                             .key = key,
+                             .mark = Sticks + index});
                         return;
                     }
                     for (const auto& [side, side_name] :
@@ -1807,48 +2048,73 @@ void HomeMenus::OpenButtons(int player) {
                                                        });
                                                 hooks.save();
                                             });
-                                 }});
+                                 },
+                             .half = half,
+                             .key = key,
+                             .mark = Sticks + index});
                     }
                 };
-                if (right) {
-                    heading(L("Right side", "Côté droit"));
-                    button(B::A, QStringLiteral("A"));
-                    button(B::B, QStringLiteral("B"));
-                    button(B::X, QStringLiteral("X"));
-                    button(B::Y, QStringLiteral("Y"));
-                    stick(Settings::NativeAnalog::RStick, L("Right stick", "Stick droit"));
-                    button(B::RStick, L("Right stick pressed", "Appui sur le stick droit"));
-                    button(B::R, QStringLiteral("R"));
-                    button(B::ZR, QStringLiteral("ZR"));
-                    button(B::Plus, QStringLiteral("+"));
-                    button(B::Home, QStringLiteral("Home"));
-                }
                 if (left) {
+                    half = 0;
                     heading(L("Left side", "Côté gauche"));
-                    button(B::DUp, L("Up", "Haut"));
-                    button(B::DDown, L("Down", "Bas"));
-                    button(B::DLeft, L("Left", "Gauche"));
-                    button(B::DRight, L("Right", "Droite"));
+                    button(B::ZL, QStringLiteral("ZL"), "ZL", true);
+                    button(B::L, QStringLiteral("L"), "L", true);
+                    button(B::Minus, QStringLiteral("-"), "-", true);
                     stick(Settings::NativeAnalog::LStick, L("Left stick", "Stick gauche"));
-                    button(B::LStick, L("Left stick pressed", "Appui sur le stick gauche"));
-                    button(B::L, QStringLiteral("L"));
-                    button(B::ZL, QStringLiteral("ZL"));
-                    button(B::Minus, QStringLiteral("-"));
-                    button(B::Screenshot, L("Capture", "Capture"));
+                    button(B::LStick, L("Pressed", "Appui"), "press L");
+                    button(B::DUp, L("Up", "Haut"), "up");
+                    button(B::DDown, L("Down", "Bas"), "down");
+                    button(B::DLeft, L("Left", "Gauche"), "left");
+                    button(B::DRight, L("Right", "Droite"), "right");
+                    button(B::Screenshot, L("Capture", "Capture"), "capture");
+                }
+                if (right) {
+                    half = 1;
+                    heading(L("Right side", "Côté droit"));
+                    button(B::ZR, QStringLiteral("ZR"), "ZR", true);
+                    button(B::R, QStringLiteral("R"), "R", true);
+                    button(B::Plus, QStringLiteral("+"), "+", true);
+                    button(B::A, QStringLiteral("A"), "A", true);
+                    button(B::B, QStringLiteral("B"), "B", true);
+                    button(B::X, QStringLiteral("X"), "X", true);
+                    button(B::Y, QStringLiteral("Y"), "Y", true);
+                    stick(Settings::NativeAnalog::RStick, L("Right stick", "Stick droit"));
+                    button(B::RStick, L("Pressed", "Appui"), "press R");
+                    button(B::Home, QStringLiteral("Home"), "home");
                 }
                 if (single || type == NpadStyleIndex::JoyconDual) {
-                    heading(QStringLiteral("SL / SR"));
                     if (left) {
-                        button(B::SLLeft, L("SL, left", "SL gauche"));
-                        button(B::SRLeft, L("SR, left", "SR gauche"));
+                        half = 0;
+                        button(B::SLLeft, L("Left Joy-Con", "Joy-Con gauche"), "SL");
+                        button(B::SRLeft, L("Left Joy-Con", "Joy-Con gauche"), "SR");
                     }
                     if (right) {
-                        button(B::SLRight, L("SL, right", "SL droit"));
-                        button(B::SRRight, L("SR, right", "SR droit"));
+                        half = 1;
+                        button(B::SLRight, L("Right Joy-Con", "Joy-Con droit"), "SL");
+                        button(B::SRRight, L("Right Joy-Con", "Joy-Con droit"), "SR");
                     }
                 }
                 return rows;
             },
+        .closed = [this] { pad_picture.reset(); },
         .wide = true,
+        .picture =
+            [this, player, shown = -2](QPainter& p, const QRectF& area, int mark) mutable {
+                if (!pad_picture) {
+                    pad_picture = std::make_unique<PlayerControlPreview>(nullptr);
+                    pad_picture->SetController(Used(system.HIDCore(), player));
+                    shown = -2;
+                }
+                if (mark != shown) { // The chosen one blinks
+                    shown = mark;
+                    pad_picture->EndMapping();
+                    if (mark >= 1000) {
+                        pad_picture->BeginMappingAnalog(static_cast<std::size_t>(mark - 1000));
+                    } else if (mark >= 0) {
+                        pad_picture->BeginMappingButton(static_cast<std::size_t>(mark));
+                    }
+                }
+                pad_picture->Draw(p, area, 6.0);
+            },
     });
 }

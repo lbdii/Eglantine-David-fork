@@ -89,6 +89,17 @@ struct TrinityPack {
 std::vector<TrinityPack> ListTrinityPacks(std::span<const u8> descriptor,
                                           std::span<const u8> index);
 
+/// A shader file (.g1s) of Koei Tecmo's archives (Pokémon Pokopia): root.rdb and the like name the
+/// files, .rdx the .fdata each one is in.
+struct KoeiFile {
+    u32 archive{}; ///< Its .fdata: 0x<8 hexadecimal digits>.fdata
+    u32 name{};
+    u64 offset{};
+    u64 size{};
+};
+/// Throws ArchiveError.
+std::vector<KoeiFile> ListKoeiShaders(std::span<const u8> rdb, std::span<const u8> rdx);
+
 /// What the precache builder does with a RomFS file.
 enum class GameFileKind : u8 {
     Other,            ///< Not read

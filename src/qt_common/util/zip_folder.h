@@ -10,4 +10,7 @@ namespace QtCommon::Compress {
 /// All of `folder` into a new zip `file`; for those who don't need the library's headers.
 bool ZipFolder(const QString& file, const QString& folder);
 
+/// The other way: true when everything came out.
+bool UnzipFolder(const QString& file, const QString& folder);
+
 } // namespace QtCommon::Compress

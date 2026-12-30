@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <bit>
@@ -35,12 +36,17 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
+#include "common/lz4_compression.h"
+#include "core/file_sys/card_image.h"
+#include "core/file_sys/submission_package.h"
+#include "core/loader/nso.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 #include "core/file_sys/nup_container.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/loader/loader.h"
+#include "video_core/shader_warm/maxwell_programs.h"
 #include "video_core/shader_warm/shader_archives.h"
 #include "video_core/nvn/shader/nvn_program_map.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
@@ -76,6 +82,7 @@ fs::path StateDir(u64 title_id) {
 struct ArchiveFile {
     std::string path; ///< Inside the RomFS, '/' separated (the archive identity)
     FileSys::VirtualFile file;
+    bool spare{}; ///< GraphicsCollector::KeepCommon
 };
 
 /// Appends every file under `dir` to `out`, recursively, with its '/' separated path.
@@ -91,8 +98,8 @@ void ListFiles(const FileSys::VirtualDir& dir, const std::string& prefix,
 
 /// Bezel Engine archives (*.bea; Super Mario Party Jamboree): "SCNE", the number of assets at 0x20,
 /// the offset of the table of their offsets at 0x30. An asset is "ASST", then from 0x10 its
-/// compression (0: none, else zstd), alignment, packed size, size, 4 bytes, and the offsets of its
-/// data and of its name (length, then characters).
+/// compression (0: none, else zstd), alignment, packed size, size, kind ("_VFX2SH"), a hash, and
+/// the offsets of its data and of its name (length, then characters).
 struct BezelAsset {
     std::string name;
     u64 offset{};
@@ -120,11 +127,13 @@ std::vector<BezelAsset> ListBezelAssets(const FileSys::VirtualFile& file) {
             u32 magic, next;
             u64 block;
             u16 compression, alignment;
-            u32 packed, size, pad;
+            u32 packed, size;
+            std::array<char, 12> kind;
+            std::array<u8, 16> hash;
             u64 data, name;
         } entry{};
 #pragma pack(pop)
-        static_assert(sizeof(entry) == 0x30);
+        static_assert(sizeof(entry) == 0x48);
         if (at >= size || file->ReadObject(&entry, at) != sizeof(entry) ||
             entry.magic != 0x54535341U || // "ASST"
             entry.data > size || entry.packed > size - entry.data || entry.name >= size) {
@@ -210,7 +219,38 @@ struct GameFiles {
     std::unique_ptr<FileSys::NupContainer> nup;
     std::unique_ptr<Loader::AppLoader> loader;
     std::vector<FileSys::VirtualDir> romfs;
+    FileSys::VirtualDir exefs;
 };
+
+/// The segments of a program (NSO), unpacked, one after another. Empty when it isn't one.
+std::vector<u8> ReadProgramSegments(const FileSys::VirtualFile& file) {
+    Loader::NSOHeader header{};
+    std::vector<u8> result;
+    if (file == nullptr || file->ReadObject(&header) != sizeof(header) ||
+        header.magic != Common::MakeMagic('N', 'S', 'O', '0') || header.IsZBICCompressed()) {
+        return result;
+    }
+    for (size_t i = 0; i < header.segments.size(); ++i) {
+        const size_t size = header.segments[i].size;
+        if (size > (512ULL << 20)) {
+            return {};
+        }
+        // Programs are aligned in memory.
+        const size_t at = (result.size() + 0xFFF) & ~size_t{0xFFF};
+        result.resize(at + size);
+        if (header.IsSegmentCompressed(i)) {
+            const auto packed =
+                file->ReadBytes(header.segments_compressed_size[i], header.segments[i].offset);
+            if (Common::Compression::DecompressDataLZ4(result.data() + at, size, packed.data(),
+                                                       packed.size()) != static_cast<int>(size)) {
+                return {};
+            }
+        } else {
+            file->Read(result.data() + at, size, header.segments[i].offset);
+        }
+    }
+    return result;
+}
 
 /// Opens the game file and collects its RomFS trees into `game`. Returns the error text when the
 /// file cannot be opened or has no RomFS.
@@ -248,6 +288,19 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
             }
         }
         const auto& all = game.nup->GetPackages();
+        // The newest of each add-on: Switch 2 editions keep their files there.
+        std::map<u64, size_t> addons;
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (all[i].kind == FileSys::NupContainer::PackageKind::Addon) {
+                const auto [it, first] = addons.emplace(all[i].title_id, i);
+                if (!first && all[i].version > all[it->second].version) {
+                    it->second = i;
+                }
+            }
+        }
+        for (const auto& [title, package] : addons) {
+            packages.push_back(package);
+        }
         for (size_t i = 0; i < all.size() && i < 64; ++i) {
             LOG_INFO(Render_Vulkan, "Shader precache build: package {}: {:016x} v{}, {}{}{}", i,
                      all[i].title_id, all[i].version,
@@ -265,6 +318,9 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
             }
             if (auto dir = game.nup->GetRomFSDir(package)) {
                 game.romfs.push_back(std::move(dir));
+            } else if (auto whole = game.nup->GetPackageDir(package)) {
+                LOG_INFO(Render_Vulkan, "Shader precache build: package {} without a RomFS", package);
+                game.romfs.push_back(std::move(whole));
             }
         }
     } else {
@@ -282,6 +338,15 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
         if (auto dir = FileSys::ExtractRomFS(romfs)) {
             game.romfs.push_back(std::move(dir));
         }
+        // The program itself: some games keep their shaders there.
+        const std::string extension = Common::FS::PathToUTF8String(game_path.extension());
+        if (extension == ".xci") {
+            if (const auto package = FileSys::XCI{file}.GetSecurePartitionNSP()) {
+                game.exefs = package->GetExeFS();
+            }
+        } else if (extension == ".nsp") {
+            game.exefs = FileSys::NSP{file}.GetExeFS();
+        }
     }
     if (game.romfs.empty()) {
         return "The game has no RomFS";
@@ -295,8 +360,11 @@ public:
     static constexpr u32 None = ~u32{0};
     using Variation = GraphicsVariation;
 
-    void BeginArchive() {
+    /// `spare`: an archive with every variant an engine can build, see KeepCommon.
+    void BeginArchive(bool spare_ = false) {
         EndArchive();
+        spare = spare_;
+        ++archive;
     }
 
     void Add(const ShaderRecord& record, u128 identity) {
@@ -309,6 +377,10 @@ public:
             return;
         }
         ++records[slot];
+        if (bytes > MostBytes) {
+            ++failed["over the size kept"];
+            return;
+        }
         const auto [it, inserted] =
             known.try_emplace(identity[0] ^ (identity[1] * 0x9E3779B97F4A7C15ULL), None);
         if (inserted) {
@@ -329,6 +401,7 @@ public:
                 ++failed[*error];
             } else {
                 it->second = static_cast<u32>(programs.size());
+                bytes += lowered.code.size();
                 const u64 hash = StageHash(lowered.code);
                 // EDEN_NX2_WARM_SAMPLES=<n>: every n-th program as the game file has it.
                 static const u64 every = [] {
@@ -354,28 +427,55 @@ public:
                 // Shader::Stage: vertex to fragment as they are, task 7, mesh 8.
                 const u32 stage = static_cast<u32>(slot) + (slot >= 5 ? 2 : 0);
                 programs.push_back({stage, hash, std::move(lowered.code),
-                                    CompilerConstants(record.code, record.control), mesh_state});
+                                    CompilerConstants(record.code, record.control), false,
+                                    mesh_state});
                 ++unique[slot];
             }
         }
-        if (record.group == ShaderRecord::NoGroup) {
+        Place(record.group, slot, it->second);
+    }
+
+    /// A program of a Switch 1 title.
+    void Add(MaxwellRecord&& record) {
+        ++records[record.slot];
+        const auto [it, inserted] = known.try_emplace(record.hash, None);
+        if (inserted) {
+            it->second = static_cast<u32>(programs.size());
+            programs.push_back({record.slot, record.hash, std::move(record.code),
+                                std::move(record.constants), true, {}});
+            ++unique[record.slot];
+        }
+        Place(record.group, record.slot, it->second);
+    }
+
+    /// Notes which programs go together, from their order.
+    void Place(u32 record_group, size_t slot, u32 program) {
+        if (program != None) {
+            uses.resize(programs.size());
+            Use& use = uses[program];
+            if (use.archive != archive) {
+                use.archive = archive;
+                use.archives += spare ? 1 : CommonArchives;
+            }
+        }
+        if (record_group == ShaderRecord::NoGroup) {
             ++loose;
             // The order tells what goes together: see PlanGraphics.
             if (slot == 0 || slot == 4) {
                 Close();
                 group = None;
-                if (it->second != None) {
-                    loose_order.push_back(it->second);
+                if (program != None) {
+                    loose_order.push_back(program);
                 }
             }
             return;
         }
-        if (record.group != group) {
+        if (record_group != group) {
             Close();
-            group = record.group;
+            group = record_group;
         }
-        current[slot] = it->second;
-        broken |= it->second == None;
+        current[slot] = program;
+        broken |= program == None;
     }
 
     void EndArchive() {
@@ -384,6 +484,49 @@ public:
         if (!loose_order.empty() && loose_order.back() != None) {
             loose_order.push_back(None);
         }
+    }
+
+    /// Leaves out the programs only a few spare archives have. Of the 220 programs a long game of
+    /// Pokopia used and its files hold, the 5 116 kept have 206; the 35 594 left out had 14, and
+    /// took half an hour of the preparation.
+    void KeepCommon() {
+        EndArchive();
+        std::vector<u32> place(programs.size(), None);
+        std::vector<Program> kept;
+        for (size_t i = 0; i < programs.size(); ++i) {
+            if (uses[i].archives >= CommonArchives) {
+                place[i] = static_cast<u32>(kept.size());
+                kept.push_back(std::move(programs[i]));
+            }
+        }
+        if (kept.size() == programs.size()) {
+            programs = std::move(kept);
+            return;
+        }
+        LOG_INFO(Render_Vulkan, "Shader precache build: {} of {} graphics programs kept, the others "
+                 "are variants of the engine seen in one or two files",
+                 kept.size(), programs.size());
+        programs = std::move(kept);
+        std::erase_if(variations, [&](Variation& variation) {
+            for (u32& program : variation) {
+                if (program != None && (program = place[program]) == None) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        // The vertex program a group of fragment ones follows may be gone, and all of a group.
+        std::vector<u32> order;
+        for (const u32 program : loose_order) {
+            if (program == None) {
+                if (!order.empty() && order.back() != None) {
+                    order.push_back(None);
+                }
+            } else if (place[program] != None) {
+                order.push_back(place[program]);
+            }
+        }
+        loose_order = std::move(order);
     }
 
     size_t Programs() const {
@@ -406,7 +549,7 @@ public:
         put(static_cast<u32>(programs.size()));
         put(static_cast<u32>(variations.size()));
         for (const auto& program : programs) {
-            put(program.stage);
+            put(program.stage | (program.maxwell ? MaxwellProgram : 0));
             put(program.hash);
             put(static_cast<u32>(program.code.size()));
             raw.insert(raw.end(), program.code.begin(), program.code.end());
@@ -490,7 +633,17 @@ private:
     std::vector<Variation> variations;
     std::set<Variation> distinct;
     std::vector<u32> loose_order; ///< GraphicsWarmFile::loose
+    static constexpr u32 CommonArchives = 3;
+    struct Use {
+        u32 archives{}; ///< That have it; at once enough for one that isn't spare
+        u32 archive{};  ///< The last of them
+    };
+    std::vector<Use> uses; ///< Of `programs`
+    u32 archive{};
+    bool spare{};
     std::map<std::string, size_t> failed;
+    static constexpr u64 MostBytes = 1536ULL << 20; ///< The file is read whole at each start
+    u64 bytes{};
     std::array<size_t, 7> records{}, unique{};
     size_t loose{}, seen{}, left_out{};
     u32 group{None};
@@ -738,6 +891,8 @@ std::optional<GraphicsWarmFile> ReadGraphicsWarmFile(const fs::path& path) {
         GraphicsWarmFile::Program program;
         u32 code_size;
         get(program.stage);
+        program.maxwell = (program.stage & MaxwellProgram) != 0;
+        program.stage &= ~MaxwellProgram;
         get(program.hash);
         get(code_size);
         if (!valid || raw.size() - at < code_size || code_size < 88 || program.stage > 8) {
@@ -855,20 +1010,63 @@ std::vector<PlannedSet> PlanGraphics(const GraphicsWarmFile& file, PrecompileMod
     // Programs stored on their own: a vertex program, then the fragment ones drawn with it (the
     // file repeats the vertex program before each group). Of Mario Kart World's pipelines the
     // stated sets hold 838 of 1038; these add 153, of the 155 whose programs are in the files.
+    // Luigi's Mansion 2 stores them the other way round (108 of its 115 pipelines, 83 without), so
+    // each archive is read in the direction where the inputs fit the outputs; Pokopia has two
+    // vertex programs in front of the fragment ones (109 of 449 instead of 73).
+    constexpr size_t MostVertices = 3;
     std::set<std::pair<u32, u32>> pairs;
-    u32 vertex = NoProgram;
+    std::vector<GenericMask> generics(file.programs.size());
     for (const u32 program : file.loose) {
-        if (program == NoProgram || file.programs[program].stage == 0) {
-            vertex = program;
-        } else if (vertex != NoProgram && file.programs[program].stage == 4 &&
-                   pairs.emplace(vertex, program).second) {
-            const auto outputs = Generics(file.programs[vertex]);
-            const auto inputs = Generics(file.programs[program]);
-            if ((inputs[0] & ~outputs[0]) == 0 && (inputs[1] & ~outputs[1]) == 0) {
-                variations.push_back(
-                    {vertex, NoProgram, NoProgram, NoProgram, program, NoProgram, NoProgram});
+        if (program != NoProgram) {
+            generics[program] = Generics(file.programs[program]);
+        }
+    }
+    const auto pair_up = [&](auto begin, auto end) {
+        std::pair<size_t, std::vector<std::pair<u32, u32>>> result{};
+        std::vector<u32> run;
+        bool after_vertex = false;
+        for (auto it = begin; it != end; ++it) {
+            const u32 stage = file.programs[*it].stage;
+            if (stage == 0) {
+                if (!after_vertex) {
+                    run.clear();
+                }
+                run.push_back(*it);
+                if (run.size() > MostVertices) {
+                    run.erase(run.begin());
+                }
+            } else if (stage == 4 && !run.empty()) {
+                const auto& inputs = generics[*it];
+                bool fits = false;
+                for (const u32 vertex : run) {
+                    const auto& outputs = generics[vertex];
+                    if ((inputs[0] & ~outputs[0]) == 0 && (inputs[1] & ~outputs[1]) == 0) {
+                        result.second.emplace_back(vertex, *it);
+                        fits = true;
+                    }
+                }
+                result.first += fits ? 0 : 1;
+            }
+            after_vertex = stage == 0;
+        }
+        return result;
+    };
+    for (auto begin = file.loose.begin(); begin != file.loose.end();) {
+        const auto end = std::find(begin, file.loose.end(), NoProgram);
+        auto found = pair_up(begin, end);
+        if (found.first != 0) {
+            auto other = pair_up(std::make_reverse_iterator(end), std::make_reverse_iterator(begin));
+            if (other.first < found.first) {
+                found = std::move(other);
             }
         }
+        for (const auto& pair : found.second) {
+            if (pairs.insert(pair).second) {
+                variations.push_back({pair.first, NoProgram, NoProgram, NoProgram, pair.second,
+                                      NoProgram, NoProgram});
+            }
+        }
+        begin = end == file.loose.end() ? end : end + 1;
     }
     if (mode == PrecompileMode::All) {
         std::vector<bool> any(file.programs.size());
@@ -1334,6 +1532,9 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         return fail("Stopped");
     }
 
+    // The programs of the first Switch are Maxwell's.
+    const bool first_switch = game.nup == nullptr && (title_id >> 56) == 0x01;
+
     // Archive list, in the offline pipeline's order: every shader archive of each package, then
     // each package's effects, sorted by path inside a package (see ClassifyGameFile).
     std::vector<ArchiveFile> archives;
@@ -1375,6 +1576,49 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
                 LOG_WARNING(Render_Vulkan, "Shader precache: arc/data.trpfs: {}", e.what());
             }
         }
+        for (const auto& file : files) { // Koei Tecmo's archives
+            if (!file.path.ends_with(".rdb")) {
+                continue;
+            }
+            const auto rdx = find(file.path.substr(0, file.path.size() - 1) + "x");
+            if (rdx == nullptr) {
+                continue;
+            }
+            const std::string folder = file.path.substr(0, file.path.rfind('/') + 1);
+            try {
+                const auto shaders =
+                    ListKoeiShaders(file.file->ReadAllBytes(), rdx->ReadAllBytes());
+                std::map<u32, FileSys::VirtualFile> packs;
+                size_t used = 0;
+                for (const auto& shader : shaders) {
+                    auto& pack = packs[shader.archive];
+                    const std::string name = fmt::format("0x{:08x}.fdata", shader.archive);
+                    if (pack == nullptr) {
+                        const auto it = std::ranges::find_if(files, [&](const ArchiveFile& f) {
+                            return f.path.starts_with(folder) && f.path.ends_with("/" + name);
+                        });
+                        if (it == files.end()) {
+                            continue;
+                        }
+                        pack = it->file;
+                    }
+                    if (shader.offset < pack->GetSize() &&
+                        shader.size <= pack->GetSize() - shader.offset) {
+                        ++used;
+                        archives.push_back(
+                            {fmt::format("{}{}/{:08x}.g1s", folder, name, shader.name),
+                             std::make_shared<FileSys::OffsetVfsFile>(
+                                 pack, static_cast<size_t>(shader.size),
+                                 static_cast<size_t>(shader.offset)),
+                             file.path.ends_with("/system.rdb")});
+                    }
+                }
+                LOG_INFO(Render_Vulkan, "Shader precache build: {}: {} of {} shader files",
+                         file.path, used, shaders.size());
+            } catch (const ArchiveError& e) {
+                LOG_WARNING(Render_Vulkan, "Shader precache: {}: {}", file.path, e.what());
+            }
+        }
         AddBezelArchives(files, archives, stop);
         for (auto& file : files) {
             switch (ClassifyGameFile(file.path)) {
@@ -1394,6 +1638,19 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         effects.insert(effects.end(), package_effects.begin(), package_effects.end());
     }
     archives.insert(archives.end(), effects.begin(), effects.end());
+    if (first_switch) {
+        archives.clear();
+        for (const auto& romfs : game.romfs) {
+            std::vector<ArchiveFile> files;
+            ListFiles(romfs, "", files);
+            std::erase_if(files, [](const ArchiveFile& file) {
+                return !MayHoldMaxwellPrograms(file.path) || file.file->GetSize() < 256 ||
+                       file.file->GetSize() > (1ULL << 30);
+            });
+            std::ranges::sort(files, {}, &ArchiveFile::path);
+            archives.insert(archives.end(), files.begin(), files.end());
+        }
+    }
     // An update brings whole files: those of the packages before it with the same path are never
     // read by the game. With both, Ocarina of Time had 54766 sets to build instead of 28092.
     {
@@ -1510,6 +1767,71 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         }
     };
 
+    if (first_switch) {
+        // Any file can hold programs, and there are tens of thousands: read one after another,
+        // unpacked and searched on several threads, their programs kept in the files' order.
+        if (game.exefs != nullptr) {
+            const auto programs = FindMaxwellPrograms(
+                ReadProgramSegments(game.exefs->GetFile("main")), &dictionaries, stop);
+            LOG_INFO(Render_Vulkan, "Shader precache build: {} in the program itself",
+                     programs.size());
+            graphics.BeginArchive();
+            for (auto record : programs) {
+                graphics.Add(std::move(record));
+            }
+        }
+        std::map<std::string, size_t> found_in; // By extension
+        std::deque<std::pair<u64, std::future<std::vector<MaxwellRecord>>>> searches;
+        u64 waiting = 0;
+        size_t searched = 0;
+        const size_t most = std::clamp<size_t>(std::thread::hardware_concurrency(), 4, 16);
+        const auto take = [&] {
+            auto records = searches.front().second.get();
+            bytes_done += searches.front().first;
+            waiting -= searches.front().first;
+            searches.pop_front();
+            graphics.BeginArchive();
+            for (auto& record : records) {
+                graphics.Add(std::move(record));
+            }
+            const std::string& path = archives[searched].path;
+            if (!records.empty()) {
+                const auto dot = path.find('.', path.rfind('/') + 1);
+                found_in[dot == std::string::npos ? path : path.substr(dot)] += records.size();
+            }
+            report(StageExtracting, ++searched, archives.size());
+        };
+        for (const auto& archive : archives) {
+            const u64 size = archive.file->GetSize();
+            while (!searches.empty() &&
+                   (searches.size() >= most || waiting + size > (512ULL << 20))) {
+                take();
+            }
+            if (stop.stop_requested()) {
+                break;
+            }
+            waiting += size;
+            searches.emplace_back(
+                size, std::async(std::launch::async, [data = archive.file->ReadAllBytes(),
+                                                      &dictionaries, stop]() mutable {
+                    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+                    return FindMaxwellPrograms(std::move(data), &dictionaries, stop);
+                }));
+        }
+        while (!searches.empty()) {
+            take();
+        }
+        if (stop.stop_requested()) {
+            converter.reset();
+            return fail("Stopped");
+        }
+        std::string where;
+        for (const auto& [extension, count] : found_in) {
+            where += fmt::format(" {} in \"{}\",", count, extension);
+        }
+        LOG_INFO(Render_Vulkan, "Shader precache build: programs found:{}", where);
+        archives.clear();
+    }
     for (size_t archive_index = 0; archive_index < archives.size(); ++archive_index) {
         if (stop.stop_requested()) {
             converter.reset();
@@ -1572,7 +1894,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             }
             LOG_DEBUG(Render_Vulkan, "Shader precache: {}: {}", archive.path, error);
         };
-        graphics.BeginArchive();
+        graphics.BeginArchive(archive.spare);
         try {
             WalkArchive(data, name, &dictionaries, on_record, on_member_error, stop);
         } catch (const ArchiveError& e) {
@@ -1611,6 +1933,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     if (ec) {
         return fail("Cannot replace " + Common::FS::PathToUTF8String(compute_path));
     }
+    graphics.KeepCommon();
     if (!graphics.Write(output_dir / "warm-graphics.bin")) {
         LOG_WARNING(Render_Vulkan, "Shader precache: the graphics programs could not be written");
     }

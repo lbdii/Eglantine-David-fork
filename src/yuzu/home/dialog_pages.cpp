@@ -54,7 +54,7 @@ namespace {
 using Row = HomeView::Row;
 
 QString L(const char* english, const char* french) {
-    static const bool in_french = QLocale{}.language() == QLocale::French;
+    const bool in_french = QLocale{}.language() == QLocale::French;
     return QString::fromUtf8(in_french ? french : english);
 }
 
@@ -698,7 +698,14 @@ private:
 
     void Progress(QProgressDialog* dialog) {
         auto* const timer = new QTimer{dialog};
-        const auto show = [view = view, dialog] {
+        auto show = [view = view, dialog, timer, seen = false]() mutable {
+            // Closed, but not deleted until later or never: it stayed on the screen (10 %).
+            if (seen && !dialog->isVisible()) {
+                timer->stop();
+                view->SetMessage({});
+                return;
+            }
+            seen = seen || dialog->isVisible();
             const int from = dialog->minimum(), to = std::max(dialog->maximum(), from + 1);
             const QString text =
                 QStringLiteral("%1\n%2 %")
@@ -708,7 +715,10 @@ private:
         };
         connect(timer, &QTimer::timeout, dialog, show);
         connect(dialog, &QObject::destroyed, view, [view = view] { view->SetMessage({}); });
-        connect(dialog, &QProgressDialog::finished, view, [view = view] { view->SetMessage({}); });
+        connect(dialog, &QProgressDialog::finished, timer, [view = view, timer] {
+            timer->stop();
+            view->SetMessage({});
+        });
         timer->start(120);
         show();
     }

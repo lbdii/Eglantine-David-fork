@@ -41,7 +41,7 @@ T Get(std::span<const u8> data, size_t offset) {
 
 /// The GenericEnvironment::Serialize header: six u64 counts and seven u32 fields.
 void PutEnvHeader(std::vector<u8>& out, u64 code_size, u64 cbuf_count, u32 local_memory,
-                  u32 texture_bound, u32 start_address, u32 stage) {
+                  u32 texture_bound, u32 start_address, u32 stage, u32 lowest = 0) {
     Put<u64>(out, code_size);
     Put<u64>(out, 0); // texture types
     Put<u64>(out, 0); // texture pixel formats
@@ -51,8 +51,8 @@ void PutEnvHeader(std::vector<u8>& out, u64 code_size, u64 cbuf_count, u32 local
     Put<u32>(out, local_memory);
     Put<u32>(out, texture_bound);
     Put<u32>(out, start_address);
-    Put<u32>(out, 0);                                  // read lowest
-    Put<u32>(out, static_cast<u32>(code_size - 8));    // read highest
+    Put<u32>(out, lowest);                                   // read lowest
+    Put<u32>(out, static_cast<u32>(lowest + code_size - 8)); // read highest
     Put<u32>(out, 1);                                  // viewport transform state
     Put<u32>(out, stage);
 }
@@ -219,7 +219,7 @@ std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& c
 
 std::vector<u8> GraphicsEnvironmentRecord(std::span<const u8> code, u32 stage,
                                           std::span<const u8> constants,
-                                          std::span<const u32> mesh) {
+                                          std::span<const u32> mesh, bool maxwell) {
     constexpr u32 FragmentStage = 4;
     constexpr u32 GeometryStage = 3;
     // The shader program header: its low and high local memory sizes are the low 24 bits of words
@@ -228,7 +228,15 @@ std::vector<u8> GraphicsEnvironmentRecord(std::span<const u8> code, u32 stage,
                              (Get<u32>(code, 12) & 0xffffff);
     std::vector<u8> out;
     out.reserve(EnvHeaderSize + code.size() + 112);
-    PutEnvHeader(out, code.size(), constants.size() / 4, local_memory, stage == FragmentStage ? 2 : 0, 0, stage);
+    if (maxwell) {
+        // The code itself, not laid out again: its address counts, as every fourth word, at a
+        // multiple of 32 bytes, schedules the others. NVN keeps texture handles in buffer 2.
+        constexpr u32 Start = 0x30;
+        PutEnvHeader(out, code.size(), constants.size() / 4, local_memory, 2, Start, stage, Start);
+    } else {
+        PutEnvHeader(out, code.size(), constants.size() / 4, local_memory,
+                     stage == FragmentStage ? 2 : 0, 0, stage);
+    }
     PutBytes(out, code);
     PutConstants(out, constants);
     PutBytes(out, code.first(ComputeHeaderWords * sizeof(u64)));

@@ -24,12 +24,14 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "common/nx2_try.h"
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/httplib.h"
 #include "common/logging.h"
 #include "common/scm_rev.h"
 #include "common/frame_rate_modes.h"
+#include "core/hle/kernel/k_process.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/memory.h"
@@ -759,6 +761,9 @@ void Server::BridgeLoop() {
                         }
                     }
                     out = {{"off", off_list}};
+                } else if (tool == "nx2_try") {
+                    Common::Nx2Try::g_off = args.value("mask", 0U); // Common::Nx2Try::Shortcut
+                    out = {{"mask", Common::Nx2Try::g_off.load()}};
                 } else if (tool == "nx2_sample") {
 #ifdef _WIN32
                     Common::Windows::SampleThreadFor(args.value("thread", std::string{"GPUBack"}),
@@ -790,7 +795,20 @@ void Server::BridgeLoop() {
                     };
                     const auto game = utf8(args.at("game").get<std::string>());
                     size_t done = 0;
-                    if (args.contains("read")) {
+                    if (args.contains("build")) { // {"title": hex, "build": folder}: the precache
+                        const auto built = Warm::BuildWarmFilesWith(
+                            system, game,
+                            std::stoull(args.at("title").get<std::string>(), nullptr, 16),
+                            Warm::BuildOptions{utf8(args.at("build").get<std::string>()),
+                                               args.value("threads", size_t{2})},
+                            {}, {});
+                        out = {{"ok", built.ok},
+                               {"error", built.error},
+                               {"archives", built.archives},
+                               {"compute", built.compute_programs},
+                               {"graphics", built.graphics_programs},
+                               {"sets", built.graphics_sets}};
+                    } else if (args.contains("read")) {
                         for (const auto& part : args["read"]) {
                             const auto bytes = Warm::ReadGameFile(
                                 system, game, part.value("tree", 0U), part.at("path").get<std::string>(),
@@ -808,7 +826,9 @@ void Server::BridgeLoop() {
                             ++done;
                         }
                     }
-                    out = {{"done", done}};
+                    if (!args.contains("build")) {
+                        out = {{"done", done}};
+                    }
                 } else if (tool == "nx2_capture") {
                     // {"dir": path}: one whole frame, its passes and dispatches (manifest.jsonl).
                     static u64 id = 1000;
@@ -817,6 +837,12 @@ void Server::BridgeLoop() {
                     VideoCore::Nx2Debug::g_capture_frames = args.value("frames", 1U);
                     VideoCore::Nx2Debug::g_capture_only =
                         args.value("only", std::vector<std::string>{});
+                    VideoCore::Nx2Debug::g_capture_shaders.clear();
+                    for (const auto& hash :
+                         args.value("shaders", std::vector<std::string>{})) {
+                        VideoCore::Nx2Debug::g_capture_shaders.push_back(
+                            std::stoull(hash, nullptr, 16));
+                    }
                     VideoCore::Nx2Debug::RequestCapture({
                         .id = ++id,
                         .directory = directory,
@@ -848,8 +874,36 @@ void Server::BridgeLoop() {
                              fmt::format("{:#x}", m.table[2].load())}},
                            {"changes",
                             {m.changes[0].load(), m.changes[1].load(), m.changes[2].load()}},
+                           {"caught", m.caught.load()},
                            {"missing",
                             {m.missing[0].load(), m.missing[1].load(), m.missing[2].load()}}};
+                } else if (tool == "nx2_memory") {
+                    // {"to": file, "offset": n, "size": n}: guest memory from the start of the
+                    // running program's code (its modules, then their data), as it is now.
+                    auto* const process = system.ApplicationProcess();
+                    u64 written = 0;
+                    u64 base = 0;
+                    if (process != nullptr) {
+                        base = GetInteger(process->GetEntryPoint());
+                        auto& memory = system.ApplicationMemory();
+                        const std::string to = args.at("to").get<std::string>();
+                        std::ofstream file{std::filesystem::path{std::u8string{to.begin(), to.end()}},
+                                           std::ios::binary | std::ios::trunc};
+                        std::vector<char> page(0x1000);
+                        const u64 begin = base + args.value("offset", u64{0});
+                        const u64 end = begin + args.value("size", u64{0});
+                        for (u64 at = begin; at < end; at += page.size()) {
+                            const u8* const data = memory.GetPointerSilent(at);
+                            if (data != nullptr) {
+                                std::memcpy(page.data(), data, page.size());
+                                written += page.size();
+                            } else {
+                                std::ranges::fill(page, char{});
+                            }
+                            file.write(page.data(), static_cast<std::streamsize>(page.size()));
+                        }
+                    }
+                    out = {{"base", fmt::format("{:#x}", base)}, {"read", written}};
                 } else if (tool == "nx2_peek") {
                     // {"address": "hex", "rows": n, "ms": t}: samples a table of vec4 (weight, log2
                     // luminance) in guest memory without flushing the GPU, and returns each state.

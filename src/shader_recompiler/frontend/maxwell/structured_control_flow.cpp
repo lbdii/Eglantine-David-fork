@@ -992,7 +992,9 @@ private:
         for (const auto& demote_cond : demote_conds) {
             cond = ir.LogicalOr(cond, demote_cond);
         }
-        cond.Inst()->DestructiveAddUsage(1);
+        // As every other branch: "false or x" was folded into x and removed, which left the branch
+        // without a condition (it ended the emulator in most games of the first Switch).
+        cond = ir.ConditionRef(cond);
 
         IR::AbstractSyntaxNode demote_if_node{};
         demote_if_node.type = Type::If;

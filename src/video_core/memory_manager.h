@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <functional>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -220,6 +221,24 @@ public:
      * being flushed.
      */
     void ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size) const;
+
+    /// The host's place of guest memory, page by page (they follow each other nowhere for long).
+    struct Paged {
+        std::vector<u8*> pages;
+        std::size_t skew{}; ///< Of the first byte in its page
+        [[nodiscard]] u8* At(std::size_t offset) const noexcept {
+            offset += skew;
+            return pages[offset >> 12] + (offset & 0xfff);
+        }
+        /// Bytes that follow `offset` in its page
+        [[nodiscard]] std::size_t Left(std::size_t offset) const noexcept {
+            return 0x1000 - ((offset + skew) & 0xfff);
+        }
+    };
+    /// A copy made from one place of the guest's memory to another without going through buffers.
+    /// False, with nothing done, when a part of either has no memory.
+    bool CopyInPlace(GPUVAddr dst, std::size_t dst_size, GPUVAddr src, std::size_t src_size,
+                     bool whole, const std::function<void(const Paged&, const Paged&)>& copy);
 
     using HostPiece = Common::DeferredWork::Piece;
     /// Where [gpu_addr, gpu_addr + size) is in host memory now, in order. The pointers stay valid

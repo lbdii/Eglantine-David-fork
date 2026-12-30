@@ -25,6 +25,8 @@
 #include <vector>
 #include <fmt/ranges.h>
 
+#include "common/game_ids.h"
+#include "common/nx2_gpu_results.h"
 #include "common/deferred_work.h"
 #include "common/nx2_sched_trace.h"
 #include "common/range_sets.inc"
@@ -1616,6 +1618,16 @@ void BufferCache<P>::PopAsyncBuffers() {
         const DAddr device_addr = static_cast<DAddr>(copy.src_offset);
         const u64 dst_offset = copy.dst_offset - base_offset;
         const u8* read_mapped_memory = base + dst_offset;
+        if (Common::Nx2GpuResults::g_any.load(std::memory_order_relaxed)) [[unlikely]] {
+            for (u64 done = 0; done < copy.size;) {
+                const DAddr at = device_addr + done;
+                const u64 part = (std::min<u64>)(copy.size - done, 0x1000 - (at & 0xfff));
+                if (const u8* const memory = device_memory.template GetPointer<u8>(at)) {
+                    Common::Nx2GpuResults::Note(memory, read_mapped_memory + done, part);
+                }
+                done += part;
+            }
+        }
         // Only what no write replaced since the copy was taken: the rest is older than guest
         // memory (CPU writes) or than the GPU's copy (GPU writes, still to be downloaded).
         pieces.clear();
@@ -2192,7 +2204,18 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         // uploaded one frame late.
         const bool once_per_frame = bank_mode != '2' && bank_mode != '3' &&
                                     Nx2Perf::On(Nx2Perf::Opt::BankOncePerFrame);
-        const bool skip_this_frame = once_per_frame && !Nx2Perf::Verify();
+        // Not in Ocarina of Time and Mario Kart World: for one picture now and then the first's
+        // water changes its light and the second's sea lies flat, as they would with a bank read
+        // before the game wrote it. EDEN_NX2_BANK_EXACT=0 or 1 for any title; late ones are logged.
+        static const int exact_env = [] {
+            const char* const value = std::getenv("EDEN_NX2_BANK_EXACT");
+            return value != nullptr ? std::atoi(value) : -1;
+        }();
+        const u64 title = Settings::GetCurrentProgramID();
+        const bool exact = exact_env >= 0 ? exact_env != 0
+                                          : title == 0x0400486024DEC000ULL ||
+                                                title == Common::GameIds::MarioKartWorldProgramId;
+        const bool skip_this_frame = once_per_frame && !exact && !Nx2Perf::Verify();
         const bool seen_this_frame = shadow->last_frame_tick == frame_tick;
         if (skip_this_frame && seen_this_frame) {
             if (Nx2Profile::Enabled() &&
@@ -2239,7 +2262,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                         const char* value = std::getenv("EDEN_NX2_BANK_TRUST");
                         return value != nullptr ? std::atoi(value) : 0;
                     }();
-                    if (bank_trust != 0 && page_initialized && !already_cpu_modified) {
+                    if (bank_trust != 0 && !exact && page_initialized && !already_cpu_modified) {
                         static std::atomic<u64> clean{}, missed{}, clean_bytes{}, skipped{};
                         static std::atomic<s64> last_log{};
                         // 3: learn the pages the tracker misses writes to (compared every

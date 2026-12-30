@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <memory>
+#include <set>
 #include <vector>
 #include <QObject>
 #include <QString>
@@ -15,6 +16,8 @@
 #include "common/uuid.h"
 #include "yuzu/home/home_view.h"
 
+class PadNotice;
+class PlayerControlPreview;
 class QtConfig;
 namespace Core {
 class System;
@@ -63,6 +66,8 @@ public:
         std::function<void(bool)> use_shortcuts;    ///< Off while one is being chosen
         std::function<void()> shortcuts_changed;
         std::function<void(const QString& file)> install;
+        std::function<void(const QString& language)> set_language;
+        std::function<void()> look_for_update;
         std::function<void()> firmware, keys, all_settings, about, logs, quit;
     };
 
@@ -76,6 +81,12 @@ public:
     /// settings; nothing that says who the player is.
     void MakeReport();
     void OpenControllers();
+    /// The name, the languages and the region, before anything else. `done` as it is left.
+    void OpenWelcome(std::function<void()> done);
+    /// Gives the controllers plugged in that nobody holds to the players, in order.
+    void AssignControllers();
+    /// Says which player holds each controller that came, and the first ones as the program opens.
+    void NoticeControllers();
     void AddFolder();
     /// Waits for a file of these kinds, or a folder when there are none; empty when given up.
     QString BrowseNow(const QString& title, const QString& folder, const QStringList& kinds);
@@ -93,6 +104,17 @@ private:
     /// The game is running and the setting only counts as one starts.
     bool Locked(const Settings::BasicSetting& setting) const;
     std::vector<Row> PictureRows(bool own);
+    Row HomeLanguageRow();
+    Row GameLanguageRow();
+    Row RegionRow();
+    QString UserName() const;
+    std::vector<Common::ParamPackage> Pads() const; ///< Plugged in, a pair of Joy-Con once
+    std::unique_ptr<PlayerControlPreview> pad_picture; ///< While the buttons are shown
+    PadNotice* notice{};
+    std::set<std::string> noticed_pads;
+    bool noticed_once{};
+    std::set<std::string> seen_pads; ///< Given once: a player taken off stays off
+    std::set<int> given;             ///< Players that came with their controller
     Row FrameRateRow(bool own);
     u64 settings_title{}; ///< Whose own settings are shown
 

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <csignal>
 #include <map>
 #include <thread>
 #include <string>
@@ -52,6 +53,7 @@
 #include <cstring>
 #endif
 
+#include "yuzu/home/fork_updater.h"
 #include "main_window.h"
 
 #ifdef ENABLE_UPDATE_CHECKER
@@ -222,9 +224,9 @@ static void AddBuiltinSwitches(std::map<std::string, std::string>& entries) {
         {"EDEN_NX2_TEMPORAL_WEIGHT", "0.08"},
         {"EDEN_NX2_TEMPORAL_KERNEL_MOTION", "2.0"},
         {"EDEN_NX2_ASYNC_COMPUTE", "1"},
-        {"EDEN_NX2_ACQUIRE_OPTIMISTIC", "1"},
+        {"EDEN_NX2_ACQUIRE_OPTIMISTIC", "0"},
         {"EDEN_NX2_LIST_SPECULATE", "8"},
-        {"EDEN_NX2_FRAMES_AHEAD", "1"},
+        {"EDEN_NX2_FRAMES_AHEAD", "0"},
         {"EDEN_NX2_YIELD_COALESCE", "8"},
         {"EDEN_NX2_YIELD_PAUSE_US", "0"},
         {"EDEN_NX2_CPU_LAYOUT", "pq"},
@@ -388,6 +390,46 @@ static LONG WINAPI WriteCrashReport(EXCEPTION_POINTERS* info) {
     ResumePrecompileAfterCrash();
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
+/// Ends that raise no exception (abort, a check of the C library, a full stack) left no trace at
+/// all: the log stops in the middle of a line. They get the same report. The code says which.
+static void ReportHere(DWORD code) {
+    EXCEPTION_RECORD record{};
+    record.ExceptionCode = code;
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    EXCEPTION_POINTERS info{&record, &context};
+    WriteCrashReport(&info);
+    Common::Log::Stop();
+}
+
+static void CatchSilentEnds() {
+    std::signal(SIGABRT, [](int) { ReportHere(0xE0000001); });
+    _set_invalid_parameter_handler(
+        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+            ReportHere(0xE0000002);
+            std::_Exit(3);
+        });
+    _set_purecall_handler([] { ReportHere(0xE0000003); });
+    AddVectoredExceptionHandler(0, [](EXCEPTION_POINTERS* info) -> LONG {
+        const DWORD code = info->ExceptionRecord->ExceptionCode;
+        if (code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374 || code == 0xC0000409) {
+            static EXCEPTION_POINTERS* kept;
+            kept = info;
+            // (This thread has next to no stack left.)
+            if (HANDLE thread = CreateThread(
+                    nullptr, 0,
+                    [](void*) -> DWORD {
+                        WriteCrashReport(kept);
+                        return 0;
+                    },
+                    nullptr, 0, nullptr)) {
+                WaitForSingleObject(thread, 5000);
+            }
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    });
+}
 #endif
 
 int main(int argc, char* argv[]) {
@@ -403,6 +445,7 @@ int main(int argc, char* argv[]) {
     Common::Nx2Heap::Start();
 #ifdef _WIN32
     SetUnhandledExceptionFilter(WriteCrashReport);
+    CatchSilentEnds();
 #endif
     Vulkan::Nvn::Debug::Reload();
     // Before StartupChecks: its Vulkan check is the first thing to load a GPU driver. The config
@@ -541,5 +584,9 @@ int main(int argc, char* argv[]) {
     main_window.show();
 
     app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window, &MainWindow::OnAppFocusStateChanged);
-    return app.exec();
+    const int result = app.exec();
+#ifdef _WIN32
+    ForkUpdater::RestartIfAsked();
+#endif
+    return result;
 }

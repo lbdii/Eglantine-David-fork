@@ -23,8 +23,20 @@ enum Mode : u32 {
 /// Lets a mode through for a title that is not listed (measuring it: MCP nx2_speed "fps").
 inline std::atomic<bool> unlisted_allowed{false};
 
-[[nodiscard]] constexpr bool KeepsSpeed(u64 /*program_id*/, u32 mode) noexcept {
-    return mode == Game;
+/// Not Donkey Kong Bananza (half speed at 30, v553), nor Ocarina of Time (seen slower, v554).
+[[nodiscard]] constexpr bool KeepsSpeed(u64 program_id, u32 mode) noexcept {
+    switch (program_id) {
+    case Common::GameIds::MarioKartWorldProgramId: // Its own 30 fps mode, set as it loads
+        return mode == Game || mode == Thirty;
+    default:
+        return mode == Game;
+    }
+}
+
+/// The game itself is changed as it loads: another choice waits for its next start, and nothing
+/// may be held back in the meantime.
+[[nodiscard]] constexpr bool AtLoad(u64 program_id) noexcept {
+    return program_id == Common::GameIds::MarioKartWorldProgramId;
 }
 
 /// The mode in force for the title that runs.

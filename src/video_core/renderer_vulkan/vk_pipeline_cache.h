@@ -243,6 +243,7 @@ private:
         GraphicsEnvironmentArray envs;
         std::promise<void> done;
         std::chrono::steady_clock::time_point queued_at;
+        bool native_turing{};
     };
     struct QueuedGraphicsTranslation {
         std::shared_future<void> done;
@@ -267,7 +268,8 @@ private:
     /// Runs on a translation worker, or on the GPU thread for a claimed translation.
     void TranslateGraphicsPipeline(const GraphicsPipelineCacheKey& key,
                                    GraphicsEnvironmentArray envs, std::promise<void> done,
-                                   std::chrono::steady_clock::time_point queued_at);
+                                   std::chrono::steady_clock::time_point queued_at,
+                                   bool native_turing);
 
     /// Moves the pipelines the workers finished into graphics_cache (GPU thread).
     void AdoptTranslatedGraphicsPipelines();
@@ -351,6 +353,10 @@ private:
     void EvictUnusedPipelines();
 
 public:
+    [[nodiscard]] const EmulatedBindlessTable* BindlessTable() const noexcept {
+        return bindless_table.get();
+    }
+
     /// Drops the graphics pipelines built from any of these shader hashes, so the next draw
     /// translates them again (debug server rejections).
     void EvictPipelinesUsing(std::span<const u64> unique_hashes);

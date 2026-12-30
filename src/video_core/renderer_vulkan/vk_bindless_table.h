@@ -5,6 +5,7 @@
 
 #include <array>
 #include <chrono>
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -57,6 +58,9 @@ public:
     /// synchronized and outside of a render pass. The pools are scanned once a frame; between
     /// scans the entries found are resolved again when a pool is rebound or an image deleted.
     void Sync(TextureCache& texture_cache);
+
+    /// Frame captures: what each id holds (id, header address, image address, size, handle).
+    [[nodiscard]] std::string Describe(TextureCache& texture_cache) const;
 
 private:
     static constexpr size_t NUM_TYPES = 4; ///< Color2D, ColorArray2D, ColorCube, ColorArrayCube

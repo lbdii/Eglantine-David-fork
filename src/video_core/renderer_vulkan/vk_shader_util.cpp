@@ -6,8 +6,14 @@
 #include <vector>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
+#include <fmt/format.h>
+
+#include "common/cityhash.h"
 #include "common/common_types.h"
+#include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_driver_build_report.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -53,6 +59,35 @@ std::vector<u32> Salted(std::span<const u32> code, u32 salt) {
     }
     return result;
 }
+/// EDEN_NX2_SPIRV_REPLACE=<folder> (tests): modules named <hash>.spv there are used in place of
+/// ours, and ours are written as <hash>.ours.spv when a file <hash>.want exists.
+bool Replaced(std::span<const u32> code, std::vector<u32>& other) {
+    static const char* const folder = std::getenv("EDEN_NX2_SPIRV_REPLACE");
+    if (folder == nullptr) [[likely]] {
+        return false;
+    }
+    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(code.data()),
+                                        code.size_bytes());
+    const auto name = [&](const char* end) {
+        return std::filesystem::path{folder} / fmt::format("{:016x}{}", hash, end);
+    };
+    std::error_code ec;
+    if (std::filesystem::exists(name(".want"), ec)) {
+        std::ofstream{name(".ours.spv"), std::ios::binary}.write(
+            reinterpret_cast<const char*>(code.data()),
+            static_cast<std::streamsize>(code.size_bytes()));
+    }
+    std::ifstream file{name(".spv"), std::ios::binary | std::ios::ate};
+    if (!file) {
+        return false;
+    }
+    other.resize(static_cast<size_t>(file.tellg()) / sizeof(u32));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(other.data()),
+              static_cast<std::streamsize>(other.size() * sizeof(u32)));
+    LOG_INFO(Render_Vulkan, "nx2: module {:016x} replaced", hash);
+    return true;
+}
 } // Anonymous namespace
 
 VkResult BuildShader(const Device& device, std::span<const u32> code, vk::ShaderModule& module) {
@@ -60,6 +95,8 @@ VkResult BuildShader(const Device& device, std::span<const u32> code, vk::Shader
     const u32 probe_salt = DriverBuildReport::CurrentProbe().salt;
     if (const u32 salt = probe_salt != 0 ? probe_salt : SpirvSalt(); salt != 0) {
         salted = Salted(code, salt);
+        code = salted;
+    } else if (Replaced(code, salted)) [[unlikely]] {
         code = salted;
     }
     return device.GetLogical().CreateShaderModule({

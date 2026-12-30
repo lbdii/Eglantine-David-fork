@@ -65,6 +65,7 @@ class QPushButton;
 class QProgressDialog;
 class NupProgressDialog;
 class ShaderWarmDialog;
+class ForkUpdater;
 class NxTools;
 class QSlider;
 class QHBoxLayout;
@@ -583,6 +584,11 @@ private:
     void FillHome();
     /// Pauses the game and shows the home over it; and the way back.
     void TellNoDriver();
+    void WelcomeOrUpdate();
+    void LookForUpdate(bool asked);
+    bool first_start{}; ///< Nothing of the emulator was there before
+    ForkUpdater* updater{};
+    u32 frame_rate_at_start{}; ///< Mode the running game was loaded with
     /// Asks what has to be known before the first start of a game, then calls `play`.
     void AskBeforeStart(const QString& path, u64 program_id, std::function<void()> play);
     void AskFrameRate(u64 program_id, std::function<void()> play);

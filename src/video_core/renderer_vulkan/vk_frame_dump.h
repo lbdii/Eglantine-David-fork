@@ -215,6 +215,9 @@ public:
                     const std::array<u32, 3>& block, std::optional<GPUVAddr> indirect,
                     std::optional<std::array<u32, 3>> indirect_grid);
     /// Remembers the native program keys of shader hashes (0 where not native) for the manifest.
+    /// One more line of the manifest ("kind":<kind>, the rest as given).
+    void NoteText(std::string_view kind, std::string_view text);
+
     void NoteKeys(std::span<const u64> shader_hashes, std::span<const u64> keys);
 
     /// Starts a pass when the framebuffer changes and captures the previous one.

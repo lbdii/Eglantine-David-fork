@@ -32,7 +32,7 @@ std::filesystem::path ComputeWarmPath(u64 title_id);
 
 /// The graphics programs of the game files and which go together (<title id>/warm-graphics.bin,
 /// zstd): "EGLWARM4", u32 version, u32 programs, u32 variations; a program is u32 stage, u64 key
-/// hash, u32 size and its laid out code, u32 size and its compiler constants, 23 u32 of mesh state
+/// hash, u32 size and its laid out code (stage + 0x100: Maxwell code as it is), u32 size and its compiler constants, 23 u32 of mesh state
 /// (task and mesh programs); a variation seven u32 program numbers (vertex, tessellation
 /// control and evaluation, geometry, fragment, task, mesh), ~0 for none.
 std::filesystem::path GraphicsWarmPath(u64 title_id);
@@ -47,6 +47,7 @@ struct GraphicsWarmFile {
         u64 hash;
         std::vector<u8> code;
         std::vector<u8> constants;
+        bool maxwell{};   ///< Of a Switch 1 title: its code as the game has it
         MeshState mesh{}; ///< Of a mesh program words 0, 1 and the header; of a task program word 2
     };
     std::vector<Program> programs;

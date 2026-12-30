@@ -30,6 +30,7 @@ struct Measurements {
     std::atomic<bool> keep{true};
     std::atomic<unsigned long long> reads{};
     std::array<std::atomic<unsigned long long>, 3> missing{};
+    std::atomic<unsigned long long> caught{}; ///< Come back as the game wrote its zero
     std::array<std::atomic<u32>, 3> value{};   ///< Last read, as a float's bits
     std::array<std::atomic<u64>, 3> table{};   ///< Where
     std::array<std::atomic<u64>, 3> changes{}; ///< Reads that were not the one before
@@ -54,6 +55,22 @@ struct CaptureRequest {
 /// image names to keep ("" keeps all). Read by the rasterizer thread once the capture is taken.
 inline std::atomic<u32> g_capture_frames{1};
 inline std::vector<std::string> g_capture_only;
+/// The sampled textures and buffers of these programs only (host shader hashes); empty: all.
+inline std::vector<u64> g_capture_shaders;
+template <typename Hashes>
+[[nodiscard]] bool CaptureWants(const Hashes& hashes) {
+    if (g_capture_shaders.empty()) {
+        return true;
+    }
+    for (const u64 hash : hashes) {
+        for (const u64 wanted : g_capture_shaders) {
+            if (hash == wanted) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 struct CaptureResult {
     std::string error;

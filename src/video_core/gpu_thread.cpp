@@ -18,6 +18,7 @@
 #endif
 
 #include "video_core/fast_assert.h"
+#include "common/game_ids.h"
 #include "common/progress_counter.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -142,7 +143,8 @@ void ReportPendingWake(PendingWakeStats& stats) {
 
 /// pending_wake's form of the pending 1 ms sleep: ends early on a command queued or a latch
 /// since the poll that saw `push_seen` and `latch_seen`.
-void PendingWakeSleep(PendingWakeStats& stats, u64 push_seen, u64 latch_seen) {
+/// `long_sleep`: a real sleep of about a millisecond, the wait for 0.1 ms keeps the processor.
+void PendingWakeSleep(PendingWakeStats& stats, u64 push_seen, u64 latch_seen, bool long_sleep) {
     namespace Wake = Tegra::Nx2PendingWake;
     namespace Profile = VideoCommon::Nx2Profile;
     Wake::wake_event.Reset();
@@ -161,7 +163,9 @@ void PendingWakeSleep(PendingWakeStats& stats, u64 push_seen, u64 latch_seen) {
         static constexpr bool short_wait = true;
         // Plain guest CPU stores do not signal wake_event.
         const auto timeout = std::chrono::microseconds{short_wait ? 100 : 1000};
-        woke = Wake::wake_event.WaitFor(timeout);
+        woke = long_sleep ? Wake::wake_event.WaitUntil(std::chrono::steady_clock::now() +
+                                                       std::chrono::microseconds{500})
+                          : Wake::wake_event.WaitFor(timeout);
         reason = woke ? Wake::wake_reasons.load(std::memory_order_relaxed) : 0;
     }
     Wake::front_sleeping.store(false, std::memory_order_seq_cst);
@@ -274,7 +278,13 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                         }
                     } else if (pending_wake) [[unlikely]] {
                         const auto sleep_begin = std::chrono::steady_clock::now();
-                        PendingWakeSleep(pending_wake_stats, push_seen, latch_seen);
+                        // Mario Party leaves a channel waiting for most of each picture: watched
+                        // for all that time, it kept a whole core busy (98%) for nothing.
+                        PendingWakeSleep(pending_wake_stats, push_seen, latch_seen,
+                                         Common::GameIds::IsMarioParty(
+                                             Settings::GetCurrentProgramID()) &&
+                                             sleep_begin - last_progress >
+                                                 std::chrono::milliseconds{1});
                         const auto slept = std::chrono::steady_clock::now() - sleep_begin;
                         if (slept > std::chrono::milliseconds{3}) [[unlikely]] {
                             static u32 overslept = 0;

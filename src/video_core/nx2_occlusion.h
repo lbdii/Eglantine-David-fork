@@ -7,6 +7,7 @@
 // switch on, every tested object is visible: the front gets made-up words that say "differ", the
 // back writes sample reports at once as payload reports of a growing count, sample counter
 // resets are dropped and the host sample counter stays stopped (no occlusion queries).
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -27,7 +28,14 @@ inline std::atomic<int> g_mode_override{-1};
 [[nodiscard]] inline int Mode() {
     // Not cached for the process: another title may run first in the same session.
     if (Settings::GetCurrentProgramID() != Common::GameIds::OcarinaOfTimeProgramId) {
-        return 0;
+        // v583: Mario Party reads its counts back at once too: 136 of the 176 stalls recorded in a
+        // game were the back waiting for the GPU there, 30 to 160 ms each. (The counts that had
+        // landed, without a wait, were empty: everything but the nearest objects was hidden.)
+        if (!Common::GameIds::IsMarioParty(Settings::GetCurrentProgramID())) {
+            return 0;
+        }
+        const int live = g_mode_override.load(std::memory_order_relaxed);
+        return live >= 0 ? live : 1;
     }
     if (const int forced = g_mode_override.load(std::memory_order_relaxed); forced >= 0)
         [[unlikely]] {
@@ -50,7 +58,8 @@ inline std::atomic<int> g_mode_override{-1};
 
 /// OoT's 0xe2c reads answered on the front (modes 1, 2 and 3).
 [[nodiscard]] inline bool FrontVisible() {
-    return Mode() != 0;
+    return Mode() != 0 &&
+           Settings::GetCurrentProgramID() == Common::GameIds::OcarinaOfTimeProgramId;
 }
 
 /// Mode 3: the front answers from the results already in memory.

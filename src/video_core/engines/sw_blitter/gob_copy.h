@@ -82,4 +82,40 @@ inline void CopyGobsPartial(u8* dst, const GobSurface& to, const u8* src, const 
     }
 }
 
+/// CopyGobsPartial between memory in pages (MemoryManager::Paged), both from the start of a GOB.
+template <typename Pages>
+void CopyGobPages(const Pages& dst, const GobSurface& to, const Pages& src, const GobSurface& from,
+                  u32 width, u32 height, u32 last_bytes, u32 last_lines, u32 begin,
+                  u32 end) noexcept {
+    const u32 low = (std::min)(to.block_height, from.block_height);
+    const u32 mask = (1U << low) - 1;
+    for (u32 y = begin; y < end;) {
+        const bool part_line = last_lines != 8 && y == height - 1;
+        const u32 run = part_line ? 1U
+                                  : (std::min)({(last_lines != 8 ? (std::min)(end, height - 1) : end) - y,
+                                                (1U << low) - ((to.first_y + y) & mask),
+                                                (1U << low) - ((from.first_y + y) & mask)});
+        for (u32 x = 0; x < width; ++x) {
+            size_t out = to.Offset(x, y);
+            size_t in = from.Offset(x, y);
+            const u32 bytes = x + 1 == width ? last_bytes : 64;
+            if (part_line || bytes != 64) {
+                for (u32 i = 0; i < run; ++i) {
+                    CopyPartOfGob(dst.At(out + i * 512), src.At(in + i * 512), bytes,
+                                  part_line ? last_lines : 8);
+                }
+                continue;
+            }
+            for (size_t left = size_t{run} * 512; left != 0;) {
+                const size_t piece = (std::min)({left, dst.Left(out), src.Left(in)});
+                std::memcpy(dst.At(out), src.At(in), piece);
+                out += piece;
+                in += piece;
+                left -= piece;
+            }
+        }
+        y += run;
+    }
+}
+
 } // namespace Tegra::Engines::Blitter

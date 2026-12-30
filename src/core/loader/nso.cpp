@@ -21,6 +21,7 @@
 #include "common/logging.h"
 #include "common/lz4_compression.h"
 #include "common/zbic_compression.h"
+#include "common/frame_rate_modes.h"
 #include "common/settings.h"
 #include "common/swap.h"
 #include "core/core.h"
@@ -222,7 +223,9 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     // Match the instruction sequence instead of relying on a title-version-specific address.
     const bool mkw_main = name == "main" &&
                           process.GetProgramId() == Settings::MarioKartWorldProgramId;
-    const bool mkw_30 = Settings::values.mkw_30fps.GetValue();
+    const bool mkw_30 = Settings::values.mkw_30fps.GetValue() ||
+                        Common::FrameRateModes::Current(process.GetProgramId()) ==
+                            Common::FrameRateModes::Thirty;
     const bool mkw_vtx_pacing =
         mkw_main && process.IsApplication() &&
 #ifdef HAS_NCE
@@ -231,7 +234,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan &&
         Settings::ResolveNvnHle().hle;
     const bool mkw_dynamic =
-        mkw_vtx_pacing ? !mkw_30 : Settings::values.mkw_dynamic_fps.GetValue();
+        !mkw_30 && (mkw_vtx_pacing || Settings::values.mkw_dynamic_fps.GetValue());
     bool mkw_dynamic_fps_patch_applied = false;
     if (mkw_main && (mkw_dynamic || mkw_30)) {
         constexpr u32 ModeLoadInsn = 0xB9421268; // ldr w8, [x19, #0x210]

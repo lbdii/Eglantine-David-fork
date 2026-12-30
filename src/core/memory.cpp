@@ -8,6 +8,7 @@
 // SPDX-FileCopyrightText: 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_try.h"
 #include "common/nx2_fast_titles.h"
 #include <atomic>
 #include <chrono>
@@ -738,7 +739,8 @@ struct Memory::Impl final : PageClaimSink {
         // shootdowns on every core); the other titles keep them.
         const bool disabled =
             disabled_by_switch && Common::Nx2Fast::ForTitle(Common::Nx2Fast::ReadTraps);
-        return !disabled && current_page_table->fastmem_arena &&
+        return (!disabled || Common::Nx2Try::Off(Common::Nx2Try::NoReadTraps)) &&
+               current_page_table->fastmem_arena &&
                !Settings::values.use_reactive_flushing.GetValue() &&
                Settings::values.cpu_backend.GetValue() != Settings::CpuBackend::Nce;
     }

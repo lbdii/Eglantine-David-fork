@@ -3,14 +3,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <numbers>
-#ifdef _WIN32
-#include <windows.h>
-#include <mmsystem.h>
-#endif
+#include <thread>
+#include <span>
+#include "audio_core/sink/system_sounds.h"
+#include "common/common_types.h"
 #include "yuzu/home/home_sounds.h"
 
 namespace HomeSounds {
@@ -66,7 +69,7 @@ std::vector<unsigned char> Make(const std::vector<Note>& notes) {
 
 const std::vector<unsigned char>& Wave(Sound sound) {
     static const std::array<std::vector<unsigned char>, static_cast<size_t>(Sound::Count)> waves{
-        Make({{0, 1174.7, 0.070, 0.16}}),
+        Make({{0, 880.0, 0.075, 0.12}}),
         Make({{0, 196.0, 0.080, 0.22}}),
         Make({{0, 783.99, 0.11, 0.17}, {0.055, 1174.7, 0.18, 0.17}}),
         Make({{0, 783.99, 0.09, 0.15}, {0.050, 523.25, 0.16, 0.16}}),
@@ -78,11 +81,96 @@ const std::vector<unsigned char>& Wave(Sound sound) {
     return waves[static_cast<size_t>(sound)];
 }
 
-void Play([[maybe_unused]] Sound sound) {
-#ifdef _WIN32
-    PlaySoundW(reinterpret_cast<LPCWSTR>(Wave(sound).data()), nullptr,
-               SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-#endif
+namespace {
+/// Mixes the sounds going on into one stream that stays open: each one ends by itself. With
+/// PlaySound a new sound cut the one before, and a list gone through fast crackled.
+class Mixer {
+public:
+    void Add(Sound sound) {
+        std::scoped_lock lock{mutex};
+        const auto now = std::chrono::steady_clock::now();
+        float loud = 1.0f;
+        if (sound == Sound::Move || sound == Sound::Edge) {
+            // A direction held down: a light tick, no more than one each 90 ms.
+            const auto since = now - last_move;
+            if (since < std::chrono::milliseconds{90}) {
+                return;
+            }
+            run = since < std::chrono::milliseconds{260} ? run + 1 : 0;
+            last_move = now;
+            loud = run == 0 ? 1.0f : run == 1 ? 0.6f : 0.35f;
+            if (sound == Sound::Edge && run > 1) {
+                return;
+            }
+        }
+        if (voices.size() >= 8) {
+            voices.erase(voices.begin());
+        }
+        voices.push_back({&Wave(sound), 0, loud});
+        wake.notify_one();
+        if (!thread.joinable()) {
+            thread = std::jthread{[this](std::stop_token stop) { Run(stop); }};
+        }
+    }
+
+private:
+    struct Voice {
+        const std::vector<unsigned char>* wave;
+        size_t at;
+        float loud;
+    };
+
+    bool Fill(std::span<s16> out) {
+        std::scoped_lock lock{mutex};
+        sum.assign(out.size(), 0.0f);
+        for (Voice& voice : voices) {
+            const size_t count = (voice.wave->size() - 44) / 2;
+            for (size_t i = 0; i < sum.size() && voice.at < count; ++i, ++voice.at) {
+                std::int16_t sample;
+                std::memcpy(&sample, voice.wave->data() + 44 + voice.at * 2, 2);
+                sum[i] += sample * voice.loud;
+            }
+        }
+        std::erase_if(voices, [](const Voice& voice) {
+            return voice.at >= (voice.wave->size() - 44) / 2;
+        });
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i] = static_cast<std::int16_t>(std::clamp(sum[i], -32767.0f, 32767.0f));
+        }
+        return !voices.empty();
+    }
+
+    void Run(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            {
+                std::unique_lock lock{mutex};
+                if (!wake.wait(lock, stop, [this] { return !voices.empty(); })) {
+                    return;
+                }
+            }
+            // The Windows mixing functions left holes of 9 ms, heard as crackling: they came late
+            // for their four buffers of 10 ms. The audio system's own thread asks for these.
+            if (!AudioCore::Sink::PlaySystemSounds(
+                    [this](std::span<s16> out) { return Fill(out); }, stop)) {
+                std::scoped_lock lock{mutex};
+                voices.clear();
+            }
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::vector<Voice> voices;
+    std::vector<float> sum;
+    std::chrono::steady_clock::time_point last_move{};
+    int run{};
+    std::jthread thread; ///< Last: it uses the others
+};
+} // Anonymous namespace
+
+void Play(Sound sound) {
+    static auto* const mixer = new Mixer; // Never taken down: its thread plays to the end
+    mixer->Add(sound);
 }
 
 } // namespace HomeSounds

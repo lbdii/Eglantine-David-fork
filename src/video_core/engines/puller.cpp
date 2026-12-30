@@ -1,3 +1,4 @@
+#include "common/nx2_try.h"
 #include "common/nx2_like_ocarina.h"
 #include "common/progress_counter.h"
 #include "common/nx2_fast_titles.h"
@@ -1058,7 +1059,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             const char* value = std::getenv("EDEN_NX2_ACQUIRE_OPTIMISTIC");
             return value && value[0] == '1';
         }();
-        if (optimistic &&
+        if (optimistic && !Common::Nx2Try::Off(Common::Nx2Try::OptimisticAcquire) &&
             Common::Nx2Fast::ForTitle(Common::Nx2Fast::Acquire) &&
             VideoCommon::GpuSplit::Get().Active() &&
             VideoCommon::GpuSplit::Get().FrontMacros()) {

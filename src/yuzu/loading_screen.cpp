@@ -486,6 +486,14 @@ void LoadingScreen::UpdateBuildText(std::size_t value, std::size_t total, Clock:
 
 QString LoadingScreen::FormatRemaining(std::chrono::seconds remaining) const {
     const auto secs = remaining.count();
+    if (QLocale{}.language() == QLocale::French) {
+        const auto minutes = (secs + 30) / 60;
+        return secs < 10   ? QStringLiteral("encore quelques secondes")
+               : secs < 60 ? QStringLiteral("encore %1 s environ").arg((secs + 4) / 5 * 5)
+               : minutes < 60
+                   ? QStringLiteral("encore %1 min environ").arg(minutes)
+                   : QStringLiteral("encore %1 h %2 min environ").arg(minutes / 60).arg(minutes % 60);
+    }
     if (secs < 10) {
         return tr("a few seconds left");
     }
