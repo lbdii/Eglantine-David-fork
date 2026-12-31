@@ -14,6 +14,9 @@ class System;
 
 namespace Service::Sockets {
 
+/// Whether a game looked for Nintendo's servers of the online modes since the last call.
+bool TakeNintendoOnlineAsked();
+
 class SFDNSRES final : public ServiceFramework<SFDNSRES> {
 public:
     explicit SFDNSRES(Core::System& system_);

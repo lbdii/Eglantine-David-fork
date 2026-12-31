@@ -28,10 +28,15 @@ struct Playing {
     std::vector<s16> mono;
     std::atomic<u32> quiet{}; ///< Samples since the last sound
     std::atomic<bool> failed{};
+    std::function<void(std::span<s16>)> fill_both; ///< Left and right, without an end
 };
 
 long Data(cubeb_stream*, void* user, const void*, void* out, long frames) {
     auto& playing = *static_cast<Playing*>(user);
+    if (playing.fill_both) {
+        playing.fill_both({static_cast<s16*>(out), static_cast<size_t>(frames) * 2});
+        return frames;
+    }
     playing.mono.assign(static_cast<size_t>(frames), 0);
     if (playing.fill(playing.mono)) {
         playing.quiet = 0;
@@ -50,9 +55,9 @@ void State(cubeb_stream*, void* user, cubeb_state state) {
         static_cast<Playing*>(user)->failed = true;
     }
 }
-} // Anonymous namespace
 
-bool PlaySystemSounds(std::function<bool(std::span<s16>)> fill, std::stop_token stop) {
+bool Play(std::function<bool(std::span<s16>)> fill, std::function<void(std::span<s16>)> fill_both,
+          std::stop_token stop) {
 #ifdef _WIN32
     // cubeb needs it on the thread that calls it.
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -71,7 +76,7 @@ bool PlaySystemSounds(std::function<bool(std::span<s16>)> fill, std::stop_token 
             latency = Rate / 100;
         }
         latency = (std::max)(latency, Rate / 40); // 25 ms: heard with the press, and never late
-        Playing playing{std::move(fill), {}, {}, {}};
+        Playing playing{std::move(fill), {}, {}, {}, std::move(fill_both)};
         playing.mono.reserve(Rate / 10);
         cubeb_stream* stream{};
         if (cubeb_stream_init(context, &stream, "Home", nullptr, nullptr, nullptr, &params, latency,
@@ -97,7 +102,21 @@ bool PlaySystemSounds(std::function<bool(std::span<s16>)> fill, std::stop_token 
     }
     return played;
 }
+} // Anonymous namespace
+
+bool PlaySystemSounds(std::function<bool(std::span<s16>)> fill, std::stop_token stop) {
+    return Play(std::move(fill), {}, stop);
+}
+
+bool PlaySystemStream(std::function<void(std::span<s16>)> fill, std::stop_token stop) {
+    return Play({}, std::move(fill), stop);
+}
 #else
+bool PlaySystemStream(std::function<void(std::span<s16>)>, std::stop_token) {
+    return false;
+}
+
+
 bool PlaySystemSounds(std::function<bool(std::span<s16>)>, std::stop_token) {
     return false;
 }

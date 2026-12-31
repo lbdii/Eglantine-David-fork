@@ -146,9 +146,18 @@ void NPad::FreeAppletResourceId(u64 aruid) {
 void NPad::ControllerUpdate(Kernel::KernelCore& kernel, Core::HID::ControllerTriggerType type, std::size_t controller_idx) {
     // The input threads can deliver a sample before SetNpadExternals has run, or while the core is
     // being torn down; there is nothing to update then and the holder is null.
-    if (!applet_resource_holder.applet_resource) {
+    if (!applet_resource_holder.applet_resource || !applet_resource_holder.shared_mutex) {
         return;
     }
+
+    // Nothing to do for the others, that come with every movement of a stick.
+    if (type != Core::HID::ControllerTriggerType::Connected &&
+        type != Core::HID::ControllerTriggerType::Disconnected &&
+        type != Core::HID::ControllerTriggerType::Battery &&
+        type != Core::HID::ControllerTriggerType::All) {
+        return;
+    }
+    std::scoped_lock lock{*applet_resource_holder.shared_mutex};
 
     if (type == Core::HID::ControllerTriggerType::All) {
         ControllerUpdate(kernel, Core::HID::ControllerTriggerType::Connected, controller_idx);

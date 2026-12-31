@@ -178,6 +178,7 @@ try
                       scheduler,
                       swapchain,
                       surface)
+    , frame_reader(memory_allocator, scheduler)
     , blit_swapchain(device_memory,
                    device,
                    memory_allocator,
@@ -434,6 +435,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                render_window.GetFramebufferLayout(),
                                present_manager.SwapchainImageCount(),
                                swapchain.GetImageViewFormat());
+    frame_reader.Read(*frame, render_window.GetFramebufferLayout().screen);
 
 #ifdef HAS_LSFG
     void(frame_gen.WantedGenerations(present_manager.MaxExtraFrames()));

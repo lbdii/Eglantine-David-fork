@@ -81,6 +81,10 @@ class GameListPlaceholder;
 class GameArtwork;
 class HomeView;
 class HomeMenus;
+class Hub;
+class Online;
+class Share;
+class ShareView;
 class GameBar;
 class ControllerNavigation;
 
@@ -595,6 +599,7 @@ private:
     void NextFrameRate();
     void ShowHomeOverGame();
     void ResumeFromHome();
+    void FollowMissingGuests();
     /// From the home: goes on with the game that waits, or closes it and starts this one.
     void PlayFromHome(const QString& path, u64 program_id);
     void HandleHomeKey(int key);
@@ -605,10 +610,21 @@ private:
     static void FixScaling();
     HomeView* home_view = nullptr;
     HomeMenus* home_menus = nullptr;
+    void InitializeShare();
+    Share* share = nullptr; ///< One game for players in different places
+    ShareView* share_view = nullptr;
+    Hub* hub = nullptr; ///< The directory of the rooms
+    Online* online = nullptr; ///< Playing with others
+    void ShowSwitch1Files(bool keys, bool firmware);
+    std::function<void(void (MainWindow::*how)())> switch1_install;
+    void AskSwitch1Files();   ///< The first Switch's row waits for its keys and firmware
     GameBar* game_bar = nullptr;
     QWidget* old_status_widgets = nullptr; ///< Never shown
     QTimer home_repeat;
     int home_repeated_key{};
+    bool held_for_guests = false; ///< The home was put over the game by FollowMissingGuests
+    bool asking_missing = false;
+    QStringList missing_asked;
     bool home_over_game{};
     u64 running_program_id{};
     QString running_title;

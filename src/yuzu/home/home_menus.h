@@ -15,8 +15,11 @@
 #include "common/param_package.h"
 #include "common/uuid.h"
 #include "yuzu/home/home_view.h"
+#include "yuzu/home/hub.h"
 
+class Online;
 class PadNotice;
+class Share;
 class PlayerControlPreview;
 class QtConfig;
 namespace Core {
@@ -81,6 +84,26 @@ public:
     /// settings; nothing that says who the player is.
     void MakeReport();
     void OpenControllers();
+    /// Playing with others over the internet.
+    void SetOnline(Online& online_, Share& share_, Hub& hub_) { ///< Before anything of it
+        online = &online_;
+        share = &share_;
+        hub = &hub_;
+    }
+    void OpenOnline();
+    /// In a game: says what to do instead where it looks for Nintendo's servers, or has no use for
+    /// the open room.
+    void NoticeOnline(bool nintendo_asked);
+    [[nodiscard]] QString UserName() const;
+    /// Short news at the top of the window, over a game as well.
+    void Say(const QString& title, const QString& text);
+    /// Finds the room and goes there, or says why not.
+    void JoinTarget(const Hub::Target& target);
+    /// A player from elsewhere holds that controller (from 0): it goes to nobody here.
+    void HoldForGuest(int player, const QString& name, bool in);
+    /// Somebody here holds this one with a controller that is plugged in. (Not with the keyboard:
+    /// it is often a player left from another time, whose place a guest then missed.)
+    [[nodiscard]] bool HoldsPad(int player) const;
     /// The name, the languages and the region, before anything else. `done` as it is left.
     void OpenWelcome(std::function<void()> done);
     /// Gives the controllers plugged in that nobody holds to the players, in order.
@@ -107,7 +130,6 @@ private:
     Row HomeLanguageRow();
     Row GameLanguageRow();
     Row RegionRow();
-    QString UserName() const;
     std::vector<Common::ParamPackage> Pads() const; ///< Plugged in, a pair of Joy-Con once
     std::unique_ptr<PlayerControlPreview> pad_picture; ///< While the buttons are shown
     PadNotice* notice{};
@@ -118,6 +140,27 @@ private:
     Row FrameRateRow(bool own);
     u64 settings_title{}; ///< Whose own settings are shown
 
+    std::vector<Row> OnlineRows();
+    std::vector<Row> ShareRows();
+    void JoinCode(const QString& code);
+    std::vector<Row> HubRows(); ///< Public rooms and friends
+    Row OtherCodeRow(const QString& code);
+    void AskRoom();
+    void ShareInstead();
+    u64 told_game{}; ///< NoticeOnline said it for this one
+    std::vector<Row> InviteRows(); ///< Friends to call, for a host
+    void AskWho(std::function<void(bool open)> host);
+    void OpenPublic();
+    void OpenKnown(const QString& id);
+    void AskKnown(const QString& id, const QString& name);
+    [[nodiscard]] QString Doing(const Hub::Friend& who) const;
+    Hub* hub{};
+    void OpenFriend(const QString& code);
+    void AskFriend(const QString& code);
+    void AgainOnline(); ///< The page, from its first line
+    Online* online{};
+    Share* share{};
+    std::set<int> guest_players;
     void OpenPicture();
     void OpenSound();
     void OpenConsole();

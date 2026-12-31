@@ -24,6 +24,7 @@ namespace Network {
 class Room::RoomImpl {
 public:
     ENetHost* server = nullptr; ///< Network interface.
+    std::unique_ptr<Puncher> puncher;
 
     std::atomic<State> state{State::Closed}; ///< Current state of the room.
     RoomInformation room_information;        ///< Information about this room.
@@ -240,7 +241,7 @@ void Room::RoomImpl::StartLoop() {
     room_thread.emplace([&](std::stop_token stoken) {
         while (state != State::Closed) {
             ENetEvent event;
-            if (enet_host_service(server, &event, 5) > 0) {
+            if (enet_host_service(server, &event, 1) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
                     switch (event.packet->data[0]) {
@@ -838,7 +839,7 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);
     ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
-                                                 ENET_PACKET_FLAG_RELIABLE);
+                                                 ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
 
     const auto& destination_address = remote_ip;
     if (broadcast) { // Send the data to everyone except the sender
@@ -1066,6 +1067,7 @@ bool Room::Create(const std::string& name, const std::string& description,
         return false;
     }
     room_impl->state = State::Open;
+    room_impl->puncher = std::make_unique<Puncher>(room_impl->server);
 
     room_impl->room_information.name = name;
     room_impl->room_information.description = description;
@@ -1125,9 +1127,20 @@ void Room::SetVerifyUID(const std::string& uid) {
     room_impl->verify_uid = uid;
 }
 
+std::optional<Endpoint> Room::Mine() const {
+    return room_impl->puncher ? room_impl->puncher->Mine() : std::nullopt;
+}
+
+void Room::Towards(const Endpoint& guest) {
+    if (room_impl->puncher) {
+        room_impl->puncher->Towards(guest);
+    }
+}
+
 void Room::Destroy() {
     room_impl->state = State::Closed;
     room_impl->room_thread.reset();
+    room_impl->puncher.reset();
 
     if (room_impl->server) {
         enet_host_destroy(room_impl->server);

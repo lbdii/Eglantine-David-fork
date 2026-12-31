@@ -44,6 +44,8 @@ constexpr qreal TileRound = 0.075; ///< Of a picture's side
 QString T(const char* text) {
     const bool french = QLocale{}.language() == QLocale::French;
     static const std::map<std::string_view, const char*> words{
+        {"Play with others",
+         "Jouer à plusieurs"},
         {"less than a minute",
          "moins d'une minute"},
         {"%1 min",
@@ -657,6 +659,8 @@ void HomeView::Accept() {
             return Spread(true);
         case Tool::Controllers:
             return emit ControllersRequested();
+        case Tool::Online:
+            return emit OnlineRequested();
         case Tool::Search:
             return emit RefreshRequested();
         case Tool::Settings:
@@ -1386,8 +1390,8 @@ void HomeView::DrawGrid(QPainter& p, const QRectF& area) {
 void HomeView::DrawDock(QPainter& p, const QRectF& area) {
     const qreal u = Unit(), each = 58 * u, gap = 22 * u, pad = 18 * u;
     constexpr int Many = static_cast<int>(Tool::Count);
-    const std::array<const char*, Many> names{"All games", "Controllers", "Look for new games",
-                                              "Settings", "Quit"};
+    const std::array<const char*, Many> names{"All games",          "Controllers", "Play with others",
+                                              "Look for new games", "Settings",    "Quit"};
     const qreal wide = Many * each + (Many - 1) * gap + 2 * pad;
     const QRectF bar{area.center().x() - wide / 2, area.top() + 14 * u, wide, each + 2 * 10 * u};
     p.setPen(Qt::NoPen);
@@ -1419,6 +1423,17 @@ void HomeView::DrawDock(QPainter& p, const QRectF& area) {
             p.drawLine(at(-7, -2.5), at(-7, 3.5));
             p.drawPoint(at(5, 2.5));
             p.drawPoint(at(9.5, -1.5));
+            break;
+        case Tool::Online: // Two players
+            p.drawEllipse(at(-6, -6), 5 * u, 5 * u);
+            p.drawArc(QRectF{at(-16, 3), QSizeF{20 * u, 20 * u}}, 0, 180 * 16);
+            p.drawArc(QRectF{at(1, -10), QSizeF{9 * u, 9 * u}}, -100 * 16, 220 * 16);
+            p.drawArc(QRectF{at(-1, 3), QSizeF{17 * u, 20 * u}}, 0, 75 * 16);
+            if (online) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor{0x7d, 0xe0, 0x8c});
+                p.drawEllipse(at(19, -19), 6 * u, 6 * u);
+            }
             break;
         case Tool::Search:
             p.drawEllipse(at(-2.5, -2.5), 9 * u, 9 * u);
@@ -1863,10 +1878,29 @@ void HomeView::DrawPanel(QPainter& p) {
 // ---- A question over everything ----
 
 void HomeView::Ask(QString title, QString text, QStringList buttons, int first,
-                   std::function<void(int)> chosen) {
-    asking = Asked{std::move(title), std::move(text), std::move(buttons), first, std::move(chosen)};
+                   std::function<void(int)> chosen, std::vector<int> off) {
+    asking = Asked{std::move(title), std::move(text), std::move(buttons),
+                   first,            std::move(chosen), std::move(off)};
     Chime(HomeSounds::Sound::Move);
     Changed();
+}
+
+const HomeView::Game* HomeView::Find(quint64 program_id) const {
+    for (const auto* const list : {&entries, &others}) {
+        for (const Entry& entry : *list) {
+            if (entry.game.program_id == program_id && program_id != 0) {
+                return &entry.game;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void HomeView::SetOnline(bool on) {
+    if (online != on) {
+        online = on;
+        Changed();
+    }
 }
 
 void HomeView::EndAsking() {
@@ -1892,6 +1926,9 @@ void HomeView::AskKey(int key) {
     case Qt::Key_Return:
     case Qt::Key_Space:
         answer = asking->at;
+        if (asking->Off(answer)) {
+            return Chime(HomeSounds::Sound::Edge);
+        }
         Chime(HomeSounds::Sound::Accept);
         break;
     case Qt::Key_Escape:
@@ -1910,7 +1947,8 @@ void HomeView::AskKey(int key) {
 void HomeView::DrawAsking(QPainter& p) {
     const qreal u = Unit();
     p.fillRect(rect(), QColor{0x1d, 0x04, 0x0b, 205});
-    const qreal wide = std::min(820 * u, width() - 120 * u);
+    const qreal wide =
+        std::min((asking->buttons.size() > 3 ? 1080 : 820) * u, width() - 120 * u);
     const auto wrap = Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap;
     const QRectF room{0, 0, wide, 4000 * u};
     p.setFont(FontOf(30 * u, QFont::Bold));
@@ -1938,6 +1976,7 @@ void HomeView::DrawAsking(QPainter& p) {
     for (int i = 0; i < count; ++i) {
         const QRectF area{in.left() + i * (each + gap), in.bottom() - 60 * u, each, 60 * u};
         answer_areas.push_back(area);
+        p.setOpacity(asking->Off(i) ? 0.35 : 1.0);
         p.setPen(Qt::NoPen);
         p.setBrush(Card);
         p.drawRoundedRect(area, 20 * u, 20 * u);
@@ -1945,6 +1984,7 @@ void HomeView::DrawAsking(QPainter& p) {
         p.drawText(area, Qt::AlignCenter,
                    p.fontMetrics().elidedText(asking->buttons[i], Qt::ElideRight,
                                               static_cast<int>(each - 20 * u)));
+        p.setOpacity(1.0);
         if (i == asking->at) {
             SetRing(area, 20 * u);
         }

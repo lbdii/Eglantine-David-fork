@@ -8,11 +8,13 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "common/announce_multiplayer_room.h"
 #include "common/common_types.h"
 #include "common/socket_types.h"
+#include "network/punch.h"
 #include "network/verify_user.h"
 
 namespace Network {
@@ -127,6 +129,10 @@ public:
                 const std::string& host_username = "", const GameInfo = {},
                 std::unique_ptr<VerifyUser::Backend> verify_backend = nullptr,
                 const BanList& ban_list = {});
+
+    /// How the internet sees the room, and the way opened for a guest (Network::Puncher).
+    [[nodiscard]] std::optional<Endpoint> Mine() const;
+    void Towards(const Endpoint& guest);
 
     /**
      * Sets the verification GUID of the room.

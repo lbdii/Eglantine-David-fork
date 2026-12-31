@@ -177,6 +177,10 @@ add_executable(yuzu
     home/french.h
     home/game_bar.cpp home/game_bar.h
     home/pad_notice.cpp home/pad_notice.h
+    home/hub.cpp home/hub.h
+    home/online.cpp home/online.h home/online_code.h
+    home/port_opener.cpp home/port_opener.h
+    home/share.cpp home/share.h home/share_view.cpp home/share_view.h
     home/home_sounds.cpp home/home_sounds.h
     home/home_menus.cpp home/home_menus.h
     home/home_view.cpp home/home_view.h

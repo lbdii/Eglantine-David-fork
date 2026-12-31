@@ -197,6 +197,7 @@ enum class SocketLevel : u32 {
 
 enum class OptName : u32 {
     REUSEADDR = 0x4,
+    REUSEPORT = 0x200,
     KEEPALIVE = 0x8,
     BROADCAST = 0x20,
     LINGER = 0x80,

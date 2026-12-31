@@ -98,6 +98,9 @@ public:
     bool IsOpened() const override;
 
 private:
+    /// A socket that sends before it is bound gets a port of its own
+    void BindIfNeeded();
+
     /// Expects packets_mutex to be held
     bool MatchesPacket(const ProxyPacket& packet) const;
 
@@ -114,6 +117,7 @@ private:
     u32 receive_timeout = 0;
     bool is_bound = false;
     SockAddrIn local_endpoint{};
+    std::optional<SockAddrIn> peer; ///< The only one a connected datagram socket talks to
     bool blocking = true;
     std::queue<ProxyPacket> received_packets;
     std::size_t front_read_offset = 0; ///< Bytes of the front TCP packet that were already read

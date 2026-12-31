@@ -22,6 +22,12 @@ public:
     /// `player` from 0, below 0 for a controller nobody holds.
     void Show(int player, const QString& device);
 
+    /// Any other short news, with a letter in the disc.
+    void Say(const QString& title, const QString& text);
+
+    /// Advice on several lines, which stays longer.
+    void Advise(const QString& title, const QString& text);
+
     /// "DS5 controller" for "DualSense Controller 0".
     static QString DeviceName(const QString& sdl_name);
 
@@ -33,9 +39,13 @@ private:
         int player;
         QString device;
         qint64 since;
+        QString title{};  ///< Of Say
+        bool long_{};     ///< Of Advise
+        int height{62};
     };
     void Step();
     void Place();
+    void Push(Line line);
 
     QPointer<QWidget> over;
     std::vector<Line> lines;

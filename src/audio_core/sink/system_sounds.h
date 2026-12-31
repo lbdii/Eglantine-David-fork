@@ -15,4 +15,7 @@ namespace AudioCore::Sink {
 /// returned false, for silence, during three seconds. Returns false when no device opens.
 bool PlaySystemSounds(std::function<bool(std::span<s16>)> fill, std::stop_token stop);
 
+/// The same with left and right, until told to stop.
+bool PlaySystemStream(std::function<void(std::span<s16>)> fill, std::stop_token stop);
+
 } // namespace AudioCore::Sink

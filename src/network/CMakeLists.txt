@@ -8,6 +8,10 @@ add_library(network STATIC
     announce_multiplayer_session.cpp
     announce_multiplayer_session.h
     network.cpp
+    punch.cpp
+    punch.h
+    share_link.cpp
+    share_link.h
     network.h
     packet.cpp
     packet.h

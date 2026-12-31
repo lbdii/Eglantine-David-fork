@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include <boost/intrusive/rbtree.hpp>
-
 #include "common/common_funcs.h"
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_spin_lock.h"
@@ -19,20 +17,13 @@ public:
     YUZU_NON_COPYABLE(KAutoObjectWithListContainer);
     YUZU_NON_MOVEABLE(KAutoObjectWithListContainer);
 
-    using ListType = boost::intrusive::rbtree<KAutoObjectWithList>;
-
-    KAutoObjectWithListContainer(KernelCore& kernel) : m_lock(), m_object_list() {}
+    explicit KAutoObjectWithListContainer(KernelCore&) {}
 
     void Initialize() {}
     void Finalize() {}
 
     void Register(KAutoObjectWithList* obj);
     void Unregister(KAutoObjectWithList* obj);
-    size_t GetOwnedCount(KProcess* owner);
-
-private:
-    KSpinLock m_lock;
-    ListType m_object_list;
 };
 
 } // namespace Kernel

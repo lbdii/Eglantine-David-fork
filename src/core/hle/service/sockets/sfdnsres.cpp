@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -100,6 +101,22 @@ static bool IsBlockedHost(const std::string& host) {
     return std::any_of(
         blockedDomains.begin(), blockedDomains.end(),
         [&host](const std::string& domain) { return host.find(domain) != std::string::npos; });
+}
+
+static std::atomic<bool> online_asked{false};
+
+bool TakeNintendoOnlineAsked() {
+    return online_asked.exchange(false, std::memory_order_relaxed);
+}
+
+/// Notes the servers where players meet (NPLN, NEX and the probes of the way), not those of the
+/// news, the time or the statistics, which games ask for by themselves.
+static void NoteOnline(const std::string& host) {
+    if (host.find(".npln.") != std::string::npos || host.starts_with("nncs") ||
+        host.find(".n.n.srv.") != std::string::npos ||
+        host.find(".s.n.srv.") != std::string::npos) {
+        online_asked.store(true, std::memory_order_relaxed);
+    }
 }
 
 static NetDbError GetAddrInfoErrorToNetDbError(GetAddrInfoError result) {
@@ -204,6 +221,7 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
 
     // Prevent resolution of Nintendo servers
     if (IsBlockedHost(host)) {
+        NoteOnline(host);
         LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
         return {0, GetAddrInfoError::AGAIN};
     }
@@ -320,6 +338,7 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
 
     // Prevent resolution of Nintendo servers
     if (IsBlockedHost(host)) {
+        NoteOnline(host);
         LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
         return {0, GetAddrInfoError::AGAIN};
     }

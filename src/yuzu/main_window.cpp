@@ -55,11 +55,16 @@
 #include "core/launch_timestamp_cache.h"
 #include "qt_common/util/game_art.h"
 #include "yuzu/game/game_artwork.h"
+#include "input_common/drivers/keyboard.h"
+#include "input_common/drivers/virtual_gamepad.h"
 #include "yuzu/home/console_settings.h"
 #include "yuzu/home/fork_updater.h"
 #include "yuzu/home/fork_version.h"
 #include "yuzu/home/game_bar.h"
 #include "yuzu/home/home_menus.h"
+#include "yuzu/home/online.h"
+#include "yuzu/home/share.h"
+#include "yuzu/home/share_view.h"
 #include "yuzu/home/home_view.h"
 #include "yuzu/util/controller_navigation.h"
 #include "yuzu/music_extract_dialog.h"
@@ -150,6 +155,7 @@
 #include <QMimeData>
 #include <QPalette>
 #include <QPointer>
+#include <QProcess>
 #include <QProgressDialog>
 #include <QSaveFile>
 #include <QScreen>
@@ -220,6 +226,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/sockets/sfdnsres.h"
 #include "core/hle/service/am/frontend/applet_web_browser_types.h"
 
 #include "core/file_sys/card_image.h"
@@ -695,6 +702,336 @@ void MainWindow::WelcomeOrUpdate() {
         OnSaveConfig();
         QTimer::singleShot(600, this, look);
     });
+}
+
+/// Ties the shared game to the controllers, the home and the rest.
+void MainWindow::InitializeShare() {
+    using Core::HID::DeviceIndex;
+    auto& hid = QtCommon::system->HIDCore();
+    // The one that plays here: a guest's own.
+    const auto own = [&hid] {
+        auto* const handheld = hid.GetEmulatedController(Core::HID::NpadIdType::Handheld);
+        auto* const first = hid.GetEmulatedController(Core::HID::NpadIdType::Player1);
+        return !first->IsConnected(true) && handheld->IsConnected(true) ? handheld : first;
+    };
+    Share::Hooks hooks;
+    hooks.free = [this](size_t player) { return !home_menus->HoldsPad(static_cast<int>(player)); };
+    // The guests' controllers are written down while they are there: after a program that didn't end
+    // well, they would stay among the players.
+    const auto held_file = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "guests.txt";
+    const QString held_name = QString::fromStdString(Common::FS::PathToUTF8String(held_file));
+    if (QFile left{held_name}; left.open(QIODevice::ReadOnly)) {
+        for (const QByteArray& each : left.readAll().split(' ')) {
+            const int player = each.toInt();
+            if (player > 0 && player < 8) {
+                Settings::values.players.GetValue()[player].connected = false;
+                hid.GetEmulatedControllerByIndex(player)->Disconnect();
+            }
+        }
+        left.close();
+        left.remove();
+    }
+    hooks.connect = [&hid, held_name, held = std::make_shared<std::set<size_t>>()](size_t player,
+                                                                                   bool in) {
+        in ? void(held->insert(player)) : void(held->erase(player));
+        if (QFile kept{held_name}; held->empty()) {
+            kept.remove();
+        } else if (kept.open(QIODevice::WriteOnly)) {
+            for (const size_t each : *held) {
+                kept.write(QByteArray::number(static_cast<qulonglong>(each)) + ' ');
+            }
+        }
+        // In the settings as well: a game that starts reads them again.
+        auto& kept = Settings::values.players.GetValue()[player];
+        kept.connected = in;
+        auto* const controller = hid.GetEmulatedControllerByIndex(player);
+        if (in) {
+            kept.controller_type = Settings::ControllerType::ProController;
+            controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+            controller->Connect();
+        } else {
+            controller->Disconnect();
+        }
+    };
+    hooks.playing = [this] { return emulation_running; };
+    hooks.press = [this, last = std::make_shared<std::array<std::atomic<u32>, 10>>()](
+                      size_t player, const Share::Pad& pad) {
+        auto* const virtual_pad = input_subsystem->GetVirtualGamepad();
+        const auto down = [&](int bit) { return (pad.buttons >> bit & 1) != 0; };
+        // NpadButton and VirtualButton are in the same order up to the directions.
+        for (int button = 0; button < 16; ++button) {
+            virtual_pad->SetButtonState(player, button, down(button));
+        }
+        constexpr std::array<std::pair<int, int>, 4> sides{{{24, 16}, {25, 17}, {26, 20}, {27, 21}}};
+        for (const auto& [bit, button] : sides) {
+            virtual_pad->SetButtonState(player, button, down(bit));
+        }
+        const auto unit = [](s16 value) { return std::clamp(value / 32767.0f, -1.0f, 1.0f); };
+        virtual_pad->SetStickPosition(player, 0, unit(pad.sticks[0]), unit(pad.sticks[1]));
+        virtual_pad->SetStickPosition(player, 1, unit(pad.sticks[2]), unit(pad.sticks[3]));
+        const u32 before = (*last)[player].exchange(pad.time);
+        const u32 gone = pad.time - before;
+        if (gone != 0 && gone < 1'000'000) {
+            virtual_pad->SetMotionState(player, gone, pad.gyro[0], pad.gyro[1], pad.gyro[2],
+                                        pad.accel[0], pad.accel[1], pad.accel[2]);
+        }
+    };
+    hooks.rumble = [&hid](size_t player) {
+        const auto* const controller = hid.GetEmulatedControllerByIndex(player);
+        const auto left = controller->GetActualVibrationValue(DeviceIndex::Left);
+        const auto right = controller->GetActualVibrationValue(DeviceIndex::Right);
+        return std::array<float, 2>{(std::max)(left.low_amplitude, right.low_amplitude),
+                                    (std::max)(left.high_amplitude, right.high_amplitude)};
+    };
+    hooks.read = [this, own] {
+        Share::Pad pad;
+        if (share_view->Asking()) {
+            return pad;
+        }
+        const auto* const controller = own();
+        pad.buttons = static_cast<u64>(controller->GetNpadButtons().raw);
+        const auto sticks = controller->GetSticks();
+        const auto whole = [](s32 value) {
+            return static_cast<s16>(std::clamp(value, -32767, 32767));
+        };
+        pad.sticks = {whole(sticks.left.x), whole(sticks.left.y), whole(sticks.right.x),
+                      whole(sticks.right.y)};
+        const auto motion = controller->GetMotions()[0];
+        pad.gyro = {motion.gyro[0], motion.gyro[1], motion.gyro[2]};
+        pad.accel = {motion.accel[0], motion.accel[1], motion.accel[2]};
+        return pad;
+    };
+    hooks.shake = [own](float low, float high) {
+        const Core::HID::VibrationValue value{
+            .low_amplitude = low,
+            .low_frequency = 160.0f,
+            .high_amplitude = high,
+            .high_frequency = 320.0f,
+        };
+        own()->SetVibration(DeviceIndex::Left, value);
+        own()->SetVibration(DeviceIndex::Right, value);
+    };
+    share = new Share(QString::fromStdString(Common::FS::PathToUTF8String(
+                          Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir))),
+                      std::move(hooks), hub, this);
+    share_view = new ShareView(
+        *share,
+        [this](int key, bool down) {
+            auto* const keyboard = input_subsystem->GetKeyboard();
+            if (key == 0) {
+                keyboard->ReleaseAllKeys();
+            } else {
+                down ? keyboard->PressKey(key) : keyboard->ReleaseKey(key);
+            }
+        },
+        home_view);
+    connect(share, &Share::Changed, home_view, [this] {
+        const Share::State now = share->Now();
+        home_view->SetOnline(now == Share::State::Hosting ||
+                             online->Now() == Online::State::Hosting ||
+                             online->Now() == Online::State::Joined);
+        if (now == Share::State::Joined) {
+            online->PlayedWith(share->Code());
+            PreventOSSleep();
+        } else if (!emulation_running) {
+            AllowOSSleep();
+        }
+        home_view->Reload();
+    });
+    connect(share, &Share::Failed, home_view, [this](const QString& why) {
+        home_view->Ask(HomeText("Play with others", "Jouer à plusieurs"), why,
+                       {QStringLiteral("OK")}, 0, [this](int) { home_view->EndAsking(); });
+    });
+    // Tests of a room by two copies on one computer. EDEN_NX2_ROOM=host:<file> opens one and writes
+    // its code there, guest:<file> waits for it and joins. EDEN_NX2_SECOND=<exe>|<game> starts the
+    // second copy.
+    if (const char* const second = std::getenv("EDEN_NX2_SECOND")) {
+        const QStringList what = QString::fromUtf8(second).split(QLatin1Char{'|'});
+        if (what.size() == 2) {
+            const QString folder = QFileInfo{what[0]}.absolutePath();
+            auto* const process = new QProcess(this);
+            auto surroundings = QProcessEnvironment::systemEnvironment();
+            for (const QString& name : surroundings.keys()) {
+                if (name.startsWith(QStringLiteral("EDEN_"))) { // It has its own.
+                    surroundings.remove(name);
+                }
+            }
+            process->setProcessEnvironment(surroundings);
+            process->setProgram(what[0]);
+            process->setArguments({QStringLiteral("-g"), what[1]});
+            process->setWorkingDirectory(folder);
+            process->startDetached();
+        }
+    }
+    if (const char* const room = std::getenv("EDEN_NX2_ROOM")) {
+        const QString text = QString::fromUtf8(room);
+        const QString file = text.section(QLatin1Char{':'}, 1);
+        auto* const timer = new QTimer(this);
+        const bool host = text.startsWith(QStringLiteral("host"));
+        if (host) {
+            QFile::remove(file);
+        }
+        connect(timer, &QTimer::timeout, this, [this, timer, file, host] {
+            QFile kept{file};
+            if (host) {
+                if (online->Now() == Online::State::Off) {
+                    online->Host(QStringLiteral("Premier"), false);
+                } else if (!online->Code().isEmpty() && kept.open(QIODevice::WriteOnly)) {
+                    kept.write(online->Code().toUtf8());
+                    timer->stop();
+                }
+            } else if (online->Now() == Online::State::Off && kept.open(QIODevice::ReadOnly)) {
+                online->Join(QString::fromUtf8(kept.readAll()), QStringLiteral("Second"));
+            }
+            LOG_INFO(Frontend, "Rooms: test, state {}, {} members",
+                     static_cast<int>(online->Now()), online->Members().size());
+        });
+        timer->start(2000);
+    }
+    if (std::getenv("EDEN_NX2_SHARE_HOST") != nullptr) { // Tests: shared from the start
+        if (*std::getenv("EDEN_NX2_SHARE_HOST") == '2') { // By the server, like anybody
+            hub->Enable(true);
+        }
+        QTimer::singleShot(6000, share, [this] {
+            share->Host(false);
+            connect(share, &Share::Changed, this, [this] {
+                LOG_INFO(Frontend, "Shared screen: code ready {}, {} guests, {}",
+                         !share->Code().isEmpty(), share->Players().size(),
+                         share->Warning().toStdString());
+                static Share* guest = nullptr; // One of our own, that only counts
+                if (guest != nullptr || share->Code().isEmpty()) {
+                    return;
+                }
+                Share::Hooks none;
+                none.free = [](size_t) { return false; };
+                none.connect = [](size_t, bool) {};
+                none.press = [](size_t, const Share::Pad&) {};
+                none.rumble = [](size_t) { return std::array<float, 2>{}; };
+                none.read = [] { return Share::Pad{}; };
+                none.shake = [](float, float) {};
+                auto* const own = new Hub(QDir::tempPath(), share);
+                guest = new Share(QDir::tempPath(), std::move(none), own, share);
+                connect(guest, &Share::Failed, share, [](const QString& why) {
+                    LOG_ERROR(Frontend, "Shared screen, guest: {}", why.toStdString());
+                });
+                auto* const count = new std::atomic<int>{};
+                connect(guest, &Share::NewPicture, share, [count] { ++*count; },
+                        Qt::DirectConnection);
+                auto* const timer = new QTimer(guest);
+                connect(timer, &QTimer::timeout, share, [count] {
+                    LOG_INFO(Frontend, "Shared screen, guest: {:.1f} pictures/s, {} px high, {} ms",
+                             count->exchange(0) / 10.0, guest->Picture().height(), guest->Ping());
+                });
+                timer->start(10000);
+                // EDEN_NX2_SHARE_LEAVE=<s>: goes away after that, comes back 12 s later, and again.
+                if (const char* const leaves = std::getenv("EDEN_NX2_SHARE_LEAVE")) {
+                    auto* const away = new QTimer(guest);
+                    connect(away, &QTimer::timeout, share, [this] {
+                        if (guest->Now() != Share::State::Joined) {
+                            return;
+                        }
+                        LOG_INFO(Frontend, "Shared screen, guest: goes away");
+                        guest->Leave();
+                        QTimer::singleShot(12000, share, [this] {
+                            LOG_INFO(Frontend, "Shared screen, guest: comes back, game {}",
+                                     QtCommon::emu_thread && QtCommon::emu_thread->IsRunning()
+                                         ? "running"
+                                         : "held");
+                            guest->Join(share->Code(), QStringLiteral("Essai"));
+                            QTimer::singleShot(4000, share, [] {
+                                LOG_INFO(Frontend, "Shared screen, guest: back, game {}",
+                                         QtCommon::emu_thread && QtCommon::emu_thread->IsRunning()
+                                             ? "running"
+                                             : "held");
+                            });
+                        });
+                    });
+                    away->start((std::max)(std::atoi(leaves), 5) * 1000);
+                }
+                if (!hub->Connected()) {
+                    guest->Join(share->Code(), QStringLiteral("Essai"));
+                    return;
+                }
+                own->Enable(true);
+                QTimer::singleShot(8000, share, [this] {
+                    LOG_INFO(Frontend, "Shared screen, guest: comes by the server");
+                    guest->JoinThrough({.code = share->Code()}, QStringLiteral("Essai"));
+                });
+            });
+        });
+    }
+    connect(share, &Share::Changed, this, &MainWindow::FollowMissingGuests);
+    connect(share, &Share::PlayerCame, home_menus, [this](size_t player, const QString& name) {
+        home_menus->HoldForGuest(static_cast<int>(player), name, true);
+    });
+    connect(share, &Share::PlayerLeft, home_menus, [this](size_t player, const QString& name) {
+        home_menus->HoldForGuest(static_cast<int>(player), name, false);
+    });
+}
+
+void MainWindow::AskSwitch1Files() {
+    if (home_view->Console() != 1 || emulation_running || boot_in_progress ||
+        home_view->Asking()) {
+        return;
+    }
+    const bool keys = ContentManager::AreKeysPresent();
+    const bool firmware = CheckFirmwarePresence();
+    if (keys && firmware) {
+        return;
+    }
+    const auto install = [this](void (MainWindow::*how)()) {
+        home_view->EndAsking(); // The files are chosen on a page under it.
+        (this->*how)();
+        const bool complete = ContentManager::AreKeysPresent() && CheckFirmwarePresence();
+        if (complete && home_view->Console() == 1 && !home_view->Asking()) {
+            // Stays, for the button that has just come to life.
+            return ShowSwitch1Files(true, true);
+        }
+        AskSwitch1Files();
+    };
+    switch1_install = install;
+    ShowSwitch1Files(keys, firmware);
+}
+
+void MainWindow::ShowSwitch1Files(bool keys, bool firmware) {
+    const QString done = HomeText("installed", "installé");
+    const QString missing = HomeText("missing", "à installer");
+    std::vector<int> off;
+    if (keys) {
+        off.push_back(1);
+    }
+    if (firmware || !keys) { // It is read with the keys.
+        off.push_back(2);
+    }
+    if (!keys || !firmware) {
+        off.push_back(3);
+    }
+    home_view->Ask(
+        HomeText("Switch 1 games need two things", "Les jeux Switch 1 ont besoin de deux choses"),
+        HomeText("The keys and the firmware of your own console. They are installed once.\n\n"
+                 "Keys: %1\nFirmware: %2",
+                 "Les clés et le firmware de votre propre console. Ils s'installent une seule "
+                 "fois.\n\nClés : %1\nFirmware : %2")
+            .arg(keys ? HomeText("installed", "installées") : missing, firmware ? done : missing),
+        {HomeText("Back to Switch 2", "Retour Switch 2"), HomeText("Install the keys", "Installer les clés"),
+         HomeText("Install the firmware", "Installer le firmware"), HomeText("Go on", "Continuer")},
+        !keys ? 1 : !firmware ? 2 : 3,
+        [this](int answer) {
+            switch (answer) {
+            case 1:
+                return switch1_install(&MainWindow::OnInstallDecryptionKeys);
+            case 2:
+                return switch1_install(&MainWindow::OnInstallFirmware);
+            case 3:
+                home_view->EndAsking();
+                return;
+            default:
+                home_view->EndAsking();
+                home_view->ShowConsole(2);
+                return;
+            }
+        },
+        std::move(off));
 }
 
 void MainWindow::LookForUpdate(bool asked) {
@@ -1743,11 +2080,55 @@ void MainWindow::InitializeHome() {
             ConsoleSettings::Use(console);
             UpdateStatusButtons();
         }
+        AskSwitch1Files();
+    });
+    const QString kept_in = QString::fromStdString(Common::FS::PathToUTF8String(
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir)));
+    hub = new Hub(kept_in, this);
+    hub->SetName(home_menus->UserName());
+    connect(hub, &Hub::Changed, home_view, [this] { home_view->Reload(); });
+    connect(hub, &Hub::Asked, home_menus, [this](const QString&, const QString& name) {
+        home_menus->Say(name, HomeText("wants to be your friend", "veut être votre ami"));
+    });
+    connect(hub, &Hub::Invited, home_menus,
+            [this](const QString& id, const QString& name, const QString& game) {
+                const QString what =
+                    game.isEmpty() ? HomeText("invites you to play", "vous invite à jouer")
+                                   : HomeText("invites you: %1", "vous invite : %1").arg(game);
+                home_menus->Say(name, what);
+                if (!home_view->isVisible() || home_view->Asking() || share_view->isVisible()) {
+                    return; // It waits on the page of the rooms.
+                }
+                home_view->Ask(name, what,
+                               {HomeText("Join", "Rejoindre"), HomeText("Later", "Plus tard")}, 0,
+                               [this, id](int answer) {
+                                   home_view->EndAsking();
+                                   if (answer == 0) {
+                                       hub->Forget(id);
+                                       home_menus->JoinTarget({.host = id});
+                                   }
+                               });
+            });
+    online = new Online(kept_in, hub, this);
+    connect(home_view, &HomeView::OnlineRequested, home_menus,
+            [this] { home_menus->OpenOnline(); });
+    InitializeShare();
+    home_menus->SetOnline(*online, *share, *hub);
+    connect(online, &Online::Changed, home_view, [this] {
+        home_view->SetOnline(online->Now() == Online::State::Hosting ||
+                             online->Now() == Online::State::Joined ||
+                             share->Now() == Share::State::Hosting);
+        home_view->Reload();
+    });
+    connect(online, &Online::Failed, home_view, [this](const QString& why) {
+        home_view->Ask(HomeText("Play with others", "Jouer à plusieurs"), why,
+                       {QStringLiteral("OK")}, 0, [this](int) { home_view->EndAsking(); });
     });
     auto* const controllers = new QTimer(this);
     connect(controllers, &QTimer::timeout, home_menus, [this] {
         home_menus->AssignControllers();
         home_menus->NoticeControllers();
+        home_menus->NoticeOnline(Service::Sockets::TakeNintendoOnlineAsked());
     });
     controllers->start(1500);
     connect(home_view, &HomeView::SettingsRequested, home_menus, &HomeMenus::OpenSettings);
@@ -2098,6 +2479,8 @@ void MainWindow::HandleHomeKey(int key) {
         DriveDialog(over, key);
     } else if (boot_in_progress && !home_view->Asking()) {
         return;
+    } else if (share_view->isVisible()) {
+        share_view->HandleKey(key);
     } else if (home_view->isVisible()) {
         if (isActiveWindow()) {
             home_view->HandleKey(key);
@@ -2193,6 +2576,57 @@ void MainWindow::ShowHomeOverGame() {
     home_view->SetRunning(running_program_id);
     discord_rpc->SetAway(true);
     UpdateHome();
+}
+
+/// A guest of the shared game went away: the game waits, held on the home, until they are back or
+/// this player goes on without them.
+void MainWindow::FollowMissingGuests() {
+    const QStringList names = share->Missing();
+    if (names.isEmpty() || !emulation_running) {
+        if (std::exchange(asking_missing, false)) {
+            home_view->EndAsking();
+        }
+        missing_asked.clear();
+        if (std::exchange(held_for_guests, false)) {
+            ResumeFromHome();
+        }
+        return;
+    }
+    // Not over the loading screen, which Home would close, nor over another question.
+    if (boot_in_progress || loading_screen->isVisible() ||
+        (home_view->Asking() && !asking_missing)) {
+        QTimer::singleShot(700, this, &MainWindow::FollowMissingGuests);
+        return;
+    }
+    if (!home_over_game) {
+        ShowHomeOverGame();
+        held_for_guests = home_over_game;
+    }
+    if (asking_missing && names == missing_asked) {
+        return;
+    }
+    missing_asked = names;
+    asking_missing = true;
+    home_view->Ask(
+        HomeText("Waiting for %1", "En attente de %1").arg(names.join(QStringLiteral(", "))),
+        HomeText("The game is paused, and goes on by itself as soon as they are back: they only "
+                 "have to join you again.",
+                 "La partie est en pause et reprendra toute seule dès son retour : il lui suffit de "
+                 "vous rejoindre à nouveau."),
+        {HomeText("Go on without waiting", "Continuer sans attendre"),
+         HomeText("Stop sharing", "Arrêter le partage")},
+        0, [this](int answer) {
+            asking_missing = false;
+            home_view->EndAsking();
+            missing_asked.clear();
+            if (answer == 0) {
+                share->GoOn();
+            } else if (answer == 1) {
+                share->Leave();
+            } else {
+                FollowMissingGuests(); // It has to be one of them.
+            }
+        });
 }
 
 void MainWindow::ResumeFromHome() {
@@ -2571,6 +3005,7 @@ void MainWindow::FillHome() {
     };
     visit(visit, QModelIndex{});
     home_view->SetGames(std::move(games));
+    QTimer::singleShot(0, this, &MainWindow::AskSwitch1Files); // Opened on that row
     LOG_INFO(Frontend, "Console home: {} games", seen.size());
 }
 
@@ -7146,6 +7581,14 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
 
 void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view title_version,
                                    std::string_view gpu_vendor) {
+    if (share != nullptr) {
+        const QString title =
+            QString::fromUtf8(title_name.data(), static_cast<qsizetype>(title_name.size()));
+        share->SetTitle(title);
+        hub->SetGame({title, title.isEmpty()
+                                 ? 0
+                                 : QtCommon::system->GetApplicationProcessProgramID()});
+    }
     static const std::string build_id = std::string{Common::g_build_id};
     static const std::string yuzu_title = fmt::format("{} {}", ForkName, ForkVersion);
 
@@ -7749,6 +8192,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     LOG_INFO(Frontend, "Closing frontend after emulation cleanup");
+    share->Leave(); // Gives the controllers back before the settings are written
+    online->Leave();
 
 #ifdef YUZU_ENABLE_MCP
     // While the event loop still runs: in-flight requests may be waiting for this thread.

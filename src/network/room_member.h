@@ -13,6 +13,7 @@
 #include "common/announce_multiplayer_room.h"
 #include "common/common_types.h"
 #include "common/socket_types.h"
+#include "network/punch.h"
 #include "network/room.h"
 
 namespace Network {
@@ -165,6 +166,10 @@ public:
               const IPv4Address& preferred_fake_ip = NoPreferredIP,
               const std::string& password = "", const std::string& token = "");
 
+    /// Joins a room whose way is found with its host's help, see Network::Puncher. Blocks for some
+    /// seconds, like Join.
+    void JoinThrough(const std::string& nickname, const Meet& meet);
+
     /**
      * Sends a Proxy packet to the room.
      * @param packet The WiFi packet to send.
@@ -286,6 +291,11 @@ public:
     void Leave();
 
 private:
+    void Prepare();
+    [[nodiscard]] bool Connect(const Endpoint& to);
+    void Enter(const std::string& nick, const IPv4Address& preferred_fake_ip,
+               const std::string& password, const std::string& token);
+
     class RoomMemberImpl;
     std::unique_ptr<RoomMemberImpl> room_member_impl;
 };

@@ -22,6 +22,7 @@
 #include "yuzu/multiplayer/host_room.h"
 #include "yuzu/multiplayer/lobby.h"
 #include "yuzu/multiplayer/message.h"
+#include "yuzu/home/online.h"
 #include "yuzu/multiplayer/state.h"
 #include "yuzu/util/clickable_label.h"
 
@@ -156,7 +157,9 @@ void MultiplayerState::OnNetworkStateChanged(const Network::RoomMember::State& s
     if (state == Network::RoomMember::State::Joined ||
         state == Network::RoomMember::State::Moderator) {
 
-        OnOpenNetworkRoom();
+        if (!Online::Working()) { // Else the home shows it.
+            OnOpenNetworkRoom();
+        }
         SetNotificationStatus(NotificationStatus::Connected);
     } else {
         SetNotificationStatus(NotificationStatus::Disconnected);
@@ -167,6 +170,9 @@ void MultiplayerState::OnNetworkStateChanged(const Network::RoomMember::State& s
 
 void MultiplayerState::OnNetworkError(const Network::RoomMember::Error& error) {
     LOG_DEBUG(Frontend, "Network Error: {}", Network::GetErrorStr(error));
+    if (Online::Working()) {
+        return;
+    }
     switch (error) {
     case Network::RoomMember::Error::LostConnection:
         NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::LOST_CONNECTION);

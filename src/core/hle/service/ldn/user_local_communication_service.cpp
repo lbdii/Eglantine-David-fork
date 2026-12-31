@@ -49,7 +49,7 @@ IUserLocalCommunicationService::IUserLocalCommunicationService(Core::System& sys
             {206, D<&IUserLocalCommunicationService::SetAdvertiseData>, "SetAdvertiseData"},
             {207, D<&IUserLocalCommunicationService::SetStationAcceptPolicy>, "SetStationAcceptPolicy"},
             {208, D<&IUserLocalCommunicationService::AddAcceptFilterEntry>, "AddAcceptFilterEntry"},
-            {209, nullptr, "ClearAcceptFilter"},
+            {209, D<&IUserLocalCommunicationService::ClearAcceptFilter>, "ClearAcceptFilter"},
             {300, D<&IUserLocalCommunicationService::OpenStation>, "OpenStation"},
             {301, D<&IUserLocalCommunicationService::CloseStation>, "CloseStation"},
             {302, D<&IUserLocalCommunicationService::Connect>, "Connect"},
@@ -84,14 +84,14 @@ Result IUserLocalCommunicationService::GetState(Out<State> out_state) {
         *out_state = lan_discovery.GetState();
     }
 
-    LOG_INFO(Service_LDN, "called, state={}", *out_state);
+    LOG_DEBUG(Service_LDN, "called, state={}", *out_state);
 
     R_SUCCEED();
 }
 
 Result IUserLocalCommunicationService::GetNetworkInfo(
     OutLargeData<NetworkInfo, BufferAttr_HipcPointer> out_network_info) {
-    LOG_INFO(Service_LDN, "called");
+    LOG_DEBUG(Service_LDN, "called");
 
     R_RETURN(lan_discovery.GetNetworkInfo(*out_network_info));
 }
@@ -120,7 +120,7 @@ Result IUserLocalCommunicationService::GetIpv4Address(Out<Ipv4Address> out_curre
 
 Result IUserLocalCommunicationService::GetDisconnectReason(
     Out<DisconnectReason> out_disconnect_reason) {
-    LOG_INFO(Service_LDN, "called");
+    LOG_DEBUG(Service_LDN, "called");
 
     *out_disconnect_reason = lan_discovery.GetDisconnectReason();
     R_SUCCEED();
@@ -186,7 +186,7 @@ Result IUserLocalCommunicationService::ScanPrivate(
     LOG_INFO(Service_LDN, "called, channel={}, filter_scan_flag={}, filter_network_type={}",
              channel, scan_filter.flag, scan_filter.network_type);
 
-    R_UNLESS(out_network_info.empty(), ResultBadInput);
+    R_UNLESS(!out_network_info.empty(), ResultBadInput);
     R_RETURN(lan_discovery.Scan(out_network_info, *network_count, scan_filter));
 }
 
@@ -248,6 +248,11 @@ Result IUserLocalCommunicationService::SetStationAcceptPolicy(AcceptPolicy accep
 }
 
 Result IUserLocalCommunicationService::AddAcceptFilterEntry(MacAddress mac_address) {
+    LOG_WARNING(Service_LDN, "(STUBBED) called");
+    R_SUCCEED();
+}
+
+Result IUserLocalCommunicationService::ClearAcceptFilter() {
     LOG_WARNING(Service_LDN, "(STUBBED) called");
     R_SUCCEED();
 }

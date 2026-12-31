@@ -2003,6 +2003,8 @@ Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<cons
         }
         return result;
     }
+    case OptName::REUSEPORT: // Asked for by the games' local wireless; one copy of the game here
+        return Errno::SUCCESS;
     case OptName::NOSIGPIPE:
         LOG_WARNING(Service, "(STUBBED) setting NOSIGPIPE to {}", value);
         return Errno::SUCCESS;

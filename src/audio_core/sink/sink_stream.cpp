@@ -18,6 +18,7 @@
 #include "audio_core/audio_core.h"
 #include "audio_core/common/common.h"
 #include "audio_core/sink/sink_stream.h"
+#include "audio_core/sink/sound_share.h"
 #include "common/common_types.h"
 #include "common/fixed_point.h"
 #include "common/scope_exit.h"
@@ -237,6 +238,8 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     }
 
     std::memcpy(last_frame.data(), &output_buffer[(frames_written - 1) * frame_size], frame_size_bytes);
+
+    SoundSender::Give(this, output_buffer.first(num_frames * frame_size), num_channels);
 
     // EDEN_NX2_AUDIO_LEVEL: log the output peak about every two seconds (is a game audible?).
     if (static const bool meter = std::getenv("EDEN_NX2_AUDIO_LEVEL") != nullptr; meter) {

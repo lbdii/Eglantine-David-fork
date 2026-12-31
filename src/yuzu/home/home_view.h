@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <optional>
@@ -95,14 +96,19 @@ public:
     void SetRunning(quint64 program_id);
     /// A message over everything, that keeps the keys away; empty to take it off.
     void SetMessage(QString text);
-    /// A question over everything; `chosen` gets the button, or -1 for B.
+    /// A question over everything; `chosen` gets the button, or -1 for B. `off`: the buttons that
+    /// are grey and do nothing.
     void Ask(QString title, QString text, QStringList buttons, int first,
-             std::function<void(int)> chosen);
+             std::function<void(int)> chosen, std::vector<int> off = {});
     /// Onto the button that goes on, else the first thing that does something
     void ChooseMain();
     [[nodiscard]] int RowCount() const {
         return static_cast<int>(rows.size());
     }
+    /// The game of that number, on whichever console; none when it isn't here.
+    [[nodiscard]] const Game* Find(quint64 program_id) const;
+    /// With other players: a mark on the button.
+    void SetOnline(bool on);
     void EndAsking(); ///< It has been answered elsewhere
     [[nodiscard]] bool Asking() const {
         return asking.has_value();
@@ -123,6 +129,7 @@ signals:
     void OptionsRequested(const HomeView::Game& game);
     void SettingsRequested();
     void ControllersRequested();
+    void OnlineRequested();
     void QuitRequested();
     void AddFolderRequested();
     void RefreshRequested();
@@ -143,7 +150,7 @@ protected:
 
 private:
     enum class Zone { Games, Dock, Tabs };
-    enum class Tool { AllGames, Controllers, Search, Settings, Quit, Count };
+    enum class Tool { AllGames, Controllers, Online, Search, Settings, Quit, Count };
     struct Entry {
         Game game;
         qint64 last_played{}; ///< Seconds since 1970, 0: never
@@ -255,8 +262,13 @@ private:
         QStringList buttons;
         int at{};
         std::function<void(int)> chosen;
+        std::vector<int> off;
+        [[nodiscard]] bool Off(int button) const {
+            return std::ranges::find(off, button) != off.end();
+        }
     };
     std::optional<Asked> asking;
+    bool online{};
     std::vector<QRectF> answer_areas;
     std::vector<std::vector<QRectF>> letter_areas;
     quint64 running{};

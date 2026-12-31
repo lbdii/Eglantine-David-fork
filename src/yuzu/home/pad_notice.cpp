@@ -16,6 +16,8 @@ QString L(const char* english, const char* french) {
 }
 
 constexpr qint64 Stays = 4000, Fades = 250; // ms
+constexpr qint64 StaysLong = 14000;
+constexpr int WideWidth = 470;
 constexpr int CardWidth = 300, CardHeight = 62, Between = 8, Margin = 24;
 constexpr size_t MostLines = 8;
 } // Anonymous namespace
@@ -86,6 +88,33 @@ void PadNotice::Show(int player, const QString& device) {
     Place();
 }
 
+void PadNotice::Say(const QString& title, const QString& text) {
+    Push({.player = -1, .device = text, .since = clock.elapsed(), .title = title});
+}
+
+void PadNotice::Advise(const QString& title, const QString& text) {
+    // The same again only starts anew.
+    std::erase_if(lines, [&](const Line& line) { return line.long_ && line.title == title; });
+    QFont small = font();
+    small.setPixelSize(14);
+    const QRect room{0, 0, WideWidth - 74, 400};
+    const int high = QFontMetrics{small}.boundingRect(room, Qt::TextWordWrap, text).height();
+    Push({.player = -1,
+          .device = text,
+          .since = clock.elapsed(),
+          .title = title,
+          .long_ = true,
+          .height = std::max(CardHeight, 34 + high + 14)});
+}
+
+void PadNotice::Push(Line line) {
+    lines.push_back(std::move(line));
+    if (lines.size() > MostLines) {
+        lines.erase(lines.begin());
+    }
+    Place();
+}
+
 void PadNotice::Place() {
     QWidget* const window = over ? over->window() : nullptr;
     if (window == nullptr || !window->isVisible() || window->isMinimized() || lines.empty()) {
@@ -95,8 +124,12 @@ void PadNotice::Place() {
         return;
     }
     const QRect area{window->mapToGlobal(QPoint{0, 0}), window->size()};
-    const int height = static_cast<int>(lines.size()) * (CardHeight + Between) - Between;
-    setGeometry(area.right() - Margin - CardWidth, area.top() + Margin, CardWidth, height);
+    int height = -Between, width = CardWidth;
+    for (const Line& line : lines) {
+        height += line.height + Between;
+        width = line.long_ ? WideWidth : width;
+    }
+    setGeometry(area.right() - Margin - width, area.top() + Margin, width, height);
     if (!isVisible()) {
         show();
     }
@@ -109,7 +142,7 @@ void PadNotice::Place() {
 void PadNotice::Step() {
     const qint64 now = clock.elapsed();
     const size_t before = lines.size();
-    std::erase_if(lines, [&](const Line& line) { return now - line.since > Stays; });
+    std::erase_if(lines, [&](const Line& line) { return now - line.since > (line.long_ ? StaysLong : Stays); });
     if (lines.size() != before || lines.empty()) {
         Place();
         return;
@@ -117,7 +150,7 @@ void PadNotice::Step() {
     // Drawn again only while one comes or goes: nothing moves in between.
     if (std::ranges::any_of(lines, [&](const Line& line) {
             const qint64 age = now - line.since;
-            return age < Fades * 2 || age > Stays - Fades * 2;
+            return age < Fades * 2 || age > (line.long_ ? StaysLong : Stays) - Fades * 2;
         })) {
         Place();
     }
@@ -131,14 +164,16 @@ void PadNotice::paintEvent(QPaintEvent*) {
     for (const Line& line : lines) {
         const qint64 age = now - line.since;
         const double in = std::clamp(static_cast<double>(age) / Fades, 0.0, 1.0);
-        const double out = std::clamp(static_cast<double>(Stays - age) / Fades, 0.0, 1.0);
+        const qint64 stays = line.long_ ? StaysLong : Stays;
+        const double out = std::clamp(static_cast<double>(stays - age) / Fades, 0.0, 1.0);
         p.setOpacity(std::min(in, out));
-        const QRectF card{0.5, top + 0.5, width() - 1.0, CardHeight - 1.0};
+        const int left = width() - (line.long_ ? WideWidth : CardWidth); // At the right edge
+        const QRectF card{left + 0.5, top + 0.5, width() - left - 1.0, line.height - 1.0};
         p.setPen(QPen{QColor{0x99, 0x30, 0x4a}, 1});
         p.setBrush(QColor{0x5e, 0x0f, 0x24, 245});
         p.drawRoundedRect(card, 16, 16);
 
-        const QRectF disc{12, top + 12.0, 38, 38};
+        const QRectF disc{left + 12.0, top + 12.0, 38, 38};
         p.setPen(Qt::NoPen);
         p.setBrush(QColor{0xff, 0xd3, 0xcb});
         p.drawEllipse(disc);
@@ -148,25 +183,33 @@ void PadNotice::paintEvent(QPaintEvent*) {
         p.setFont(number);
         p.setPen(QColor{0x4a, 0x0a, 0x1b});
         p.drawText(disc, Qt::AlignCenter,
-                   line.player < 0 ? QStringLiteral("–") : QString::number(line.player + 1));
+                   !line.title.isEmpty() ? line.title.left(1).toUpper()
+                   : line.player < 0     ? QStringLiteral("–") : QString::number(line.player + 1));
 
         QFont text = font();
         text.setPixelSize(16);
         text.setBold(true);
         p.setFont(text);
         p.setPen(QColor{0xff, 0xff, 0xff});
-        const QRectF first{62, top + 10.0, width() - 74.0, 22};
+        const QRectF first{left + 62.0, top + 10.0, width() - left - 74.0, 22};
         p.drawText(first, Qt::AlignLeft | Qt::AlignVCenter,
-                   line.player < 0 ? L("Not used by a player", "Sans joueur")
+                   !line.title.isEmpty() ? line.title
+                   : line.player < 0     ? L("Not used by a player", "Sans joueur")
                                    : L("Player %1", "Joueur %1").arg(line.player + 1));
         text.setPixelSize(14);
         text.setBold(false);
         p.setFont(text);
         p.setPen(QColor{0xff, 0xe8, 0xe4});
-        const QRectF second{62, top + 32.0, width() - 74.0, 20};
+        const QRectF second{left + 62.0, top + 32.0, width() - left - 74.0,
+                            line.height - 42.0};
+        if (line.long_) {
+            p.drawText(second, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, line.device);
+            top += line.height + Between;
+            continue;
+        }
         p.drawText(second, Qt::AlignLeft | Qt::AlignVCenter,
                    QFontMetrics{text}.elidedText(line.device, Qt::ElideRight,
                                                  static_cast<int>(second.width())));
-        top += CardHeight + Between;
+        top += line.height + Between;
     }
 }

@@ -4,11 +4,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <list>
+#include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <thread>
 #include "common/assert.h"
+#include "common/logging.h"
 #include "common/polyfill_thread.h"
 #include "common/socket_types.h"
 #include "enet/enet.h"
@@ -158,23 +164,116 @@ public:
     CallbackHandle<T> Bind(std::function<void(const T&)> callback);
 };
 
+/// For tests on one PC, EDEN_NX2_ROOM_LAG=<delay ms>,<jitter ms>,<lost %>: what a game receives
+/// arrives as late as over a distant connection.
+class TestLag {
+public:
+    TestLag() {
+        if (const char* const value = std::getenv("EDEN_NX2_ROOM_LAG")) {
+            on = std::sscanf(value, "%lf,%lf,%lf", &delay_ms, &jitter_ms, &lost) >= 1;
+        }
+    }
+
+    bool On() const {
+        return on;
+    }
+
+    /// Keeps a copy of the packet for later.
+    void Hold(const ENetPacket* packet, bool may_get_lost) {
+        if (may_get_lost && chance(random) * 100.0 < lost) {
+            return;
+        }
+        const double ms = delay_ms + (may_get_lost ? chance(random) * jitter_ms : 0.0);
+        held.emplace(Clock::now() + std::chrono::microseconds{static_cast<s64>(ms * 1000.0)},
+                     enet_packet_create(packet->data, packet->dataLength, 0));
+    }
+
+    /// The next packet that is due, for the caller to destroy.
+    ENetPacket* Due() {
+        if (held.empty() || held.begin()->first > Clock::now()) {
+            return nullptr;
+        }
+        ENetPacket* const packet = held.begin()->second;
+        held.erase(held.begin());
+        return packet;
+    }
+
+    ~TestLag() {
+        for (const auto& [due, packet] : held) {
+            enet_packet_destroy(packet);
+        }
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    bool on = false;
+    double delay_ms = 0.0;
+    double jitter_ms = 0.0;
+    double lost = 0.0;
+    std::multimap<Clock::time_point, ENetPacket*> held;
+    std::minstd_rand random{std::random_device{}()};
+    std::uniform_real_distribution<double> chance{0.0, 1.0};
+};
+
 // RoomMemberImpl
 void RoomMember::RoomMemberImpl::StartLoop() {
     loop_thread.emplace([&](std::stop_token stoken) {
+        TestLag lag;
+        u32 datagrams_in = 0;
+        u32 datagrams_out = 0;
+        u64 bytes_in = 0;
+        u64 bytes_out = 0;
+        auto report_time = std::chrono::steady_clock::now();
+        const auto deliver = [&](ENetPacket* packet) {
+            ENetEvent event{};
+            event.packet = packet;
+            if (packet->data[0] == IdProxyPacket) {
+                HandleProxyPackets(&event);
+            } else {
+                HandleLdnPackets(&event);
+            }
+        };
         // Receive packets while the connection is open
         while (IsConnected()) {
             std::lock_guard lock(network_mutex);
+            while (ENetPacket* const packet = lag.Due()) {
+                deliver(packet);
+                enet_packet_destroy(packet);
+            }
+            if (const auto now = std::chrono::steady_clock::now();
+                now - report_time >= std::chrono::seconds{10}) {
+                if (datagrams_in + datagrams_out != 0) {
+                    LOG_INFO(Network,
+                             "Game datagrams in {:.0f} s: {} in ({} KiB), {} out ({} KiB); room "
+                             "answers in {} ms",
+                             std::chrono::duration<double>(now - report_time).count(),
+                             datagrams_in, bytes_in >> 10, datagrams_out, bytes_out >> 10,
+                             server ? server->roundTripTime : 0);
+                }
+                datagrams_in = datagrams_out = 0;
+                bytes_in = bytes_out = 0;
+                report_time = now;
+            }
             ENetEvent event;
-            if (enet_host_service(client, &event, 5) > 0) {
+            if (enet_host_service(client, &event, 1) > 0) { // What is to be sent waits for it
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
                     switch (event.packet->data[0]) {
                     case IdProxyPacket:
-                        HandleProxyPackets(&event);
+                    case IdLdnPacket: {
+                        const bool datagram = event.packet->data[0] == IdProxyPacket;
+                        if (datagram) {
+                            ++datagrams_in;
+                            bytes_in += event.packet->dataLength;
+                        }
+                        if (lag.On()) {
+                            lag.Hold(event.packet, datagram);
+                        } else {
+                            deliver(event.packet);
+                        }
                         break;
-                    case IdLdnPacket:
-                        HandleLdnPackets(&event);
-                        break;
+                    }
                     case IdChatMessage:
                         HandleChatPacket(&event);
                         break;
@@ -262,9 +361,20 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 packets.swap(send_list);
             }
             for (auto const& packet : packets) {
-                ENetPacket* enetPacket = enet_packet_create(packet.GetData(), packet.GetDataSize(),
-                                                            ENET_PACKET_FLAG_RELIABLE);
-                enet_peer_send(server, 0, enetPacket);
+                // A game's datagrams may get lost, as on the air: it sends them again itself if it
+                // needs to. Waiting for a lost one would only hold up all the following ones.
+                const bool datagram =
+                    static_cast<const u8*>(packet.GetData())[0] == static_cast<u8>(IdProxyPacket);
+                if (datagram) {
+                    ++datagrams_out;
+                    bytes_out += packet.GetDataSize();
+                }
+                ENetPacket* enetPacket = enet_packet_create(
+                    packet.GetData(), packet.GetDataSize(),
+                    datagram ? ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT : ENET_PACKET_FLAG_RELIABLE);
+                if (enet_peer_send(server, 0, enetPacket) < 0) {
+                    enet_packet_destroy(enetPacket);
+                }
             }
             enet_host_flush(client);
         }
@@ -574,6 +684,40 @@ RoomInformation RoomMember::GetRoomInformation() const {
 void RoomMember::Join(const std::string& nick, const char* server_addr, u16 server_port,
                       u16 client_port, const IPv4Address& preferred_fake_ip,
                       const std::string& password, const std::string& token) {
+    Prepare();
+    if (Connect({server_addr, server_port})) {
+        Enter(nick, preferred_fake_ip, password, token);
+    } else {
+        room_member_impl->SetState(State::Idle);
+        room_member_impl->SetError(Error::CouldNotConnect);
+    }
+}
+
+void RoomMember::JoinThrough(const std::string& nick, const Meet& meet) {
+    Prepare();
+    ENetHost* const client = room_member_impl->client;
+    Way way;
+    bool connected = false;
+    {
+        Puncher puncher{client};
+        way = meet(WaitMine(client, puncher));
+        for (const Endpoint& each : way.where) {
+            puncher.Towards(each);
+            if (Connect(each)) {
+                connected = true;
+                break;
+            }
+        }
+    }
+    if (connected) {
+        Enter(nick, NoPreferredIP, way.password, "");
+    } else {
+        room_member_impl->SetState(State::Idle);
+        room_member_impl->SetError(Error::CouldNotConnect);
+    }
+}
+
+void RoomMember::Prepare() {
     // If the member is connected, kill the connection first
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
         Leave();
@@ -589,31 +733,36 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
 
     room_member_impl->SetState(State::Joining);
+}
 
+bool RoomMember::Connect(const Endpoint& to) {
     ENetAddress address{};
-    enet_address_set_host(&address, server_addr);
-    address.port = server_port;
+    enet_address_set_host(&address, to.ip.c_str());
+    address.port = to.port;
     room_member_impl->server =
         enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
-
     if (!room_member_impl->server) {
-        room_member_impl->SetState(State::Idle);
-        room_member_impl->SetError(Error::UnknownError);
-        return;
+        return false;
     }
-
     ENetEvent event{};
-    int net = enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs);
-    if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
-        room_member_impl->nickname = nick;
-        room_member_impl->StartLoop();
-        room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
-        SendGameInfo(room_member_impl->current_game_info);
-    } else {
-        enet_peer_disconnect(room_member_impl->server, 0);
-        room_member_impl->SetState(State::Idle);
-        room_member_impl->SetError(Error::CouldNotConnect);
+    if (enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs) > 0 &&
+        event.type == ENET_EVENT_TYPE_CONNECT) {
+        return true;
     }
+    enet_peer_reset(room_member_impl->server); // Its only line is free for the next.
+    room_member_impl->server = nullptr;
+    return false;
+}
+
+void RoomMember::Enter(const std::string& nick, const IPv4Address& preferred_fake_ip,
+                       const std::string& password, const std::string& token) {
+    // No datagram dropped on purpose when the way gets slower, in both directions.
+    enet_peer_throttle_configure(room_member_impl->server, ENET_PEER_PACKET_THROTTLE_INTERVAL,
+                                 ENET_PEER_PACKET_THROTTLE_SCALE, 0);
+    room_member_impl->nickname = nick;
+    room_member_impl->StartLoop();
+    room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
+    SendGameInfo(room_member_impl->current_game_info);
 }
 
 bool RoomMember::IsConnected() const {

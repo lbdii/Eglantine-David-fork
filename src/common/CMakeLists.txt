@@ -240,7 +240,8 @@ endif()
 target_link_libraries(common PRIVATE common_exception_boundary)
 
 if(WIN32)
-    target_sources(common PRIVATE windows/cpu_layout.cpp windows/cpu_layout.h windows/timer_resolution.cpp
+    target_sources(common PRIVATE windows/cpu_layout.cpp windows/cpu_layout.h windows/hang_report.cpp
+        windows/hang_report.h windows/timer_resolution.cpp
         windows/timer_resolution.h)
     target_link_libraries(common PRIVATE ntdll)
 endif()

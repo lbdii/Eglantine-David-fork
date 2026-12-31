@@ -656,7 +656,8 @@ private:
     std::optional<InjectedInput> Injected() const;
 
     mutable std::mutex callback_mutex;
-    ::Common::unordered_map<int, ControllerUpdateCallback> callback_list;
+    ::Common::unordered_map<int, std::unique_ptr<ControllerUpdateCallback>> callback_list;
+    std::atomic<int> service_callbacks_running{0};
 
     mutable std::mutex injector_mutex;
     InputInjector injector;

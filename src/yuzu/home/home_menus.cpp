@@ -7,6 +7,8 @@
 #include <array>
 #include <cstdlib>
 #include <QBuffer>
+#include <QClipboard>
+#include <QRegularExpression>
 #include <QDateTime>
 #include <QGuiApplication>
 #include <QScreen>
@@ -49,6 +51,8 @@
 #include "yuzu/home/console_settings.h"
 #include "yuzu/home/fork_version.h"
 #include "yuzu/home/home_menus.h"
+#include "yuzu/home/online.h"
+#include "yuzu/home/share.h"
 #include "yuzu/home/pad_notice.h"
 #include "yuzu/configuration/configure_input_player_widget.h"
 #include "common/frame_rate_modes.h"
@@ -590,6 +594,712 @@ QByteArray SettingsText(const QString& path) {
 }
 } // Anonymous namespace
 
+/// The code a friend has sent, when it is what was copied last.
+static QString CopiedCode() {
+    const QString text = QGuiApplication::clipboard()->text().trimmed();
+    static const QRegularExpression brief{QStringLiteral("^[0-9A-Za-z]{4}-[0-9A-Za-z]{4}$")};
+    return text.size() <= 24 && (brief.match(text).hasMatch() ||
+                                 OnlineCode::From(text.toStdString()))
+               ? text
+               : QString{};
+}
+
+void HomeMenus::Say(const QString& title, const QString& text) {
+    if (notice == nullptr) {
+        notice = new PadNotice{view};
+    }
+    notice->Say(title, text);
+}
+
+/// The games with several players on one console, but no local wireless mode: a room is of no use to
+/// them, one screen for all is. (Without the first digits, which tell a console's edition, and the
+/// last ones, the parts of a game.)
+static bool OneScreenOnly(u64 program_id) {
+    constexpr std::array<u64, 3> games{
+        0x965017338000, // Super Mario Party Jamboree
+        0x74A01BF12000, // Donkey Kong Bananza
+        0x4D300C5AE000, // Kirby and the Forgotten Land
+    };
+    return std::ranges::find(games, program_id & 0x0000'FFFF'FFFF'F000ULL) != games.end();
+}
+
+void HomeMenus::NoticeOnline(bool nintendo_asked) {
+    const u64 game = hooks.running();
+    if (game == 0) {
+        told_game = 0;
+        return;
+    }
+    const auto advise = [this](const QString& title, const QString& text) {
+        if (notice == nullptr) {
+            notice = new PadNotice{view};
+        }
+        notice->Advise(title, text);
+    };
+    const bool in_room = online->Now() == Online::State::Hosting ||
+                         online->Now() == Online::State::Joined;
+    if (nintendo_asked) {
+        advise(L("Nintendo's servers can't be reached", "Serveurs de Nintendo inaccessibles"),
+               (OneScreenOnly(game)
+                    ? L("Go back. To play this game with friends: Home, Play with others, Share my "
+                        "game.",
+                        "Revenez en arrière. Pour jouer à ce jeu avec vos amis : Home, Jouer à "
+                        "plusieurs, Partager ma partie.")
+                : in_room
+                    ? L("Go back, then choose the game's local wireless mode.",
+                        "Revenez en arrière, puis choisissez le mode sans fil local du jeu.")
+                    : L("Go back. To play with friends: Home, Play with others, Open a room, then "
+                        "the game's local wireless mode.",
+                        "Revenez en arrière. Pour jouer avec vos amis : Home, Jouer à plusieurs, "
+                        "Ouvrir un salon, puis le mode sans fil local du jeu.")) +
+                   L(" If the game keeps waiting, close it from Home.",
+                     " Si le jeu reste en attente, fermez-le depuis Home."));
+    } else if (in_room && OneScreenOnly(game) && told_game != game) {
+        told_game = game;
+        advise(L("This game is played on one screen", "Ce jeu se joue sur un seul écran"),
+               L("Its players share one console, even if its menu says local wireless. The one who "
+                 "hosts: Home, Play with others, Share my game.",
+                 "Il se joue à plusieurs sur une même console, même si son menu parle de sans fil "
+                 "local. Celui qui reçoit : Home, Jouer à plusieurs, Partager ma partie."));
+    }
+}
+
+void HomeMenus::ShareInstead() {
+    online->Leave();
+    share->Host(false);
+    AgainOnline();
+}
+
+void HomeMenus::OpenOnline() {
+    hub->SetName(UserName());
+    hub->Refresh();
+    view->Open({
+        .title = L("Play with others", "Jouer à plusieurs"),
+        .rows = [this] { return share->Now() == Share::State::Off ? OnlineRows() : ShareRows(); },
+    });
+}
+
+void HomeMenus::AgainOnline() {
+    view->ClosePage();
+    OpenOnline();
+}
+
+void HomeMenus::JoinCode(const QString& text) {
+    const auto letters = std::ranges::count_if(
+        text, [](QChar letter) { return letter.isLetterOrNumber(); });
+    if (hub->Available() && letters == 8) {
+        return JoinTarget({.code = text});
+    }
+    const auto code = OnlineCode::From(text.toStdString());
+    if (code && Share::IsShare(*code)) {
+        share->Join(text, UserName());
+    } else { // Says what is wrong with it too
+        online->Join(text, UserName());
+    }
+}
+
+void HomeMenus::HoldForGuest(int player, const QString& name, bool in) {
+    in ? void(guest_players.insert(player)) : void(guest_players.erase(player));
+    if (notice == nullptr) {
+        notice = new PadNotice{view};
+    }
+    notice->Show(player, in ? name : L("%1 has left", "%1 est parti").arg(name));
+}
+
+/// The code of a room or of a shared game, to send to the friends.
+static HomeView::Row CodeRow(HomeView* view, const QString& code) {
+    return {.title = code.isEmpty() ? L("Opening the way…", "Ouverture du passage…") : code,
+            .detail = code.isEmpty()
+                          ? QString{}
+                      : code.size() < 12
+                          ? L("Your code. Choose it to copy it, then send it to your friends.",
+                              "Votre code. Choisissez-le pour le copier, puis envoyez-le à vos "
+                              "amis.")
+                          : L("Your code. Choose it to copy it, then send it to your friends. It "
+                              "stays the same next time.",
+                              "Votre code. Choisissez-le pour le copier, puis envoyez-le à vos "
+                              "amis. Il reste le même la prochaine fois."),
+            .act =
+                [view, code] {
+                    if (code.isEmpty()) {
+                        return;
+                    }
+                    QGuiApplication::clipboard()->setText(code);
+                    view->Ask(L("Code copied", "Code copié"),
+                              L("Paste it in a message to your friends.",
+                                "Collez-le dans un message à vos amis."),
+                              {QStringLiteral("OK")}, 0, [view](int) { view->EndAsking(); });
+                },
+            .main = true};
+}
+
+/// The same where friends come by the list: only for somebody who isn't one.
+HomeMenus::Row HomeMenus::OtherCodeRow(const QString& code) {
+    return {.title = L("Code: %1", "Code : %1").arg(code),
+            .detail = L("For somebody who isn't among your friends. Choose it to copy it.",
+                        "Pour quelqu'un qui n'est pas dans vos amis. Choisissez-le pour le "
+                        "copier."),
+            .act = [this, code] {
+                QGuiApplication::clipboard()->setText(code);
+                Say(L("Code", "Code"), L("Copied", "Copié"));
+            }};
+}
+
+std::vector<HomeMenus::Row> HomeMenus::ShareRows() {
+    using State = Share::State;
+    std::vector<Row> rows;
+    if (share->Now() == State::Joining || share->Now() == State::Joined) {
+        rows.push_back({.title = L("Looking for the game…", "Recherche de la partie…"),
+                        .off = true});
+        rows.push_back({.title = L("Give up", "Abandonner"), .act = [this] { share->Leave(); }});
+        return rows;
+    }
+    const bool by_friends = hub->Connected();
+    if (!by_friends || share->Code().isEmpty()) {
+        rows.push_back(CodeRow(view, share->Code()));
+    } else {
+        for (Row& row : InviteRows()) {
+            rows.push_back(std::move(row));
+        }
+    }
+    if (!share->Warning().isEmpty()) {
+        rows.push_back({.title = share->Warning(), .heading = true, .note = true});
+    }
+    const auto players = share->Players();
+    rows.push_back({.title = L("Players", "Joueurs"), .heading = true});
+    rows.push_back({.title = L("%1 (you)", "%1 (vous)").arg(UserName()),
+                    .detail = L("Controller 1", "Manette 1"),
+                    .off = true});
+    for (const Share::Player& each : players) {
+        rows.push_back({.title = each.name,
+                        .detail = L("Controller %1, %2 ms away", "Manette %1, à %2 ms")
+                                      .arg(each.player + 1)
+                                      .arg(each.ping),
+                        .off = true});
+    }
+    rows.push_back({.title = L("Start the game and choose its mode for several players on one "
+                               "console. Leave its window visible: it is what your friends see.",
+                               "Lancez le jeu et choisissez son mode à plusieurs sur une même "
+                               "console. Laissez sa fenêtre visible : c'est ce que voient vos "
+                               "amis."),
+                    .heading = true,
+                    .note = true});
+    if (by_friends && !share->Code().isEmpty()) {
+        rows.push_back(OtherCodeRow(share->Code()));
+    }
+    rows.push_back({.title = L("Stop sharing", "Arrêter le partage"), .act = [this] {
+                        share->Leave();
+                        AgainOnline();
+                    }});
+    return rows;
+}
+
+std::vector<HomeMenus::Row> HomeMenus::OnlineRows() {
+    using State = Online::State;
+    std::vector<Row> rows;
+    if (online->Now() == State::Off) {
+        if (hub->Available()) {
+            for (Row& row : HubRows()) {
+                rows.push_back(std::move(row));
+            }
+        }
+        rows.push_back({.title = L("On the same screen", "Sur le même écran"), .heading = true});
+        rows.push_back({.title = L("Share my game", "Partager ma partie"),
+                        .detail = L("As on one console: your friends see your game and hold "
+                                    "controllers 2 to 4. They don't need to have it.",
+                                    "Comme sur une seule console : vos amis voient votre jeu et "
+                                    "tiennent les manettes 2 à 4. Eux n'ont pas besoin du jeu."),
+                        .act =
+                            [this] {
+                                AskWho([this](bool open) {
+                                    share->Host(open);
+                                    AgainOnline();
+                                });
+                            },
+                        .main = !hub->Available()});
+        rows.push_back({.title = L("Each on their own screen", "Chacun sur son écran"),
+                        .heading = true});
+        rows.push_back({.title = L("Open a room", "Ouvrir un salon"),
+                        .detail = L("For the games with a local wireless mode, which then works "
+                                    "over the internet. Each player needs the game.",
+                                    "Pour les jeux qui ont un mode sans fil local, qui passe alors "
+                                    "par internet. Chacun doit avoir le jeu."),
+                        .act = [this] { AskRoom(); }});
+        rows.push_back({.title = L("Other ways to join", "Autres façons de rejoindre"),
+                        .heading = true});
+        if (hub->Connected()) {
+            const auto count = hub->Rooms().size();
+            rows.push_back({.title = L("Public rooms", "Salons publics"),
+                            .detail = count == 0   ? L("None at the moment.", "Aucun pour l'instant.")
+                                      : count == 1 ? L("One room open.", "Un salon ouvert.")
+                                                   : L("%1 rooms open.", "%1 salons ouverts.")
+                                                         .arg(count),
+                            .act = [this] { OpenPublic(); }});
+        }
+        rows.push_back({.title = L("With a code", "Avec un code"),
+                        .detail = L("Of a shared game or of a room.",
+                                    "D'une partie partagée ou d'un salon."),
+                        .act = [this] {
+                            view->AskText(L("The code", "Le code"), CopiedCode(), 24,
+                                          [this](const QString& code) { JoinCode(code); });
+                        }});
+        if (hub->Available()) {
+            if (hub->Enabled()) {
+                rows.push_back({.title = L("Disconnect", "Se déconnecter"),
+                                .detail = L("Your friends no longer see you.",
+                                            "Vos amis ne vous voient plus."),
+                                .act = [this] {
+                                    hub->Enable(false);
+                                    view->Reload();
+                                }});
+            }
+            return rows;
+        }
+        for (const Online::Friend& each : online->Friends()) {
+            rows.push_back({.title = each.name,
+                            .detail = each.last == 0
+                                          ? L("Never played together", "Jamais joué ensemble")
+                                          : L("Last time: %1", "Dernière fois : %1")
+                                                .arg(QLocale{}.toString(
+                                                    QDateTime::fromSecsSinceEpoch(each.last).date(),
+                                                    QLocale::ShortFormat)),
+                            .act = [this, code = each.code] { OpenFriend(code); }});
+        }
+        rows.push_back({.title = L("Add a friend", "Ajouter un ami"),
+                        .detail = L("With the code of their room.", "Avec le code de son salon."),
+                        .act = [this] { AskFriend({}); }});
+        return rows;
+    }
+    const bool hosting = online->Now() == State::Hosting || online->Now() == State::Opening;
+    const bool by_friends = hub->Connected() && !online->Code().isEmpty();
+    if (hosting) {
+        if (hooks.running() != 0 && OneScreenOnly(hooks.running())) {
+            rows.push_back({.title = L("Share my game", "Partager ma partie"),
+                            .detail = L("This game is played by several on one console. Your "
+                                        "friends then join you again.",
+                                        "Ce jeu se joue à plusieurs sur une même console. Vos amis "
+                                        "vous rejoignent ensuite à nouveau."),
+                            .act = [this] { ShareInstead(); },
+                            .main = true});
+        }
+        if (by_friends) {
+            for (Row& row : InviteRows()) {
+                rows.push_back(std::move(row));
+            }
+        } else {
+            rows.push_back(CodeRow(view, online->Code()));
+        }
+        if (!online->Warning().isEmpty()) {
+            rows.push_back({.title = online->Warning(), .heading = true, .note = true});
+        }
+    } else if (online->Now() == State::Joining) {
+        rows.push_back({.title = L("Looking for the room…", "Recherche du salon…"), .off = true});
+    }
+    const std::vector<Online::Member> members = online->Members();
+    if (!members.empty()) {
+        rows.push_back({.title = L("Players", "Joueurs"), .heading = true});
+    }
+    for (const Online::Member& each : members) {
+        const HomeView::Game* const game = view->Find(each.program_id);
+        const bool same = game != nullptr && !each.me && hooks.running() == 0;
+        rows.push_back(
+            {.title = each.me ? L("%1 (you)", "%1 (vous)").arg(each.name) : each.name,
+             .detail = each.game.isEmpty() ? L("On the home screen", "Sur l'accueil")
+                       : same              ? L("Plays %1. Choose to start it too.",
+                                               "Joue à %1. Choisissez pour le lancer aussi.")
+                                      .arg(each.game)
+                                           : L("Plays %1", "Joue à %1").arg(each.game),
+             .act = same ? std::function<void()>{[this, copy = *game] {
+                 hooks.play(copy.path, copy.program_id);
+             }}
+                         : std::function<void()>{},
+             .off = !same});
+    }
+    if (online->Now() == State::Joined || online->Now() == State::Hosting) {
+        rows.push_back({.title = L("Start the game, then choose its local wireless mode: the others "
+                                   "show up as if they were beside you.",
+                                   "Lancez le jeu, puis choisissez son mode sans fil local : les "
+                                   "autres apparaissent comme s'ils étaient à côté de vous."),
+                        .heading = true,
+                        .note = true});
+    }
+    if (hosting && by_friends) {
+        rows.push_back(OtherCodeRow(online->Code()));
+    }
+    if (online->Now() == State::Joined && !hub->Available() &&
+        std::ranges::none_of(online->Friends(), [&](const Online::Friend& each) {
+            return each.code == online->Code();
+        })) {
+        rows.push_back({.title = L("Keep this room among the friends",
+                                   "Garder ce salon dans les amis"),
+                        .act = [this] { AskFriend(online->Code()); }});
+    }
+    rows.push_back({.title = hosting ? L("Close the room", "Fermer le salon")
+                                     : L("Leave", "Quitter le salon"),
+                    .act = [this] {
+                        online->Leave();
+                        AgainOnline();
+                    }});
+    return rows;
+}
+
+void HomeMenus::AskRoom() {
+    const auto open_room = [this] {
+        AskWho([this](bool open) {
+            online->Host(UserName(), open);
+            AgainOnline();
+        });
+    };
+    if (hooks.running() == 0 || !OneScreenOnly(hooks.running())) {
+        return open_room();
+    }
+    view->Ask(L("This game is played on one screen", "Ce jeu se joue sur un seul écran"),
+              L("Its players share one console, so a room is of no use to it. Share your game "
+                "instead: your friends see it and hold the other controllers.",
+                "Il se joue à plusieurs sur une même console : un salon ne lui sert à rien. "
+                "Partagez plutôt votre partie : vos amis la voient et tiennent les autres "
+                "manettes."),
+              {L("Share my game", "Partager ma partie"), L("Open a room", "Ouvrir un salon"),
+               L("Cancel", "Annuler")},
+              0, [this, open_room](int answer) {
+                  view->EndAsking();
+                  if (answer == 0) {
+                      AskWho([this](bool open) {
+                          share->Host(open);
+                          AgainOnline();
+                      });
+                  } else if (answer == 1) {
+                      open_room();
+                  }
+              });
+}
+
+void HomeMenus::AskWho(std::function<void(bool open)> host) {
+    if (!hub->Connected()) {
+        return host(false);
+    }
+    view->Ask(L("Who can come?", "Qui peut venir ?"),
+              L("Private: your friends, and those you give the code to.\n\nPublic: anybody, from the "
+                "list of rooms, where your name and the game are shown.",
+                "Privé : vos amis, et ceux à qui vous donnez le code.\n\nPublic : tout le monde, "
+                "depuis la liste des salons, où l'on voit votre pseudo et le jeu."),
+              {L("Private", "Privé"), L("Public", "Public"), L("Cancel", "Annuler")}, 0,
+              [this, host = std::move(host)](int answer) {
+                  view->EndAsking();
+                  if (answer == 0 || answer == 1) {
+                      host(answer == 1);
+                  }
+              });
+}
+
+void HomeMenus::JoinTarget(const Hub::Target& target) {
+    if (share->Now() != Share::State::Off || online->Now() != Online::State::Off) {
+        return;
+    }
+    hub->Look(target, std::nullopt, [this, target](const Hub::Found& found) {
+        if (found.error.isEmpty()) {
+            if (found.kind == Hub::Kind::Share) {
+                share->JoinThrough(target, UserName());
+            } else {
+                online->JoinThrough(target, UserName());
+            }
+            return;
+        }
+        view->Ask(L("Play with others", "Jouer à plusieurs"),
+                  found.error == QStringLiteral("full")
+                      ? L("The room is full.", "Le salon est complet.")
+                  : found.error == QStringLiteral("nobody")
+                      ? L("There is no such room: it is closed, or the code is wrong.",
+                          "Ce salon n'existe pas : il est fermé, ou le code est faux.")
+                      : L("The server of the rooms doesn't answer.",
+                          "Le serveur des salons ne répond pas."),
+                  {QStringLiteral("OK")}, 0, [this](int) { view->EndAsking(); });
+    });
+}
+
+QString HomeMenus::Doing(const Hub::Friend& who) const {
+    if (!who.online) {
+        return L("Not connected", "Pas connecté");
+    }
+    const QString game = who.game.program_id != 0
+                             ? L("Plays %1", "Joue à %1").arg(who.game.title)
+                             : L("On the home screen", "Sur l'accueil");
+    return who.in_room ? L("%1 · room open, %2 of %3", "%1 · salon ouvert, %2 sur %3")
+                             .arg(game)
+                             .arg(who.players)
+                             .arg(who.most)
+                       : game;
+}
+
+std::vector<HomeMenus::Row> HomeMenus::HubRows() {
+    std::vector<Row> rows;
+    if (!hub->Enabled()) {
+        rows.push_back({.title = L("Connect", "Se connecter"),
+                        .detail = L("For the public rooms and to see your friends. They see your "
+                                    "name and the game you play; nobody else does.",
+                                    "Pour les salons publics et voir vos amis. Eux seuls voient "
+                                    "votre pseudo et le jeu auquel vous jouez."),
+                        .act = [this] {
+                            hub->Enable(true);
+                            view->Reload();
+                        },
+                        .main = true});
+        return rows;
+    }
+    rows.push_back({.title = L("Friends", "Amis"), .heading = true});
+    if (!hub->Connected()) {
+        rows.push_back({.title = L("The server of the rooms doesn't answer yet…",
+                                   "Le serveur des salons ne répond pas encore…"),
+                        .heading = true,
+                        .note = true});
+    }
+    for (const Hub::Known& each : hub->Invitations()) {
+        rows.push_back({.title = L("%1 invites you", "%1 vous invite").arg(each.name),
+                        .detail = each.game.title,
+                        .act = [this, id = each.id] {
+                            hub->Forget(id);
+                            JoinTarget({.host = id});
+                        },
+                        .main = true});
+    }
+    for (const Hub::Known& each : hub->Asking()) {
+        rows.push_back({.title = L("%1 wants to be your friend", "%1 veut être votre ami")
+                                     .arg(each.name),
+                        .act = [this, each] { AskKnown(each.id, each.name); },
+                        .main = true});
+    }
+    std::vector<Hub::Friend> friends = hub->Friends();
+    std::ranges::stable_sort(friends, [](const Hub::Friend& a, const Hub::Friend& b) {
+        return a.online != b.online ? a.online : a.in_room && !b.in_room;
+    });
+    for (const Hub::Friend& each : friends) {
+        rows.push_back({.title = each.name.isEmpty() ? Hub::Spaced(each.id) : each.name,
+                        .detail = Doing(each),
+                        .act = [this, id = each.id] { OpenKnown(id); },
+                        .main = each.online && each.in_room});
+    }
+    rows.push_back({.title = L("Add a friend", "Ajouter un ami"),
+                    .detail = L("With their friend code.", "Avec son code ami."),
+                    .act = [this] {
+                        view->AskText(L("The friend code", "Le code ami"), {}, 16,
+                                      [this](const QString& code) {
+                                          if (std::ranges::count_if(code, [](QChar letter) {
+                                                  return letter.isLetterOrNumber();
+                                              }) !=
+                                              12) {
+                                              return view->Ask(
+                                                  L("Add a friend", "Ajouter un ami"),
+                                                  L("A friend code has 12 letters or numbers.",
+                                                    "Un code ami compte 12 lettres ou chiffres."),
+                                                  {QStringLiteral("OK")}, 0,
+                                                  [this](int) { view->EndAsking(); });
+                                          }
+                                          hub->Add(code, {});
+                                      });
+                    }});
+    rows.push_back({.title = L("Your friend code: %1", "Votre code ami : %1").arg(hub->Id()),
+                    .detail = L("Choose it to copy it.", "Choisissez-le pour le copier."),
+                    .act = [this] {
+                        QGuiApplication::clipboard()->setText(hub->Id());
+                        Say(L("Friend code", "Code ami"), L("Copied", "Copié"));
+                    }});
+    return rows;
+}
+
+std::vector<HomeMenus::Row> HomeMenus::InviteRows() {
+    std::vector<Row> rows;
+    if (!hub->Connected()) {
+        return rows;
+    }
+    if (hub->IsPublic()) {
+        rows.push_back({.title = L("This room is in the public list.",
+                                   "Ce salon est dans la liste publique."),
+                        .heading = true,
+                        .note = true});
+    }
+    for (const Hub::Friend& each : hub->Friends()) {
+        if (each.online) {
+            rows.push_back({.title = L("Invite %1", "Inviter %1").arg(each.name),
+                            .detail = Doing(each),
+                            .act = [this, id = each.id, name = each.name] {
+                                hub->Invite(id);
+                                Say(name, L("Invitation sent", "Invitation envoyée"));
+                            }});
+        }
+    }
+    return rows;
+}
+
+void HomeMenus::OpenPublic() {
+    hub->Refresh();
+    view->Open({
+        .title = L("Public rooms", "Salons publics"),
+        .rows =
+            [this] {
+                std::vector<Row> rows;
+                rows.push_back({.title = L("Look again", "Actualiser"),
+                                .act = [this] { hub->Refresh(); }});
+                // Those this player can join as they are, first.
+                std::vector<Hub::Room> rooms = hub->Rooms();
+                const auto ready = [this](const Hub::Room& room) {
+                    return room.players < room.most &&
+                           (room.kind == Hub::Kind::Share ||
+                            view->Find(room.game.program_id) != nullptr);
+                };
+                std::ranges::stable_sort(rooms, [&](const auto& a, const auto& b) {
+                    return ready(a) && !ready(b);
+                });
+                for (const Hub::Room& each : rooms) {
+                    const bool shared = each.kind == Hub::Kind::Share;
+                    const QString what =
+                        shared ? L("one screen for all", "même écran")
+                        : view->Find(each.game.program_id) != nullptr
+                            ? L("you have the game", "vous avez le jeu")
+                        : each.game.program_id == 0 ? L("each with the game", "chacun avec le jeu")
+                                                    : L("you don't have the game",
+                                                        "vous n'avez pas le jeu");
+                    rows.push_back(
+                        {.title = each.game.title.isEmpty() ? L("No game yet", "Pas encore de jeu")
+                                                            : each.game.title,
+                         .detail = L("%1 · %2 of %3 players · %4", "%1 · %2 joueurs sur %3 · %4")
+                                       .arg(each.name)
+                                       .arg(each.players)
+                                       .arg(each.most)
+                                       .arg(what),
+                         .act =
+                             [this, host = each.host] {
+                                 view->ClosePage();
+                                 JoinTarget({.host = host});
+                             },
+                         .off = each.players >= each.most});
+                }
+                if (rows.empty()) {
+                    rows.push_back({.title = L("No public room is open. Open one: it shows up here "
+                                               "at the others'.",
+                                               "Aucun salon public n'est ouvert. Ouvrez-en un : il "
+                                               "apparaîtra ici chez les autres."),
+                                    .heading = true,
+                                    .note = true});
+                }
+                return rows;
+            },
+    });
+}
+
+void HomeMenus::AskKnown(const QString& id, const QString& name) {
+    view->Ask(L("%1 wants to be your friend", "%1 veut être votre ami").arg(name),
+              L("You will see each other's name and game, and can join each other.",
+                "Vous verrez chacun le pseudo et le jeu de l'autre, et pourrez vous rejoindre."),
+              {L("Accept", "Accepter"), L("Refuse", "Refuser"), L("Later", "Plus tard")}, 0,
+              [this, id, name](int answer) {
+                  view->EndAsking();
+                  if (answer == 0) {
+                      hub->Add(id, name);
+                  } else if (answer == 1) {
+                      hub->Refuse(id);
+                  }
+              });
+}
+
+void HomeMenus::OpenKnown(const QString& id) {
+    const auto find = [this, id]() -> const Hub::Friend* {
+        const auto& all = hub->Friends();
+        const auto it = std::ranges::find(all, id, &Hub::Friend::id);
+        return it == all.end() ? nullptr : &*it;
+    };
+    const Hub::Friend* const chosen = find();
+    if (chosen == nullptr) {
+        return;
+    }
+    view->Open({
+        .title = chosen->name.isEmpty() ? Hub::Spaced(id) : chosen->name,
+        .facts = {{L("Friend code", "Code ami"), Hub::Spaced(id)}},
+        .rows =
+            [this, id, find] {
+                const Hub::Friend* const now = find();
+                const bool room = now != nullptr && now->online && now->in_room;
+                return std::vector<Row>{
+                    {.title = L("Join", "Rejoindre"),
+                     .detail = now != nullptr ? Doing(*now) : QString{},
+                     .act =
+                         [this, id] {
+                             view->ClosePage();
+                             JoinTarget({.host = id});
+                         },
+                     .main = room,
+                     .off = !room},
+                    {.title = L("Take off the friends", "Retirer des amis"),
+                     .act =
+                         [this, id] {
+                             view->ClosePage();
+                             hub->Remove(id);
+                         }},
+                };
+            },
+    });
+}
+
+void HomeMenus::AskFriend(const QString& known) {
+    const auto name = [this](const QString& code) {
+        if (!OnlineCode::From(code.toStdString())) {
+            return online->KeepFriend(code, {}); // Says what is wrong
+        }
+        view->AskText(L("Your friend's name", "Le nom de votre ami"), {}, 20,
+                      [this, code](const QString& text) {
+                          online->KeepFriend(code, text.trimmed().isEmpty() ? L("Friend", "Ami")
+                                                                          : text.trimmed());
+                          view->Reload();
+                      });
+    };
+    if (!known.isEmpty()) {
+        return name(known);
+    }
+    view->AskText(L("The code of your friend's room", "Le code du salon de votre ami"), CopiedCode(), 24,
+                  name);
+}
+
+void HomeMenus::OpenFriend(const QString& code) {
+    const auto find = [this, code]() -> const Online::Friend* {
+        const auto& all = online->Friends();
+        const auto it = std::ranges::find(all, code, &Online::Friend::code);
+        return it == all.end() ? nullptr : &*it;
+    };
+    const Online::Friend* const chosen = find();
+    if (chosen == nullptr) {
+        return;
+    }
+    view->Open({
+        .title = chosen->name,
+        .facts = {{L("Code", "Code"), chosen->code}},
+        .rows =
+            [this, code] {
+                return std::vector<Row>{
+                    {.title = L("Join", "Rejoindre"),
+                     .detail = L("When their room is open.", "Quand son salon est ouvert."),
+                     .act =
+                         [this, code] {
+                             view->ClosePage();
+                             JoinCode(code);
+                         },
+                     .main = true},
+                    {.title = L("New code", "Nouveau code"),
+                     .detail = L("After their address has changed.",
+                                 "Quand son adresse internet a changé."),
+                     .act =
+                         [this] {
+                             view->ClosePage();
+                             AskFriend({});
+                         }},
+                    {.title = L("Take off the friends", "Retirer des amis"),
+                     .act =
+                         [this, code] {
+                             view->ClosePage();
+                             online->ForgetFriend(code);
+                         }},
+                };
+            },
+    });
+}
+
 void HomeMenus::MakeReport() {
     using Common::FS::EdenPath;
     const auto folder = [](EdenPath path) {
@@ -885,6 +1595,25 @@ std::string PadKey(const Common::ParamPackage& pad) {
 }
 } // Anonymous namespace
 
+bool HomeMenus::HoldsPad(int player) const {
+    if (guest_players.contains(player)) {
+        return true;
+    }
+    const auto* const used = Used(system.HIDCore(), player);
+    if (!used->IsConnected(true)) {
+        return false;
+    }
+    const auto pads = Pads();
+    return std::ranges::any_of(used->GetMappedDevices(), [&](const auto& device) {
+        const std::string engine = device.Get("engine", "");
+        if (engine.empty() || engine == "keyboard" || engine == "mouse") {
+            return false;
+        }
+        return engine != "sdl" ||
+               std::ranges::any_of(pads, [&](const auto& pad) { return SamePad(pad, device); });
+    });
+}
+
 std::vector<Common::ParamPackage> HomeMenus::Pads() const {
     std::vector<Common::ParamPackage> pads;
     for (const Common::ParamPackage& device : input->GetInputDevices()) {
@@ -962,6 +1691,9 @@ void HomeMenus::AssignControllers() {
     constexpr int Players = 4;
     enum class Held { Nothing, Keyboard, Gone, Pad };
     const auto held = [&](int player) {
+        if (guest_players.contains(player)) {
+            return Held::Pad;
+        }
         const auto* const used = Used(system.HIDCore(), player);
         if (!used->IsConnected(true)) {
             return Held::Nothing;

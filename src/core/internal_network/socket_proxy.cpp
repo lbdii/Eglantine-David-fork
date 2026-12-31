@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 
@@ -24,6 +25,12 @@
 
 namespace Network {
 
+/// One of the ports a system hands out by itself.
+static u16 FreePort() {
+    static std::atomic<u16> next{};
+    return static_cast<u16>(49152 + next++ % 16384);
+}
+
 ProxySocket::ProxySocket() noexcept {}
 
 ProxySocket::~ProxySocket() {
@@ -36,6 +43,10 @@ ProxySocket::~ProxySocket() {
 bool ProxySocket::MatchesPacket(const ProxyPacket& packet) const {
     if (protocol != packet.protocol || local_endpoint.portno != packet.remote_endpoint.portno ||
         closed) {
+        return false;
+    }
+    if (peer && (peer->portno != packet.local_endpoint.portno ||
+                 peer->ip != packet.local_endpoint.ip)) {
         return false;
     }
     if (!broadcast && packet.broadcast) {
@@ -100,18 +111,24 @@ std::pair<ProxySocket::AcceptResult, Errno> ProxySocket::Accept() {
 }
 
 Errno ProxySocket::Connect(SockAddrIn addr_in) {
-    LOG_WARNING(Network, "(STUBBED) called");
+    if (socket_type != Type::DGRAM) {
+        LOG_WARNING(Network, "(STUBBED) called");
+        return Errno::SUCCESS;
+    }
+    BindIfNeeded();
+    std::lock_guard guard(packets_mutex);
+    peer = addr_in;
     return Errno::SUCCESS;
 }
 
 std::pair<SockAddrIn, Errno> ProxySocket::GetPeerName() {
-    LOG_WARNING(Network, "(STUBBED) called");
-    return {SockAddrIn{}, Errno::SUCCESS};
+    std::lock_guard guard(packets_mutex);
+    return {peer.value_or(SockAddrIn{}), Errno::SUCCESS};
 }
 
 std::pair<SockAddrIn, Errno> ProxySocket::GetSockName() {
-    LOG_WARNING(Network, "(STUBBED) called");
-    return {SockAddrIn{}, Errno::SUCCESS};
+    std::lock_guard guard(packets_mutex);
+    return {local_endpoint, Errno::SUCCESS};
 }
 
 Errno ProxySocket::Bind(SockAddrIn addr) {
@@ -122,8 +139,19 @@ Errno ProxySocket::Bind(SockAddrIn addr) {
     }
     local_endpoint = addr;
     is_bound = true;
+    if (local_endpoint.portno == 0) {
+        local_endpoint.portno = FreePort();
+    }
 
     return Errno::SUCCESS;
+}
+
+void ProxySocket::BindIfNeeded() {
+    std::lock_guard guard(packets_mutex);
+    if (!is_bound) {
+        local_endpoint = {.family = Domain::INET, .ip = {}, .portno = FreePort()};
+        is_bound = true;
+    }
 }
 
 Errno ProxySocket::Listen(s32 backlog) {
@@ -225,9 +253,16 @@ std::pair<s32, Errno> ProxySocket::ReceivePacket(int flags, std::span<u8> messag
 }
 
 std::pair<s32, Errno> ProxySocket::Send(std::span<const u8> message, int flags) {
-    LOG_WARNING(Network, "(STUBBED) called");
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    if (socket_type == Type::DGRAM) {
+        std::unique_lock lock(packets_mutex);
+        if (const std::optional<SockAddrIn> to = peer) {
+            lock.unlock();
+            return SendTo(static_cast<u32>(flags), message, &*to);
+        }
+    }
+    LOG_WARNING(Network, "(STUBBED) called");
 
     return {static_cast<s32>(0), Errno::SUCCESS};
 }
@@ -246,10 +281,10 @@ std::pair<s32, Errno> ProxySocket::SendTo(u32 flags, std::span<const u8> message
                                           const SockAddrIn* addr) {
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
 
-    if (!is_bound) {
-        LOG_ERROR(Network, "ProxySocket is not bound!");
-        return {static_cast<s32>(message.size()), Errno::SUCCESS};
+    if (addr == nullptr) {
+        return Send(message, static_cast<int>(flags));
     }
+    BindIfNeeded();
 
     if (auto room_member = Network::GetRoomMember().lock()) {
         if (!room_member->IsConnected()) {

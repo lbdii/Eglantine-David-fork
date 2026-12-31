@@ -230,7 +230,8 @@ if (NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
     target_compile_options(audio_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()
 
-target_sources(audio_core PRIVATE sink/system_sounds.cpp sink/system_sounds.h)
+target_sources(audio_core PRIVATE sink/system_sounds.cpp sink/system_sounds.h
+    sink/sound_share.cpp sink/sound_share.h)
 target_include_directories(audio_core PRIVATE ${OPUS_INCLUDE_DIRS})
 target_link_libraries(audio_core PUBLIC common core Opus::opus)
 

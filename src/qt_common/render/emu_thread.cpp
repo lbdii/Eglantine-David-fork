@@ -5,6 +5,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <qdebug.h>
+#ifdef _WIN32
+#include "common/fs/path_util.h"
+#include "common/windows/hang_report.h"
+#endif
 #include "core/core.h"
 #include "core/cpu_manager.h"
 #include "emu_thread.h"
@@ -14,6 +18,19 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
+
+namespace {
+/// Tells the report of freezes whether the game is meant to run.
+void ExpectFrames([[maybe_unused]] bool expected) {
+#ifdef _WIN32
+    if (expected) {
+        Common::Windows::StartHangReport(
+            Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "hang_report.txt");
+    }
+    Common::Windows::ExpectFrames(expected);
+#endif
+}
+} // Anonymous namespace
 
 EmuThread::EmuThread() {}
 
@@ -76,6 +93,7 @@ void EmuThread::run() {
         std::unique_lock lk{m_should_run_mutex};
         if (m_should_run) {
             QtCommon::system->Run();
+            ExpectFrames(true);
             m_stopped.Reset();
 
             m_should_run_cv.wait(lk, stop_token, [&] {
@@ -91,6 +109,7 @@ void EmuThread::run() {
                 lk.lock();
             }
         } else {
+            ExpectFrames(false);
             QtCommon::system->Pause();
             m_stopped.Set();
 
@@ -100,6 +119,7 @@ void EmuThread::run() {
         }
     }
 
+    ExpectFrames(false);
     // Shutdown the main emulated process
     gpu.LoadProgress().Clear();
     QtCommon::system->DetachDebugger();

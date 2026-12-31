@@ -12,6 +12,7 @@
 #include <common/scope_exit.h>
 
 #include <ranges>
+#include <boost/container/small_vector.hpp>
 #include "common/thread.h"
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -19,6 +20,10 @@
 #include "hid_core/hid_util.h"
 
 namespace Core::HID {
+
+/// How many services' callbacks the calling thread is in (EmulatedController::TriggerOnChange).
+static thread_local int service_callback_depth = 0;
+
 constexpr s32 HID_TRIGGER_MAX = 0x7fff;
 constexpr u32 TURBO_BUTTON_DELAY = 4;
 // Use a common UUID for TAS and Virtual Gamepad
@@ -1920,27 +1925,62 @@ NpadColor EmulatedController::GetNpadColor(u32 color) {
 }
 
 void EmulatedController::TriggerOnChange(ControllerTriggerType type, bool is_npad_service_update) {
-    std::unique_lock lock{callback_mutex};
-    for (auto const& p : callback_list) {
-        auto const& poller = p.second;
-        if (is_npad_service_update || !poller.is_npad_service) {
-            poller.on_change(type);
+    // The services' callbacks run without the mutex. They take the pads' own one, and its owner
+    // gets here too: when a game disconnected a controller (Mario Kart World entering its wireless
+    // menu) just as the pads were updated, each thread waited for the other's mutex for good.
+    boost::container::small_vector<const ControllerUpdateCallback*, 40> services;
+    {
+        std::scoped_lock lock{callback_mutex};
+        for (auto const& [key, poller] : callback_list) {
+            if (!poller->is_npad_service) {
+                poller->on_change(type);
+            } else if (is_npad_service_update) {
+                services.push_back(poller.get());
+            }
         }
+        if (services.empty()) {
+            return;
+        }
+        ++service_callbacks_running; // DeleteCallback waits for them
+    }
+    ++service_callback_depth;
+    for (const ControllerUpdateCallback* const poller : services) {
+        poller->on_change(type);
+    }
+    --service_callback_depth;
+    if (--service_callbacks_running == 0) {
+        service_callbacks_running.notify_all();
     }
 }
 
 int EmulatedController::SetCallback(ControllerUpdateCallback update_callback) {
     std::unique_lock lock{callback_mutex};
     ++last_callback_key;
-    callback_list.insert_or_assign(last_callback_key, std::move(update_callback));
+    callback_list.insert_or_assign(
+        last_callback_key, std::make_unique<ControllerUpdateCallback>(std::move(update_callback)));
     return last_callback_key;
 }
 
 void EmulatedController::DeleteCallback(int key) {
-    std::unique_lock lock{callback_mutex};
-    auto const it = callback_list.find(key);
-    ASSERT_MSG(it != callback_list.end(), "Tried to delete non-existent callback {}", key);
-    callback_list.erase(it);
+    std::unique_ptr<ControllerUpdateCallback> removed;
+    {
+        std::unique_lock lock{callback_mutex};
+        auto const it = callback_list.find(key);
+        ASSERT_MSG(it != callback_list.end(), "Tried to delete non-existent callback {}", key);
+        removed = std::move(it->second);
+        callback_list.erase(it);
+    }
+    if (!removed->is_npad_service) {
+        return;
+    }
+    // It may still run on another thread. (In a callback itself there is nothing to wait for.)
+    while (service_callback_depth == 0) {
+        const int running = service_callbacks_running.load();
+        if (running == 0) {
+            break;
+        }
+        service_callbacks_running.wait(running);
+    }
 }
 
 void EmulatedController::StatusUpdate() {
