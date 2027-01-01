@@ -13,6 +13,7 @@
 
 #include <ranges>
 #include <boost/container/small_vector.hpp>
+#include "common/input_gate.h"
 #include "common/thread.h"
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -95,6 +96,7 @@ Settings::ControllerType EmulatedController::MapNPadToSettingsType(NpadStyleInde
 }
 
 void EmulatedController::ReloadFromSettings() {
+    std::scoped_lock gate{Common::InputGate::mutex};
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
 
@@ -351,6 +353,7 @@ void EmulatedController::LoadVirtualGamepadParams() {
 }
 
 void EmulatedController::ReloadInput() {
+    std::scoped_lock gate{Common::InputGate::mutex};
     // If you load any device here add the equivalent to the UnloadInput() function
     LoadDevices();
     for (std::size_t index = 0; index < button_devices.size(); ++index) {
@@ -544,6 +547,7 @@ void EmulatedController::ReloadInput() {
 }
 
 void EmulatedController::UnloadInput() {
+    std::scoped_lock gate{Common::InputGate::mutex};
     is_initialized = false;
     for (auto& button : button_devices) {
         button.reset();

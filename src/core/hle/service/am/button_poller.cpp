@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <mutex>
 #include <thread>
 #include "common/thread.h"
 #include "core/core.h"
@@ -17,6 +18,11 @@
 namespace Service::AM {
 
 namespace {
+
+/// Once the game closes, its events go away piece by piece: Home pressed meanwhile woke one that
+/// was no more, and the emulator with it.
+std::mutex gate;
+bool closed = false;
 
 ButtonPressDuration ClassifyPressDuration(std::chrono::steady_clock::time_point start) {
     using namespace std::chrono_literals;
@@ -37,6 +43,10 @@ ButtonPressDuration ClassifyPressDuration(std::chrono::steady_clock::time_point 
 } // namespace
 
 ButtonPoller::ButtonPoller(Core::System& system, WindowSystem& window_system) {
+    {
+        std::scoped_lock lock{gate};
+        closed = false;
+    }
     // TODO: am reads this from the home button state in hid, which is controller-agnostic.
     Core::HID::ControllerUpdateCallback engine_callback{
         .on_change = [this, &window_system](Core::HID::ControllerTriggerType type) {
@@ -58,7 +68,16 @@ ButtonPoller::~ButtonPoller() {
     m_player1->DeleteCallback(m_player1_key);
 }
 
+void ButtonPoller::CloseForShutdown() {
+    std::scoped_lock lock{gate};
+    closed = true;
+}
+
 void ButtonPoller::OnButtonStateChanged(WindowSystem& window_system) {
+    std::scoped_lock lock{gate};
+    if (closed) {
+        return;
+    }
     auto const home_button = m_handheld->GetHomeButtons().home.Value()
         || m_player1->GetHomeButtons().home.Value();
     auto const capture_button = m_handheld->GetCaptureButtons().capture.Value()

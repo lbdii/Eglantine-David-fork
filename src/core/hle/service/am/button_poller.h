@@ -30,6 +30,9 @@ class ButtonPoller {
 public:
     explicit ButtonPoller(Core::System& system, WindowSystem& window_system);
     ~ButtonPoller();
+
+    /// Before what it signals goes away. The next one made opens it again.
+    static void CloseForShutdown();
     void OnButtonStateChanged(WindowSystem& window_system);
 
 private:

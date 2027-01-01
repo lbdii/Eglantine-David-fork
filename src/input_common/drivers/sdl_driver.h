@@ -7,7 +7,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
+#include <stop_token>
 #include <thread>
 #include "common/container/unordered_map.h"
 
@@ -119,5 +121,24 @@ private:
 
     std::atomic<bool> initialized = false;
     bool start_thread;
+
+    // (Common::InputGate) The thread that reads while a game runs, and what it notes for the log.
+    void ReadFast(std::stop_token stop);
+    void NotePress(u64 button, bool down);
+    struct Notes {
+        u32 reads{};
+        f64 longest_ms{};
+        u32 presses{};
+        u32 short_presses{}; ///< Under a picture of 60 a second
+        u32 bounces{};       ///< Pressed again less than 25 ms after being let go
+        f64 shortest_ms{1e9};
+    };
+    Notes notes;
+    ::Common::unordered_map<u64, std::chrono::steady_clock::time_point> last_change;
+    mutable std::atomic<s64> window_pumped_us{0};
+    mutable std::atomic<s64> window_longest_us{0};
+    mutable std::atomic<u32> window_late{0};
+    mutable s64 window_read_us{};
+    std::jthread reader;
 };
 } // namespace InputCommon

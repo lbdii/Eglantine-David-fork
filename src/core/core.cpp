@@ -56,6 +56,7 @@
 #include "core/hle/nvn/hle_runtime.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/button_poller.h"
 #include "core/hle/service/am/frontend/applets.h"
 #include "core/hle/service/am/process_creation.h"
 #include "core/hle/service/apm/apm_controller.h"
@@ -509,6 +510,7 @@ struct System::Impl {
         VideoCommon::Nx2Spikes::SetGuestThreadSource({});
         debug_service.reset();
         SetShuttingDown(true);
+        Service::AM::ButtonPoller::CloseForShutdown();
         Core::NvnHle::Bridge::Shutdown();
         Core::NvnHle::Hle::Runtime::Instance().Shutdown();
         Common::ADPF::Shutdown();

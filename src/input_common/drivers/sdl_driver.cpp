@@ -17,6 +17,8 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "common/vector_math.h"
+#include "common/input_gate.h"
+#include "common/thread.h"
 #include "input_common/drivers/renhdrum_pad.h"
 #include "input_common/drivers/sdl_driver.h"
 
@@ -629,10 +631,91 @@ void SDLDriver::CloseJoystick(SDL_Joystick* sdl_joystick) {
     }
 }
 
+namespace {
+s64 NowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+
+void SDLDriver::ReadFast(std::stop_token stop) {
+    ::Common::SetCurrentThreadName("Controllers");
+    ::Common::SetCurrentThreadPriority(::Common::ThreadPriority::High);
+    s64 last = 0, noted = 0;
+    while (!stop.stop_requested()) {
+        if (!::Common::InputGate::fast.load(std::memory_order_relaxed)) {
+            last = 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            continue;
+        }
+        {
+            std::scoped_lock gate{::Common::InputGate::mutex};
+            const s64 now = NowUs();
+            if (last == 0) {
+                notes = {};
+                noted = now;
+                window_longest_us = 0;
+                window_late = 0;
+            } else {
+                notes.longest_ms = (std::max)(notes.longest_ms, static_cast<f64>(now - last) / 1000);
+            }
+            last = now;
+            ++notes.reads;
+            SDL_UpdateJoysticks();
+            if (now - noted > 60'000'000) {
+                const f64 seconds = static_cast<f64>(now - noted) / 1e6;
+                LOG_INFO(Input,
+                         "Controllers: read {:.0f} times a second, {:.1f} ms at most between two; "
+                         "the window's thread was away up to {:.1f} ms, {} times over 16; {} "
+                         "presses, {} under 17 ms (the shortest {:.1f}), {} again within 25 ms",
+                         notes.reads / seconds, notes.longest_ms,
+                         static_cast<f64>(window_longest_us.exchange(0)) / 1000,
+                         window_late.exchange(0), notes.presses, notes.short_presses,
+                         notes.presses != 0 && notes.shortest_ms < 1e8 ? notes.shortest_ms : 0.0,
+                         notes.bounces);
+                notes = {};
+                noted = now;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{900});
+    }
+}
+
+void SDLDriver::NotePress(u64 button, bool down) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto known = last_change.find(button);
+    if (known != last_change.end()) {
+        const f64 ms = std::chrono::duration<f64, std::milli>(now - known->second).count();
+        if (down) {
+            notes.bounces += ms < 25.0 ? 1 : 0;
+        } else {
+            notes.short_presses += ms < 17.0 ? 1 : 0;
+            notes.shortest_ms = (std::min)(notes.shortest_ms, ms);
+        }
+    }
+    notes.presses += down ? 1 : 0;
+    last_change[button] = now;
+}
+
 void SDLDriver::PumpEvents() const {
     if (!initialized) {
         return;
     }
+    const s64 now_pump = NowUs();
+    const s64 away = now_pump - window_pumped_us.exchange(now_pump);
+    if (::Common::InputGate::fast.load(std::memory_order_relaxed)) {
+        if (away < 60'000'000) {
+            window_longest_us = (std::max)(window_longest_us.load(), away);
+            window_late += away > 16'000 ? 1 : 0;
+        }
+        // The rest of SDL's events can wait a little: the controllers are read elsewhere.
+        if (now_pump - window_read_us < 10'000) {
+            return;
+        }
+        window_read_us = now_pump;
+    }
+    std::scoped_lock gate{::Common::InputGate::mutex};
     SDL_PumpEvents();
 
     // RenHDrum paces HD Rumble packets itself; due ones go out here. The pads are ticked after
@@ -664,6 +747,7 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
     case SDL_EVENT_JOYSTICK_BUTTON_UP: {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jbutton.which)) {
             const PadIdentifier identifier = joystick->GetPadIdentifier();
+            NotePress((u64{event.jbutton.which} << 8) | event.jbutton.button, false);
             SetButton(identifier, event.jbutton.button, false);
         }
         break;
@@ -671,6 +755,7 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
     case SDL_EVENT_JOYSTICK_BUTTON_DOWN: {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jbutton.which)) {
             const PadIdentifier identifier = joystick->GetPadIdentifier();
+            NotePress((u64{event.jbutton.which} << 8) | event.jbutton.button, true);
             SetButton(identifier, event.jbutton.button, true);
         }
         break;
@@ -800,9 +885,13 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
         }
         SDL_free(joysticks);
     }
+#ifdef _WIN32
+    reader = std::jthread([this](std::stop_token stop) { ReadFast(stop); });
+#endif
 }
 
 SDLDriver::~SDLDriver() {
+    reader = {};
     CloseJoysticks();
     SDL_RemoveEventWatch(&SDLEventWatcher, this);
 

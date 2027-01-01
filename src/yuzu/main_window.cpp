@@ -16,6 +16,7 @@
 #include "common/frame_rate_modes.h"
 #include "common/game_trouble.h"
 #include "common/nx2_like_ocarina.h"
+#include "common/input_gate.h"
 #include "common/two_gpu_threads.h"
 #include "common/upscaler_status.h"
 #include "common/driver_shader_cache.h"
@@ -5263,6 +5264,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     loading_screen->show();
 
     emulation_running = true;
+    Common::InputGate::fast = true;
     home_over_game = false;
     running_program_id = title_id;
     UpdateHome();
@@ -5455,6 +5457,7 @@ void MainWindow::OnEmulationStopped() {
         FirstStarts().setValue(StartGroup(running_program_id) + QStringLiteral("own_rate"), own);
     }
     emulation_running = false;
+    Common::InputGate::fast = false;
     home_over_game = false;
     const u64 stopped_program_id = std::exchange(running_program_id, 0);
     home_view->SetRunning(0);
@@ -7263,7 +7266,7 @@ bool MainWindow::question(QWidget* parent, const QString& title, const QString& 
 
     ControllerNavigation* controller_navigation =
         new ControllerNavigation(QtCommon::system->HIDCore(), box_dialog);
-    connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent,
+    connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent, box_dialog,
             [box_dialog](Qt::Key key) {
                 QKeyEvent* event = new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier);
                 QCoreApplication::postEvent(box_dialog, event);
