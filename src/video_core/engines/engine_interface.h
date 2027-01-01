@@ -50,6 +50,15 @@ public:
         }
     }
 
+    /// The writes wait for one that does something. A program that never makes one on an engine it
+    /// writes to (the videos of the first Switch's games) would have them pile up without end.
+    static constexpr size_t MostSunk = 4096;
+    void ConsumeFullSink(Core::System& system) {
+        if (method_sink.size() >= MostSunk) [[unlikely]] {
+            ConsumeSinkImpl(system);
+        }
+    }
+
     std::bitset<(std::numeric_limits<u16>::max)()> execution_mask{};
     /// A Maxwell3D whose CallMethod takes its fast path (Nx2Perf): GpuSplit's back calls it
     /// without the virtual call.

@@ -72,6 +72,7 @@ public:
     /// Those who went away in the middle of a game, whom it waits for: the host's game must be held
     /// meanwhile. Their controllers stay with the game, which would stop for a missing one.
     [[nodiscard]] QStringList Missing() const;
+    void PutOut(size_t player); ///< Its guest goes, and can't come back to this game
     void GoOn(); ///< Without them. They can still come back to their place.
     /// At a guest's: whom the host waits for.
     [[nodiscard]] QString Waiting() const {

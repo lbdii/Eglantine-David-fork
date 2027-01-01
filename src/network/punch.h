@@ -47,10 +47,12 @@ private:
 /// For a guest: told how the internet sees it, gives where to go, best first, and the password.
 /// May take some seconds. Nowhere to go: `where` empty.
 struct Way {
-    std::vector<Endpoint> where;
+    std::vector<Endpoint> where; ///< By IPv6 too, see SixWay
     std::string password;
 };
-using Meet = std::function<Way(const std::optional<Endpoint>& mine)>;
+/// `mine`: by IPv4, `six`: by IPv6.
+using Meet =
+    std::function<Way(const std::optional<Endpoint>& mine, const std::optional<Endpoint>& six)>;
 
 /// The guest's part before it connects: services the host while it waits for the answers.
 [[nodiscard]] std::optional<Endpoint> WaitMine(_ENetHost* host, const Puncher& puncher);

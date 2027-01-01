@@ -20,10 +20,12 @@
 #include "enet/enet.h"
 #include "network/packet.h"
 #include "network/room_member.h"
+#include "network/six.h"
 
 namespace Network {
 
 constexpr u32 ConnectionTimeoutMs = 5000;
+constexpr size_t MostWays = 8; ///< Tried at once; the first that answers is the one
 
 class RoomMember::RoomMemberImpl {
 public:
@@ -43,6 +45,7 @@ public:
     }
 
     ENetHost* client = nullptr; ///< ENet network interface.
+    std::unique_ptr<SixWay> six; ///< While the room is reached by IPv6
     ENetPeer* server = nullptr; ///< The server peer the client is connected to
 
     /// Information about the clients connected to the same room as us.
@@ -685,7 +688,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
                       u16 client_port, const IPv4Address& preferred_fake_ip,
                       const std::string& password, const std::string& token) {
     Prepare();
-    if (Connect({server_addr, server_port})) {
+    if (Connect({{server_addr, server_port}})) {
         Enter(nick, preferred_fake_ip, password, token);
     } else {
         room_member_impl->SetState(State::Idle);
@@ -696,22 +699,32 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
 void RoomMember::JoinThrough(const std::string& nick, const Meet& meet) {
     Prepare();
     ENetHost* const client = room_member_impl->client;
+    auto& six = room_member_impl->six;
+    six = SixWay::ForGuest();
     Way way;
     bool connected = false;
     {
         Puncher puncher{client};
-        way = meet(WaitMine(client, puncher));
+        const auto mine = WaitMine(client, puncher);
+        way = meet(mine, six ? std::optional{six->Mine()} : std::nullopt);
+        std::vector<Endpoint> where;
         for (const Endpoint& each : way.where) {
-            puncher.Towards(each);
-            if (Connect(each)) {
-                connected = true;
-                break;
+            if (!IsSix(each)) {
+                puncher.Towards(each);
+                where.push_back(each);
+            } else if (six) {
+                six->Towards(each);
+                if (const auto through = six->Through(each)) {
+                    where.push_back(*through);
+                }
             }
         }
+        connected = Connect(where);
     }
     if (connected) {
         Enter(nick, NoPreferredIP, way.password, "");
     } else {
+        six.reset();
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::CouldNotConnect);
     }
@@ -728,30 +741,50 @@ void RoomMember::Prepare() {
     }
 
     if (!room_member_impl->client) {
-        room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
+        room_member_impl->client = enet_host_create(nullptr, MostWays, NumChannels, 0, 0);
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
 
     room_member_impl->SetState(State::Joining);
 }
 
-bool RoomMember::Connect(const Endpoint& to) {
-    ENetAddress address{};
-    enet_address_set_host(&address, to.ip.c_str());
-    address.port = to.port;
-    room_member_impl->server =
-        enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
-    if (!room_member_impl->server) {
-        return false;
+bool RoomMember::Connect(const std::vector<Endpoint>& where) {
+    ENetHost* const client = room_member_impl->client;
+    std::vector<ENetPeer*> asked;
+    for (const Endpoint& each : where) {
+        ENetAddress address{};
+        if (enet_address_set_host(&address, each.ip.c_str()) != 0) {
+            continue;
+        }
+        address.port = each.port;
+        if (ENetPeer* const peer = enet_host_connect(client, &address, NumChannels, 0)) {
+            asked.push_back(peer);
+        }
     }
-    ENetEvent event{};
-    if (enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs) > 0 &&
-        event.type == ENET_EVENT_TYPE_CONNECT) {
-        return true;
+    const auto limit =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{ConnectionTimeoutMs};
+    ENetPeer* found{};
+    size_t left = asked.size();
+    while (found == nullptr && left != 0 && std::chrono::steady_clock::now() < limit) {
+        ENetEvent event{};
+        if (enet_host_service(client, &event, 50) <= 0) {
+            continue;
+        }
+        if (event.type == ENET_EVENT_TYPE_CONNECT) {
+            found = event.peer;
+        } else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+            --left;
+        } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
     }
-    enet_peer_reset(room_member_impl->server); // Its only line is free for the next.
-    room_member_impl->server = nullptr;
-    return false;
+    for (ENetPeer* const each : asked) {
+        if (each != found) {
+            enet_peer_reset(each);
+        }
+    }
+    room_member_impl->server = found;
+    return found != nullptr;
 }
 
 void RoomMember::Enter(const std::string& nick, const IPv4Address& preferred_fake_ip,
@@ -895,6 +928,7 @@ void RoomMember::Leave() {
     room_member_impl->loop_thread.reset();
     enet_host_destroy(room_member_impl->client);
     room_member_impl->client = nullptr;
+    room_member_impl->six.reset();
 }
 
 template void RoomMember::Unbind(CallbackHandle<ProxyPacket>);

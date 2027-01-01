@@ -21,6 +21,11 @@
 #include <QEventLoop>
 #include <QFileInfo>
 #include <QImage>
+#include <QSaveFile>
+#include <QPixmap>
+#include <QPainterPath>
+#include <QPainter>
+#include <QImageReader>
 #include <QKeySequence>
 #include <QLocale>
 #include <QStandardPaths>
@@ -48,6 +53,7 @@
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/game_art.h"
 #include "qt_common/util/zip_folder.h"
+#include "yuzu/home/avatars.h"
 #include "yuzu/home/console_settings.h"
 #include "yuzu/home/fork_version.h"
 #include "yuzu/home/home_menus.h"
@@ -234,6 +240,8 @@ HomeView::Row HomeMenus::Level(Settings::BasicSetting& setting, QString title, Q
 
 // ---- A game ----
 
+static bool OneScreenOnly(u64 program_id);
+
 void HomeMenus::OpenGame(const HomeView::Game& game) {
     view->Open({
         .title = game.title,
@@ -253,6 +261,19 @@ void HomeMenus::OpenGame(const HomeView::Game& game) {
                                     .detail = L("Save in the game first.",
                                                 "Sauvegardez d'abord dans le jeu."),
                                     .act = [this] { hooks.stop_game(); }});
+                }
+                if (hub != nullptr && hub->Available() && !any &&
+                    share->Now() == Share::State::Off && online->Now() == Online::State::Off) {
+                    rows.push_back(
+                        {.title = L("Play it with others", "Y jouer avec d'autres"),
+                         .detail = OneScreenOnly(game.program_id)
+                                       ? L("Joins a public game, or shares yours.",
+                                           "Rejoint une partie publique, ou partage la vôtre.")
+                                       : L("Joins a public room, or opens one. For the games with "
+                                           "a local wireless mode.",
+                                           "Rejoint un salon public, ou en ouvre un. Pour les jeux "
+                                           "qui ont un mode sans fil local."),
+                         .act = [this, game] { FindPlayers(game); }});
                 }
                 rows.push_back({.title = L("Prepare the game", "Préparer le jeu"),
                                 .detail = L("Compiles its shaders ahead: no stutter the first time "
@@ -651,8 +672,10 @@ void HomeMenus::NoticeOnline(bool nintendo_asked) {
                         "the game's local wireless mode.",
                         "Revenez en arrière. Pour jouer avec vos amis : Home, Jouer à plusieurs, "
                         "Ouvrir un salon, puis le mode sans fil local du jeu.")) +
-                   L(" If the game keeps waiting, close it from Home.",
-                     " Si le jeu reste en attente, fermez-le depuis Home."));
+                   L(" If the game asks the same question again, answer no; if it keeps waiting, "
+                     "close it from Home.",
+                     " Si le jeu repose la même question, répondez Non ; s'il reste en attente, "
+                     "fermez-le depuis Home."));
     } else if (in_room && OneScreenOnly(game) && told_game != game) {
         told_game = game;
         advise(L("This game is played on one screen", "Ce jeu se joue sur un seul écran"),
@@ -774,7 +797,9 @@ std::vector<HomeMenus::Row> HomeMenus::ShareRows() {
                         .detail = L("Controller %1, %2 ms away", "Manette %1, à %2 ms")
                                       .arg(each.player + 1)
                                       .arg(each.ping),
-                        .off = true});
+                        .act = [this, each] {
+                            AskPutOut(each.name, [this, each] { share->PutOut(each.player); });
+                        }});
     }
     rows.push_back({.title = L("Start the game and choose its mode for several players on one "
                                "console. Leave its window visible: it is what your friends see.",
@@ -901,9 +926,19 @@ std::vector<HomeMenus::Row> HomeMenus::OnlineRows() {
     for (const Online::Member& each : members) {
         const HomeView::Game* const game = view->Find(each.program_id);
         const bool same = game != nullptr && !each.me && hooks.running() == 0;
+        // Two versions of a game don't see each other in local wireless.
+        const auto mine = std::ranges::find(members, true, &Online::Member::me);
+        const bool other_version = !each.me && mine != members.end() && each.program_id != 0 &&
+                                   mine->program_id == each.program_id &&
+                                   !mine->version.isEmpty() && !each.version.isEmpty() &&
+                                   mine->version != each.version;
+        const bool can_go = hosting && !each.me;
         rows.push_back(
             {.title = each.me ? L("%1 (you)", "%1 (vous)").arg(each.name) : each.name,
-             .detail = each.game.isEmpty() ? L("On the home screen", "Sur l'accueil")
+             .detail = other_version ? L("Version %1 of the game, you have %2: the same is needed.",
+                                         "Version %1 du jeu, vous avez la %2 : il faut la même.")
+                                           .arg(each.version, mine->version)
+                       : each.game.isEmpty() ? L("On the home screen", "Sur l'accueil")
                        : same              ? L("Plays %1. Choose to start it too.",
                                                "Joue à %1. Choisissez pour le lancer aussi.")
                                       .arg(each.game)
@@ -911,8 +946,18 @@ std::vector<HomeMenus::Row> HomeMenus::OnlineRows() {
              .act = same ? std::function<void()>{[this, copy = *game] {
                  hooks.play(copy.path, copy.program_id);
              }}
-                         : std::function<void()>{},
-             .off = !same});
+                    : can_go
+                        ? std::function<void()>{[this, name = each.name] {
+                              AskPutOut(name, [this, name] { online->PutOut(name); });
+                          }}
+                        : std::function<void()>{},
+             .off = !same && !can_go});
+    }
+    if (members.size() > 1) {
+        rows.push_back({.title = L("Send a message", "Envoyer un message"),
+                        .detail = L("Ready-made, to all the players.",
+                                    "Tout prêt, à tous les joueurs."),
+                        .act = [this] { OpenPhrases(); }});
     }
     if (online->Now() == State::Joined || online->Now() == State::Hosting) {
         rows.push_back({.title = L("Start the game, then choose its local wireless mode: the others "
@@ -995,7 +1040,7 @@ void HomeMenus::JoinTarget(const Hub::Target& target) {
     if (share->Now() != Share::State::Off || online->Now() != Online::State::Off) {
         return;
     }
-    hub->Look(target, std::nullopt, [this, target](const Hub::Found& found) {
+    hub->Look(target, std::nullopt, std::nullopt, [this, target](const Hub::Found& found) {
         if (found.error.isEmpty()) {
             if (found.kind == Hub::Kind::Share) {
                 share->JoinThrough(target, UserName());
@@ -1004,6 +1049,7 @@ void HomeMenus::JoinTarget(const Hub::Target& target) {
             }
             return;
         }
+        play_next.reset();
         view->Ask(L("Play with others", "Jouer à plusieurs"),
                   found.error == QStringLiteral("full")
                       ? L("The room is full.", "Le salon est complet.")
@@ -1129,13 +1175,141 @@ std::vector<HomeMenus::Row> HomeMenus::InviteRows() {
     return rows;
 }
 
+void HomeMenus::OpenPhrases() {
+    view->Open({
+        .title = L("Send a message", "Envoyer un message"),
+        .rows =
+            [this] {
+                std::vector<Row> rows;
+                const QStringList phrases = Online::Phrases();
+                for (int i = 0; i < phrases.size(); ++i) {
+                    rows.push_back({.title = phrases[i], .act = [this, i] {
+                                        online->Speak(i);
+                                        view->ClosePage();
+                                        Say(L("Message sent", "Message envoyé"),
+                                            Online::Phrases()[i]);
+                                    }});
+                }
+                return rows;
+            },
+    });
+}
+
+void HomeMenus::AskPutOut(const QString& name, std::function<void()> put_out) {
+    view->Ask(name,
+              L("Put this player out? They can't come back before you open again.",
+                "Faire sortir ce joueur ? Il ne pourra pas revenir avant votre prochaine "
+                "ouverture."),
+              {L("Cancel", "Annuler"), L("Put out", "Faire sortir")}, 0,
+              [this, put_out = std::move(put_out)](int answer) {
+                  view->EndAsking();
+                  if (answer == 1) {
+                      put_out();
+                  }
+              });
+}
+
+void HomeMenus::HostAndPlay(const HomeView::Game& game, bool open) {
+    play_next = game;
+    if (OneScreenOnly(game.program_id)) {
+        share->Host(open);
+    } else {
+        online->Host(UserName(), open);
+    }
+    FollowRoom(false);
+}
+
+void HomeMenus::FollowRoom(bool failed) {
+    if (!play_next) {
+        return;
+    }
+    const auto room = online->Now();
+    const auto shared = share->Now();
+    if (failed) {
+        play_next.reset();
+    } else if (shared == Share::State::Joined) { // The host's game is the one
+        play_next.reset();
+    } else if (room == Online::State::Joined || room == Online::State::Hosting ||
+               shared == Share::State::Hosting) {
+        const HomeView::Game game = *std::exchange(play_next, std::nullopt);
+        if (hooks.running() == 0) {
+            hooks.play(game.path, game.program_id);
+        }
+    }
+}
+
+void HomeMenus::FindPlayers(const HomeView::Game& game) {
+    if (!hub->Connected()) {
+        return OpenOnline();
+    }
+    hub->Refresh();
+    view->SetMessage(L("Looking for players…", "Recherche de joueurs…"));
+    QTimer::singleShot(1200, this, [this, game] {
+        view->SetMessage({});
+        const bool one_screen = OneScreenOnly(game.program_id);
+        std::vector<Hub::Room> rooms = hub->Rooms();
+        std::erase_if(rooms, [&](const Hub::Room& each) {
+            return each.game.program_id >> 16 != game.program_id >> 16 ||
+                   each.players >= each.most ||
+                   (each.kind == Hub::Kind::Share) != one_screen;
+        });
+        if (rooms.empty()) {
+            view->Ask(game.title,
+                      L("No public room for this game at the moment.\n\nOpen one? Public: anybody "
+                        "sees it in the list. Private: only your friends.",
+                        "Aucun salon public pour ce jeu en ce moment.\n\nEn ouvrir un ? Public : "
+                        "tout le monde le voit dans la liste. Privé : seulement vos amis."),
+                      {L("Public", "Public"), L("Private", "Privé"), L("Cancel", "Annuler")}, 0,
+                      [this, game](int answer) {
+                          view->EndAsking();
+                          if (answer == 0 || answer == 1) {
+                              HostAndPlay(game, answer == 0);
+                          }
+                      });
+            return;
+        }
+        // The fullest that still has room: the game starts sooner there.
+        const Hub::Room room = *std::ranges::max_element(rooms, {}, &Hub::Room::players);
+        view->Ask(game.title,
+                  L("%1's room is open: %2 of %3 players.", "Le salon de %1 est ouvert : %2 "
+                                                            "joueurs sur %3.")
+                      .arg(room.name)
+                      .arg(room.players)
+                      .arg(room.most),
+                  {L("Join", "Rejoindre"), L("Open mine", "Ouvrir le mien"),
+                   L("Cancel", "Annuler")},
+                  0, [this, game, room](int answer) {
+                      view->EndAsking();
+                      if (answer == 0) {
+                          play_next = game;
+                          JoinTarget({.host = room.host});
+                      } else if (answer == 1) {
+                          HostAndPlay(game, true);
+                      }
+                  });
+    });
+}
+
 void HomeMenus::OpenPublic() {
     hub->Refresh();
+    public_shown = true;
+    if (!public_again.isActive()) {
+        public_again.disconnect();
+        connect(&public_again, &QTimer::timeout, this, [this] {
+            if (std::exchange(public_shown, false) && view->isVisible()) {
+                hub->Refresh(); // Its answer shows the page again, which says that it is there.
+            } else {
+                public_again.stop();
+            }
+        });
+        public_again.start(10'000);
+    }
     view->Open({
         .title = L("Public rooms", "Salons publics"),
         .rows =
             [this] {
                 std::vector<Row> rows;
+                public_shown = true;
                 rows.push_back({.title = L("Look again", "Actualiser"),
                                 .act = [this] { hub->Refresh(); }});
                 // Those this player can join as they are, first.
@@ -1172,7 +1346,7 @@ void HomeMenus::OpenPublic() {
                              },
                          .off = each.players >= each.most});
                 }
-                if (rows.empty()) {
+                if (rooms.empty()) {
                     rows.push_back({.title = L("No public room is open. Open one: it shows up here "
                                                "at the others'.",
                                                "Aucun salon public n'est ouvert. Ouvrez-en un : il "
@@ -1572,6 +1746,18 @@ void HomeMenus::OpenWelcome(std::function<void()> done) {
                                                }
                                            });
                          }},
+                    {.title = L("Your picture", "Votre image"),
+                     .detail = L("Twenty to choose from, or your own. The games show it to the "
+                                 "other players.",
+                                 "Vingt au choix, ou la vôtre. Les jeux la montrent aux autres "
+                                 "joueurs."),
+                     .act =
+                         [this] {
+                             if (const auto id = system.GetProfileManager().GetUser(
+                                     Settings::values.current_user.GetValue())) {
+                                 ChooseUserPicture(*id);
+                             }
+                         }},
                     HomeLanguageRow(),
                     GameLanguageRow(),
                     RegionRow(),
@@ -1875,26 +2061,179 @@ void HomeMenus::RenameUser(const Common::UUID& id, const QString& name) {
     }
 }
 
+static std::filesystem::path UserPictureFile(const Common::UUID& id) {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
+           fmt::format("system/save/8000000000000010/su/avators/{}.jpg", id.FormattedString());
+}
+
+bool HomeMenus::KeepUserPicture(const Common::UUID& id, const QImage& picture) {
+    if (picture.isNull()) {
+        view->Ask(L("Picture", "Image"),
+                  L("This file isn't a picture that can be read.",
+                    "Ce fichier n'est pas une image lisible."),
+                  {QStringLiteral("OK")}, 0, [this](int) { view->EndAsking(); });
+        return false;
+    }
+    const auto path = UserPictureFile(id);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    // The games take a JPEG of 256 x 256, of 128 KiB at most.
+    QByteArray data;
+    for (int quality = 95; quality >= 50; quality -= 15) {
+        data.clear();
+        QBuffer buffer{&data};
+        buffer.open(QIODevice::WriteOnly);
+        Avatars::Fit(picture).save(&buffer, "JPG", quality);
+        if (!data.isEmpty() && data.size() <= 0x20000) {
+            break;
+        }
+    }
+    QSaveFile file{QString::fromStdString(Common::FS::PathToUTF8String(path))};
+    const bool kept = !data.isEmpty() && file.open(QIODevice::WriteOnly) &&
+                      file.write(data) == data.size() && file.commit();
+    if (kept) {
+        Say(L("Picture", "Image"), L("Changed", "Changée"));
+    } else {
+        LOG_ERROR(Frontend, "Picture of the user: {} bytes, {}", data.size(),
+                  file.errorString().toStdString());
+        view->Ask(L("Picture", "Image"),
+                  L("It couldn't be written in the emulator's folder.",
+                    "Impossible de l'écrire dans le dossier de l'émulateur."),
+                  {QStringLiteral("OK")}, 0, [this](int) { view->EndAsking(); });
+    }
+    return kept;
+}
+
 void HomeMenus::ChooseUserPicture(const Common::UUID& id) {
+    const auto pictures = std::make_shared<std::vector<QPixmap>>();
+    for (int i = 0; i < static_cast<int>(Avatars::All().size()); ++i) {
+        pictures->push_back(QPixmap::fromImage(Avatars::Draw(i, 512)));
+    }
+    const auto now = std::make_shared<QPixmap>(
+        QString::fromStdString(Common::FS::PathToUTF8String(UserPictureFile(id))));
+    view->Open({
+        .title = L("Your picture", "Votre image"),
+        .rows =
+            [this, id, pictures] {
+                std::vector<Row> rows;
+                const auto& all = Avatars::All();
+                const int half = static_cast<int>(all.size()) / 2;
+                for (int i = 0; i < static_cast<int>(all.size()); ++i) {
+                    rows.push_back({.title = L(all[i].english, all[i].french),
+                                    .act =
+                                        [this, id, i] {
+                                            if (KeepUserPicture(id, Avatars::Draw(i))) {
+                                                view->ClosePage();
+                                            }
+                                        },
+                                    .half = i < half ? 0 : 1,
+                                    .mark = i});
+                    if (i == half - 1) {
+                        rows.push_back({.title = L("My own picture…", "Mon image…"),
+                                        .act = [this, id] { ImportUserPicture(id); },
+                                        .half = 0});
+                    }
+                }
+                rows.push_back({.title = L("Those of the firmware…", "Celles du firmware…"),
+                                .act = [this, id] { OpenFirmwarePictures(id); },
+                                .half = 1});
+                return rows;
+            },
+        .picture =
+            [pictures, now](QPainter& p, const QRectF& area, int mark) {
+                DrawChosen(p, area,
+                           mark >= 0 && mark < static_cast<int>(pictures->size())
+                               ? (*pictures)[static_cast<size_t>(mark)]
+                               : *now);
+            },
+    });
+}
+
+void HomeMenus::DrawChosen(QPainter& p, const QRectF& area, const QPixmap& picture) {
+    if (picture.isNull()) {
+        return;
+    }
+    const qreal side = std::min({area.width(), area.height(), 420.0});
+    const QRectF square{area.center().x() - side / 2, area.center().y() - side / 2, side, side};
+    QPainterPath round;
+    round.addRoundedRect(square, side * 0.12, side * 0.12);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    p.setClipPath(round);
+    p.drawPixmap(square, picture, QRectF{picture.rect()});
+}
+
+void HomeMenus::ImportUserPicture(const Common::UUID& id) {
     Browse(L("Choose a picture", "Choisir une image"), {},
            {QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"),
-            QStringLiteral("bmp")},
-           [id](const QString& file) {
-               const QImage picture{file};
-               if (picture.isNull()) {
-                   return;
+            QStringLiteral("bmp"), QStringLiteral("webp"), QStringLiteral("gif")},
+           [this, id](const QString& file) {
+               QImageReader reader{file};
+               reader.setAutoTransform(true); // As the phone that took it was held
+               const QSize size = reader.size();
+               if (size.width() > 4096 || size.height() > 4096) {
+                   reader.setScaledSize(size.scaled(2048, 2048, Qt::KeepAspectRatio));
                }
-               const auto path =
-                   Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-                   fmt::format("system/save/8000000000000010/su/avators/{}.jpg", id.FormattedString());
-               std::error_code ec;
-               std::filesystem::create_directories(path.parent_path(), ec);
-               picture
-                   .scaled(256, 256, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation)
-                   .copy(0, 0, 256, 256)
-                   .convertToFormat(QImage::Format_RGB888)
-                   .save(QString::fromStdString(Common::FS::PathToUTF8String(path)), "JPG", 95);
+               if (KeepUserPicture(id, reader.read())) {
+                   view->ClosePage();
+               }
            });
+}
+
+void HomeMenus::OpenFirmwarePictures(const Common::UUID& id) {
+    const auto pictures = std::make_shared<std::vector<QImage>>(Avatars::FromFirmware(system));
+    if (pictures->empty()) {
+        view->Ask(L("Those of the firmware", "Celles du firmware"),
+                  L("None could be read: install the firmware and its keys first, in Settings, "
+                    "Files.",
+                    "Aucune n'a pu être lue : installez d'abord le firmware et ses clés, dans "
+                    "Réglages, Fichiers."),
+                  {QStringLiteral("OK")}, 0, [this](int) { view->EndAsking(); });
+        return;
+    }
+    constexpr int Shown = 20;
+    const auto first = std::make_shared<int>(0);
+    view->Open({
+        .title = L("Those of the firmware", "Celles du firmware"),
+        .rows =
+            [this, id, pictures, first] {
+                std::vector<Row> rows;
+                const int all = static_cast<int>(pictures->size());
+                const int end = std::min(all, *first + Shown);
+                for (int i = *first; i < end; ++i) {
+                    rows.push_back({.title = L("Picture %1", "Image %1").arg(i + 1),
+                                    .act =
+                                        [this, id, i, pictures] {
+                                            const QImage chosen =
+                                                (*pictures)[static_cast<size_t>(i)];
+                                            if (KeepUserPicture(id, chosen)) {
+                                                view->ClosePage();
+                                                view->ClosePage();
+                                            }
+                                        },
+                                    .half = i - *first < Shown / 2 ? 0 : 1,
+                                    .mark = i});
+                }
+                if (all > Shown) {
+                    rows.push_back({.title = L("Next (%1 of %2)", "Suivantes (%1 sur %2)")
+                                                 .arg(*first / Shown + 1)
+                                                 .arg((all + Shown - 1) / Shown),
+                                    .act =
+                                        [this, first, all] {
+                                            *first = *first + Shown < all ? *first + Shown : 0;
+                                            view->Reload();
+                                        },
+                                    .half = 1});
+                }
+                return rows;
+            },
+        .picture =
+            [pictures](QPainter& p, const QRectF& area, int mark) {
+                if (mark >= 0 && mark < static_cast<int>(pictures->size())) {
+                    DrawChosen(p, area,
+                               QPixmap::fromImage((*pictures)[static_cast<size_t>(mark)]));
+                }
+            },
+    });
 }
 
 void HomeMenus::AddFolder() {
@@ -1968,7 +2307,31 @@ void HomeMenus::OpenFiles() {
                     {.title = L("Install a firmware", "Installer un firmware"),
                      .act = [this] { hooks.firmware(); }},
                     {.title = L("Install keys", "Installer des clés"),
+                     .detail = hooks.old_keys && hooks.old_keys()
+                                   ? L("Yours are older than the installed firmware, which can't "
+                                       "be read: take them again from your console (prod.keys). "
+                                       "Without it, no Mii characters nor console pictures.",
+                                       "Les vôtres sont plus anciennes que le firmware installé, "
+                                       "qui est donc illisible : refaites-les depuis votre "
+                                       "console (prod.keys). En attendant, pas de Mii ni "
+                                       "d'images de la console.")
+                                   : QString{},
                      .act = [this] { hooks.keys(); }},
+                    {.title = L("Prepare all the games", "Préparer tous les jeux"),
+                     .detail = L("Compiles their shaders one game after the other, against the "
+                                 "stutters of the first times. Best left on its own: it takes "
+                                 "several minutes a game, and goes on from where it was stopped.",
+                                 "Compile leurs shaders, un jeu après l'autre, contre les saccades "
+                                 "des premières fois. À laisser tourner : comptez plusieurs "
+                                 "minutes par jeu, et reprise là où ça s'est arrêté."),
+                     .act =
+                         [this] {
+                             while (view->PageCount() > 0) {
+                                 view->ClosePage();
+                             }
+                             hooks.prepare_all();
+                         },
+                     .off = hooks.running() != 0},
                     {.title = L("Folder of the logs", "Dossier des journaux"),
                      .detail = L("Opens it on the computer.", "L'ouvre sur l'ordinateur."),
                      .act = [this] { hooks.logs(); }},

@@ -5,4 +5,4 @@
 
 /// What this build calls itself: a fork of Eglantine.
 constexpr char ForkName[] = "Eglantine David'fork";
-constexpr char ForkVersion[] = "v594";
+constexpr char ForkVersion[] = "v609";

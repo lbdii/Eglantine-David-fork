@@ -3655,6 +3655,7 @@ private:
     static constexpr s64 PauseGap = 1'000'000;   // us
     static constexpr s64 MaxCatchUp = 3'000'000; // us
     static constexpr u32 MaxDroppedInARow = 30;
+    static constexpr u64 LateAllowed = 50'000;    // us
     // A client holding more output images than this queues frames and shows each at its own
     // time (Hyrule Warriors holds all of them): it keeps pace itself, so nothing is dropped.
     static constexpr size_t MaxHeldForPacing = 2;
@@ -3951,7 +3952,18 @@ private:
         if (!due || m_decoded.front().pts < m_last_acquired_pts ||
             ClientHeldImages() > MaxHeldForPacing) {
             m_dropped_in_a_row = 0;
+            m_catching_up = false;
             return false;
+        }
+        // Late by less than anyone hears: a frame that came at the wrong moment is shown all the
+        // same, instead of making the game wait for the one after it. Further behind, the frames go
+        // until the sound is caught up with.
+        if (!m_catching_up) {
+            if (m_decoded.front().pts + m_frame_interval + LateAllowed >= *due) {
+                m_dropped_in_a_row = 0;
+                return false;
+            }
+            m_catching_up = true;
         }
         while (m_decoded.size() >= 2 && m_dropped_in_a_row < MaxDroppedInARow) {
             const Decoded& front = m_decoded[0];
@@ -3964,8 +3976,11 @@ private:
             ++m_dropped_in_a_row;
         }
         const Decoded& front = m_decoded.front();
-        return m_decoded.size() == 1 && !m_inputs.empty() && !front.end &&
-               m_dropped_in_a_row < MaxDroppedInARow && front.pts + m_frame_interval < *due;
+        const bool go_on = m_decoded.size() == 1 && !m_inputs.empty() && !front.end &&
+                           m_dropped_in_a_row < MaxDroppedInARow &&
+                           front.pts + m_frame_interval < *due;
+        m_catching_up = go_on;
+        return go_on;
     }
 
     // Output images the client has acquired and not given back yet (m_mutex held).
@@ -4059,7 +4074,12 @@ private:
                 if (fence) {
                     WaitForRelease(*fence);
                 }
+                const auto write_begin = std::chrono::steady_clock::now();
                 const auto [width, height] = WriteImage(decoder.get(), image, frame, bytes);
+                m_write_ms += std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - write_begin)
+                                  .count();
+                ++m_writes;
                 lk.lock();
                 // Even an image written during a flush counts: the client waits for its value.
                 if (!m_flush && frame.picture && frame.picture->frame &&
@@ -4080,6 +4100,12 @@ private:
                              GetServiceName(), m_frames_out, width, height, frame.pts,
                              frame.end ? ", end of stream" : "", image, m_frames_dropped,
                              ClientHeldImages(), m_registered.size());
+                    LOG_INFO(Service, "{} a picture: {:.1f} ms to decode (longest {:.1f}), {:.1f} ms "
+                                      "to write",
+                             GetServiceName(), m_decode_ms / (std::max)(m_decodes, u64{1}),
+                             m_decode_max, m_write_ms / (std::max)(m_writes, u64{1}));
+                    m_decode_ms = m_decode_max = m_write_ms = 0;
+                    m_decodes = m_writes = 0;
                 }
                 continue;
             }
@@ -4100,7 +4126,14 @@ private:
                 decoder = std::make_unique<Tegra::Host1x::Nx2VideoDecoder>(codec);
             }
             pictures.clear();
+            const auto decode_begin = std::chrono::steady_clock::now();
             decoder->Decode(input.data, input.pts, pictures);
+            const double decode_ms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - decode_begin)
+                                         .count();
+            m_decode_ms += decode_ms;
+            m_decode_max = (std::max)(m_decode_max, decode_ms);
+            ++m_decodes;
             if (input.end) {
                 decoder->Drain(pictures);
             }
@@ -4176,12 +4209,31 @@ private:
         if (block_linear) {
             // Read on the GPU: RGBA (the blit's format 0xd5) in the native block-linear layout,
             // 16-GOB blocks, as our Eden tree writes these images.
-            decoder->Render(*frame.picture, Tegra::Host1x::Nx2PictureFormat::Rgba8, width, height,
-                            layout.pitch, 0, bytes);
+            // Rows of blocks don't depend on each other: each goes from its colours to the game's
+            // memory on the thread that did it.
+            constexpr u32 BlockRows = 128;
+            const u32 stride = static_cast<u32>(layout.pitch / 4);
             m_tiled.resize(layout.size);
-            Tegra::Texture::SwizzleTexture(m_tiled, bytes, 4, static_cast<u32>(layout.pitch / 4),
-                                           layout.height, 1, 4, 0, 1, true);
-            memory.WriteBlock(address, m_tiled.data(), m_tiled.size());
+            decoder->Render(
+                *frame.picture, Tegra::Host1x::Nx2PictureFormat::Rgba8, width, height, layout.pitch,
+                0, bytes, BlockRows, [&](u32 first, u32 rows) {
+                    // The whole image's layout, for a picture smaller than it.
+                    const u32 end = first + rows == height ? layout.height : first + rows;
+                    if (first >= end) {
+                        return;
+                    }
+                    const size_t tiled_first =
+                        Tegra::Texture::CalculateSize(true, 4, stride, BlockRows, 1, 4, 0) *
+                        (first / BlockRows);
+                    const size_t tiled_size = (std::min)(
+                        Tegra::Texture::CalculateSize(true, 4, stride, end - first, 1, 4, 0),
+                        m_tiled.size() - (std::min)(tiled_first, m_tiled.size()));
+                    const auto tiled = std::span{m_tiled}.subspan(tiled_first, tiled_size);
+                    Tegra::Texture::SwizzleTexture(
+                        tiled, std::span{bytes}.subspan(first * layout.pitch), 4, stride,
+                        end - first, 1, 4, 0, 1, true);
+                    memory.WriteBlock(address + tiled_first, tiled.data(), tiled.size());
+                });
             if (const auto device =
                     Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
                 system.GPU().InvalidateRegion(*device, m_tiled.size());
@@ -4250,6 +4302,8 @@ private:
     u64 m_submitted{};
     u32 m_syncpoint{NoSyncpoint}; ///< Counts finished frames (allocated at the first register)
     u32 m_sync_base{};            ///< Its value before the first frame
+    double m_decode_ms{}, m_decode_max{}, m_write_ms{}; ///< Decode thread: since the last log
+    u64 m_decodes{}, m_writes{};
     std::vector<u8> m_tiled;      ///< Decode thread: block-linear copy of a frame (WriteImage)
 
     // Shared with the decode thread.
@@ -4268,6 +4322,7 @@ private:
     u64 m_frame_interval{16667}; ///< us, from consecutive decoded frames
     u64 m_last_decoded_pts{};
     u32 m_dropped_in_a_row{};
+    bool m_catching_up{};         ///< Dropping frames until the movie is on time again
     std::deque<Input> m_inputs;
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image
     std::deque<u32> m_free;            ///< Output images, in the order the client acquires them

@@ -79,11 +79,13 @@ QJsonValue ToJson(const std::optional<Network::Endpoint>& at) {
                        {QStringLiteral("port"), at->port}};
 }
 
-std::optional<Network::Endpoint> EndpointFrom(const QJsonValue& value) {
+std::optional<Network::Endpoint> EndpointFrom(
+    const QJsonValue& value,
+    QAbstractSocket::NetworkLayerProtocol kind = QAbstractSocket::IPv4Protocol) {
     const QJsonObject all = value.toObject();
     const QHostAddress ip{all[QStringLiteral("ip")].toString()};
     const int port = all[QStringLiteral("port")].toInt();
-    if (ip.protocol() != QAbstractSocket::IPv4Protocol || port < 1 || port > 65535) {
+    if (ip.protocol() != kind || !ip.scopeId().isEmpty() || port < 1 || port > 65535) {
         return std::nullopt;
     }
     return Network::Endpoint{ip.toString().toStdString(), static_cast<u16>(port)};
@@ -442,6 +444,11 @@ void Hub::Take(const QJsonObject& all) {
         if (const auto from = EndpointFrom(all[QStringLiteral("at")]); from && opening) {
             emit Knocked(*from);
         }
+        if (const auto from =
+                EndpointFrom(all[QStringLiteral("six")], QAbstractSocket::IPv6Protocol);
+            from && opening) {
+            emit Knocked(*from);
+        }
         return;
     } else if (type == QStringLiteral("way") || (type == QStringLiteral("error") &&
                                                  text("to") == QStringLiteral("knock"))) {
@@ -467,6 +474,10 @@ void Hub::Take(const QJsonObject& all) {
             }
         }
         if (const auto there = EndpointFrom(all[QStringLiteral("at")])) {
+            found.way.where.push_back(*there);
+        }
+        if (const auto there =
+                EndpointFrom(all[QStringLiteral("six")], QAbstractSocket::IPv6Protocol)) {
             found.way.where.push_back(*there);
         }
         return then(found);
@@ -503,7 +514,8 @@ void Hub::SayState() {
          {QStringLiteral("name"), name},
          {QStringLiteral("game"), ToJson(game)},
          {QStringLiteral("players"), opening ? opening->players : 1},
-         {QStringLiteral("at"), ToJson(at)}});
+         {QStringLiteral("at"), ToJson(at)},
+         {QStringLiteral("six"), ToJson(six)}});
 }
 
 void Hub::SayOpen() {
@@ -517,6 +529,7 @@ void Hub::SayOpen() {
          {QStringLiteral("public"), opening->open},
          {QStringLiteral("code"), room_code},
          {QStringLiteral("at"), ToJson(at)},
+         {QStringLiteral("six"), ToJson(six)},
          {QStringLiteral("home"), home},
          {QStringLiteral("port"), opening->port},
          {QStringLiteral("word"), opening->word},
@@ -528,6 +541,7 @@ void Hub::SayOpen() {
 void Hub::Open(const Opening& what) {
     opening = what;
     at.reset();
+    six.reset();
     room_code.clear();
     if (Connected()) {
         SayOpen();
@@ -548,12 +562,20 @@ void Hub::SetAt(const Network::Endpoint& now) {
     }
 }
 
+void Hub::SetSix(const std::optional<Network::Endpoint>& now) {
+    if (opening && six != now) {
+        six = now;
+        SayState();
+    }
+}
+
 void Hub::Close() {
     if (!opening) {
         return;
     }
     opening.reset();
     at.reset();
+    six.reset();
     room_code.clear();
     if (Connected()) {
         Say({{QStringLiteral("type"), QStringLiteral("close")}});
@@ -623,6 +645,7 @@ void Hub::Forget(const QString& who) {
 }
 
 void Hub::Look(const Target& target, const std::optional<Network::Endpoint>& mine,
+               const std::optional<Network::Endpoint>& mine_six,
                std::function<void(const Found&)> then) {
     if (const auto before = std::exchange(looking, {})) {
         before({.error = QStringLiteral("silent")});
@@ -633,7 +656,8 @@ void Hub::Look(const Target& target, const std::optional<Network::Endpoint>& min
     looking = std::move(then);
     look_limit.start(6000);
     QJsonObject message{{QStringLiteral("type"), QStringLiteral("knock")},
-                        {QStringLiteral("at"), ToJson(mine)}};
+                        {QStringLiteral("at"), ToJson(mine)},
+                        {QStringLiteral("six"), ToJson(mine_six)}};
     if (target.host.isEmpty()) {
         message[QStringLiteral("code")] = Clean(target.code);
     } else {
@@ -643,7 +667,8 @@ void Hub::Look(const Target& target, const std::optional<Network::Endpoint>& min
 }
 
 Network::Meet Hub::MeetAt(const Target& target) {
-    return [hub = QPointer<Hub>{this}, target](const std::optional<Network::Endpoint>& mine) {
+    return [hub = QPointer<Hub>{this}, target](const std::optional<Network::Endpoint>& mine,
+                                                const std::optional<Network::Endpoint>& six) {
         auto answer = std::make_shared<std::promise<Network::Way>>();
         auto future = answer->get_future();
         if (hub == nullptr) {
@@ -651,11 +676,11 @@ Network::Meet Hub::MeetAt(const Target& target) {
         }
         QMetaObject::invokeMethod(
             hub.data(),
-            [hub, target, mine, answer] {
+            [hub, target, mine, six, answer] {
                 if (hub == nullptr) {
                     return answer->set_value({});
                 }
-                hub->Look(target, mine,
+                hub->Look(target, mine, six,
                           [answer](const Found& found) { answer->set_value(found.way); });
             },
             Qt::QueuedConnection);

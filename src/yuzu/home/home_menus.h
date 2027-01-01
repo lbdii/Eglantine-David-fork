@@ -50,6 +50,7 @@ public:
         std::function<void(const QString& path, u64 id)> forget_shaders;
         std::function<void(const HomeView::Game& game)> screenshots;
         std::function<void()> stop_game;
+        std::function<void()> prepare_all; ///< The shaders of all the games
         std::function<u64()> running; ///< The game that waits, 0 for none
         std::function<std::vector<Addon>(const QString& path, u64 id)> addons;
         std::function<void(u64 id, std::vector<std::string> disabled)> set_disabled_addons;
@@ -72,6 +73,7 @@ public:
         std::function<void(const QString& language)> set_language;
         std::function<void()> look_for_update;
         std::function<void()> firmware, keys, all_settings, about, logs, quit;
+        std::function<bool()> old_keys; ///< Whether the firmware is newer than the keys.
     };
 
     HomeMenus(HomeView* view, Core::System& system, InputCommon::InputSubsystem* input,
@@ -91,6 +93,8 @@ public:
         hub = &hub_;
     }
     void OpenOnline();
+    /// Starts what FindPlayers was for, once in the room; forgets it when that failed.
+    void FollowRoom(bool failed);
     /// In a game: says what to do instead where it looks for Nintendo's servers, or has no use for
     /// the open room.
     void NoticeOnline(bool nintendo_asked);
@@ -151,6 +155,14 @@ private:
     std::vector<Row> InviteRows(); ///< Friends to call, for a host
     void AskWho(std::function<void(bool open)> host);
     void OpenPublic();
+    void OpenPhrases();
+    void AskPutOut(const QString& name, std::function<void()> put_out);
+    /// Somebody to play this game with: a public room if there is one, else one is opened.
+    void FindPlayers(const HomeView::Game& game);
+    void HostAndPlay(const HomeView::Game& game, bool open);
+    std::optional<HomeView::Game> play_next; ///< Once in the room
+    QTimer public_again;
+    bool public_shown{};
     void OpenKnown(const QString& id);
     void AskKnown(const QString& id, const QString& name);
     [[nodiscard]] QString Doing(const Hub::Friend& who) const;
@@ -174,6 +186,10 @@ private:
     /// Goes through the disks. `pick` gets a file ending in one of `kinds`, or, with none, a folder.
     void RenameUser(const Common::UUID& id, const QString& name);
     void ChooseUserPicture(const Common::UUID& id);
+    void ImportUserPicture(const Common::UUID& id);
+    void OpenFirmwarePictures(const Common::UUID& id);
+    bool KeepUserPicture(const Common::UUID& id, const QImage& picture);
+    static void DrawChosen(QPainter& p, const QRectF& area, const QPixmap& picture);
     void Browse(QString title, QString folder, QStringList kinds,
                 std::function<void(const QString&)> pick, std::function<void()> closed = {});
 

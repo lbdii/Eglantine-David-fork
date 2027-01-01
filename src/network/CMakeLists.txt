@@ -10,6 +10,8 @@ add_library(network STATIC
     network.cpp
     punch.cpp
     punch.h
+    six.cpp
+    six.h
     share_link.cpp
     share_link.h
     network.h

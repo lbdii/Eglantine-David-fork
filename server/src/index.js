@@ -124,6 +124,21 @@ function endpoint(value) {
   if (port === null || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) || parts.some((p) => p > 255)) return null;
   return { ip, port };
 }
+/** The internet's IPv6 addresses all start with 2 or 3. */
+function endpointSix(value, test) {
+  if (!value || typeof value !== "object") return null;
+  const port = whole(value.port, 1, 65535);
+  const ip = typeof value.ip === "string" ? value.ip.toLowerCase() : "";
+  if (port === null || ip.length > 39 || !/^[0-9a-f:]+$/.test(ip)) return null;
+  if (!(test && ip === "::1")) {
+    if (!/^[23][0-9a-f]{3}:/.test(ip) || ip.startsWith("2002:")) return null;
+    const parts = ip.split("::");
+    const groups = ip.split(":").filter((part) => part !== "");
+    if (ip.includes(":::") || parts.length > 2 || groups.some((part) => part.length > 4)) return null;
+    if (parts.length === 1 ? groups.length !== 8 : groups.length > 7) return null;
+  }
+  return { ip, port };
+}
 const isHome = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|192\.0\.2\.)/.test(ip);
 const isNowhere = (ip) => /^(0|127|22[4-9]|2[3-5]\d)\./.test(ip);
 
@@ -351,6 +366,7 @@ export class Hub extends DurableObject {
       me.room.players = whole(message.players, 1, 16) ?? me.room.players;
       me.room.game = me.game ?? me.room.game;
       me.room.at = endpoint(message.at) ?? me.room.at;
+      me.room.six = endpointSix(message.six, this.env.LOCAL_TEST) ?? me.room.six ?? null;
     }
     ws.serializeAttachment(me);
     this.tellFriends(me, true);
@@ -414,6 +430,7 @@ export class Hub extends DurableObject {
       kind,
       open: message.public === true,
       at,
+      six: endpointSix(message.six, this.env.LOCAL_TEST),
       home: Array.isArray(message.home)
         ? message.home.filter((ip) => endpoint({ ip, port: 1 }) && isHome(ip)).slice(0, 4)
         : [],
@@ -468,15 +485,20 @@ export class Hub extends DurableObject {
     if (room.players >= room.most) return this.fail(ws, "full", "knock");
     this.note("joins");
     const mine = endpoint(message.at);
-    if (mine && !isHome(mine.ip) && !isNowhere(mine.ip)) {
-      this.send(target.ws, { type: "knock", at: mine });
-    } else if (mine && this.env.LOCAL_TEST) {
-      this.send(target.ws, { type: "knock", at: mine });
+    const six = endpointSix(message.six, this.env.LOCAL_TEST);
+    const known = mine && (this.env.LOCAL_TEST || (!isHome(mine.ip) && !isNowhere(mine.ip)));
+    if (known || (six && room.six)) {
+      this.send(target.ws, {
+        type: "knock",
+        ...(known ? { at: mine } : {}),
+        ...(six && room.six ? { six } : {}),
+      });
     }
     this.send(ws, {
       type: "way",
       kind: room.kind,
       at: room.at,
+      six: six ? (room.six ?? null) : null,
       home: room.at && mine && room.at.ip === mine.ip ? room.home : [], // Same home only
       port: room.port,
       word: room.word,

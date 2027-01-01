@@ -25,6 +25,7 @@ namespace Common::Windows {
 namespace {
 
 std::atomic<bool> frames_expected{false};
+std::atomic<bool> end_expected{false};
 
 struct Module {
     u64 begin;
@@ -203,14 +204,28 @@ void ExpectFrames(bool expected) {
     frames_expected.store(expected, std::memory_order_relaxed);
 }
 
+void ExpectEnd(bool expected) {
+    end_expected.store(expected, std::memory_order_relaxed);
+}
+
 void StartHangReport(const std::filesystem::path& file) {
     static std::jthread watcher([path = file.wstring()](std::stop_token stop) {
         Common::SetCurrentThreadName("HangReport");
         u64 last = 0;
         int still = 0;
         int reports = 0;
+        int ending = 0;
         while (!stop.stop_requested() && reports < 6) {
             std::this_thread::sleep_for(std::chrono::milliseconds{500});
+            // A game that doesn't close: before the window gives up waiting for it.
+            if (!end_expected.load(std::memory_order_relaxed)) {
+                ending = 0;
+            } else if (++ending == 12) {
+                ++reports;
+                Append(path, fmt::format("== {} the game does not close after {} s\n{}\n",
+                                         std::time(nullptr), ending / 2, Report()));
+                LOG_ERROR(Frontend, "The game does not close: threads written to the hang report");
+            }
             const u64 frames = Nx2Live::g_frames.load(std::memory_order_relaxed);
             // Nothing before a game's first picture: loading takes the time it takes.
             if (frames != last || frames == 0 ||

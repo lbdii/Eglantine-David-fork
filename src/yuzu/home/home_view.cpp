@@ -1693,12 +1693,14 @@ void HomeView::DrawPicturePage(QPainter& p, const QRectF& area) {
             p.setPen(Qt::NoPen);
             p.setBrush(i == row ? Soft : Card);
             p.drawRoundedRect(card, high * 0.32, high * 0.32);
-            const qreal from = card.left() + pad +
-                               DrawKey(p, card.left() + pad, middle, key, item.key, false, false) +
-                               12 * u;
-            const qreal to = card.right() - pad -
-                             DrawKey(p, card.right() - pad, middle, key, item.value, true, true) -
-                             12 * u;
+            // Not on the pages where the rows are no buttons
+            const bool keys = !item.key.isEmpty() || !item.value.isEmpty();
+            const qreal from =
+                card.left() + pad + 12 * u +
+                (keys ? DrawKey(p, card.left() + pad, middle, key, item.key, false, false) : 0.0);
+            const qreal to =
+                card.right() - pad - 12 * u -
+                (keys ? DrawKey(p, card.right() - pad, middle, key, item.value, true, true) : 0.0);
             p.setPen(Ink);
             p.setFont(FontOf(std::min(18 * u, high * 0.4), QFont::DemiBold));
             p.drawText(QRectF{from, card.top(), std::max(0.0, to - from), high},
@@ -1883,6 +1885,19 @@ void HomeView::Ask(QString title, QString text, QStringList buttons, int first,
                    first,            std::move(chosen), std::move(off)};
     Chime(HomeSounds::Sound::Move);
     Changed();
+}
+
+std::vector<HomeView::Game> HomeView::Games() const {
+    std::vector<Game> all;
+    for (const auto* const list : {&entries, &others}) {
+        for (const Entry& entry : *list) {
+            // The tile that adds a folder is no game.
+            if (entry.game.program_id != 0 && !entry.game.path.isEmpty()) {
+                all.push_back(entry.game);
+            }
+        }
+    }
+    return all;
 }
 
 const HomeView::Game* HomeView::Find(quint64 program_id) const {

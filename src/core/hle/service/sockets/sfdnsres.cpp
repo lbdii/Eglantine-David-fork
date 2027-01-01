@@ -105,6 +105,10 @@ static bool IsBlockedHost(const std::string& host) {
 
 static std::atomic<bool> online_asked{false};
 
+void NoteNintendoOnlineAsked() {
+    online_asked.store(true, std::memory_order_relaxed);
+}
+
 bool TakeNintendoOnlineAsked() {
     return online_asked.exchange(false, std::memory_order_relaxed);
 }

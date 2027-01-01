@@ -522,6 +522,7 @@ private:
     void LoadTranslation();
     void OpenPerGameConfiguration(u64 title_id, const std::string& file_name);
     bool CheckFirmwarePresence();
+    bool firmware_unreadable = false; ///< Installed, but the keys are older than it.
     void SetFirmwareVersion();
     void SetFPSSuffix();
     /**
@@ -590,6 +591,18 @@ private:
     void TellNoDriver();
     void WelcomeOrUpdate();
     void LookForUpdate(bool asked);
+    void CleanAfterUpdate();
+
+    /// The shaders of all the games of the list, one after the other: those already done and those
+    /// without any that can be read are passed over.
+    struct PrepareAll {
+        std::vector<std::pair<u64, QString>> left;
+        size_t total{};
+        int prepared{}, without{};
+    };
+    std::optional<PrepareAll> prepare_all;
+    void PrepareAllGames();
+    void PrepareNextGame();
     bool first_start{}; ///< Nothing of the emulator was there before
     ForkUpdater* updater{};
     u32 frame_rate_at_start{}; ///< Mode the running game was loaded with

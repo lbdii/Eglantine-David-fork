@@ -73,6 +73,7 @@ public:
 
     /// The games found, in any order: shown from the last played one.
     void SetGames(std::vector<Game> games);
+    [[nodiscard]] std::vector<Game> Games() const; ///< Of both consoles
     /// To call as a game starts, whoever started it.
     void NotePlayed(quint64 program_id);
     void HandleKey(int key);

@@ -292,7 +292,7 @@ public:
 
 private:
     void Prepare();
-    [[nodiscard]] bool Connect(const Endpoint& to);
+    [[nodiscard]] bool Connect(const std::vector<Endpoint>& where); ///< All at once
     void Enter(const std::string& nick, const IPv4Address& preferred_fake_ip,
                const std::string& password, const std::string& token);
 

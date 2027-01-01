@@ -124,6 +124,27 @@ void HIDCore::SetSupportedStyleTag(NpadStyleTag style_tag) {
     player_8->SetSupportedNpadStyleTag(supported_style_tag);
     other->SetSupportedNpadStyleTag(supported_style_tag);
     handheld->SetSupportedNpadStyleTag(supported_style_tag);
+
+    // Some games take neither a Pro controller nor a pair of Joy-Con (Pokémon: Let's Go): player 1
+    // then holds the console itself, with the same buttons.
+    const auto& player = Settings::values.players.GetValue()[0];
+    const bool refused = player.connected && !player_1->IsConnected();
+    if (!refused || !style_tag.handheld || style_tag.fullkey || style_tag.joycon_dual ||
+        handheld->IsConnected()) {
+        return;
+    }
+    LOG_WARNING(Service_HID, "The game takes no Pro controller: player 1 holds the console");
+    for (size_t i = 0; i < player.buttons.size(); ++i) {
+        handheld->SetButtonParam(i, Common::ParamPackage{player.buttons[i]});
+    }
+    for (size_t i = 0; i < player.analogs.size(); ++i) {
+        handheld->SetStickParam(i, Common::ParamPackage{player.analogs[i]});
+    }
+    for (size_t i = 0; i < player.motions.size(); ++i) {
+        handheld->SetMotionParam(i, Common::ParamPackage{player.motions[i]});
+    }
+    handheld->SetNpadStyleIndex(NpadStyleIndex::Handheld);
+    handheld->Connect();
 }
 
 NpadStyleTag HIDCore::GetSupportedStyleTag() const {

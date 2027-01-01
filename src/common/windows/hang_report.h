@@ -15,4 +15,7 @@ void StartHangReport(const std::filesystem::path& file);
 /// Whether a game runs and is not paused: only then are pictures expected.
 void ExpectFrames(bool expected);
 
+/// Whether the game was asked to close and has not yet: written to the same file after 6 s.
+void ExpectEnd(bool expected);
+
 } // namespace Common::Windows

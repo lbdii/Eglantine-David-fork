@@ -4,9 +4,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <set>
@@ -14,7 +16,9 @@
 #include <utility>
 
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/thread_worker.h"
 #include "video_core/host1x/ffmpeg.h"
 #include "video_core/host1x/h264_packet.h"
 #include "video_core/host1x/nx2_video_decoder.h"
@@ -99,6 +103,10 @@ struct Nx2VideoDecoder::Impl {
     std::optional<FFmpeg::HardwareContext> hardware;
     std::unique_ptr<FFmpeg::DecoderContext> context;
     SwsContext* scaler{};
+    /// One per band of a picture that keeps its size (see RenderBands).
+    static constexpr size_t BANDS = 4;
+    std::array<SwsContext*, BANDS> band_scalers{};
+    std::unique_ptr<Common::ThreadWorker> workers;
     bool open{};
     bool on_gpu{};
     bool received{};
@@ -111,7 +119,11 @@ struct Nx2VideoDecoder::Impl {
     std::vector<u8> packet; ///< FFmpeg reads up to AV_INPUT_BUFFER_PADDING_SIZE past the data
 
     ~Impl() {
+        workers.reset();
         sws_freeContext(scaler);
+        for (SwsContext* const each : band_scalers) {
+            sws_freeContext(each);
+        }
         context.reset();
         hardware.reset();
     }
@@ -136,6 +148,10 @@ struct Nx2VideoDecoder::Impl {
         hardware.reset();
         on_gpu = false;
     }
+
+    bool RenderBands(const AVFrame* f, Nx2PictureFormat format, AVPixelFormat target, u64 pitch,
+                     std::span<u8> out, u32 band_rows,
+                     const std::function<void(u32, u32)>& rows_ready);
 
     static bool Rejected(int ret) {
         return ret < 0 && ret != AVERROR_EOF && ret != AVERROR(EAGAIN);
@@ -226,7 +242,20 @@ Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime)
               }();
               return gpu_decode && hardware.InitializeForDecoder(context, decoder);
           },
-          .open = [](auto& context, const auto& decoder, bool) { return context.OpenContext(decoder); },
+          .open =
+              [](auto& context, const auto& decoder, bool on_gpu) {
+                  // EDEN_NX2_VDEC_THREADS=<n>: pictures decoded side by side. Each one past the
+                  // first holds a picture back until the next compressed one came.
+                  static const int threads = [] {
+                      const char* const value = std::getenv("EDEN_NX2_VDEC_THREADS");
+                      return value != nullptr ? std::atoi(value) : 0;
+                  }();
+                  if (!on_gpu && threads > 1) {
+                      context.GetCodecContext()->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+                      context.GetCodecContext()->thread_count = threads;
+                  }
+                  return context.OpenContext(decoder);
+              },
           .send = [](auto& context, const AVPacket* packet, bool) {
               return avcodec_send_packet(context.GetCodecContext(), packet);
           },
@@ -332,8 +361,89 @@ void Nx2VideoDecoder::Reset() {
     impl->received = false;
 }
 
+namespace {
+/// The stream's matrix and range; untagged HD video is BT.709.
+void SetColours(SwsContext* scaler, const AVFrame* f) {
+    int space = SWS_CS_ITU601;
+    if (f->colorspace == AVCOL_SPC_BT709 ||
+        (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720)) {
+        space = SWS_CS_ITU709;
+    } else if (f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL) {
+        space = SWS_CS_BT2020;
+    }
+    const int* coefficients = sws_getCoefficients(space);
+    sws_setColorspaceDetails(scaler, coefficients, f->color_range == AVCOL_RANGE_JPEG, coefficients,
+                             1, 0, 1 << 16, 1 << 16);
+}
+} // Anonymous namespace
+
+/// A 2560x1440 movie at 60 pictures a second left one thread no time for its colours and its layout
+/// on top of its decoding: Mario Tennis Fever's lost every other picture. The rows of a picture that
+/// keeps its size don't depend on each other, so they are shared out.
+bool Nx2VideoDecoder::Impl::RenderBands(const AVFrame* f, Nx2PictureFormat format,
+                                        AVPixelFormat target, u64 pitch, std::span<u8> out,
+                                        u32 band_rows,
+                                        const std::function<void(u32, u32)>& rows_ready) {
+    if (format == Nx2PictureFormat::Nv12 || f->format != AV_PIX_FMT_YUV420P || band_rows == 0 ||
+        (band_rows & 1) != 0) {
+        return false;
+    }
+    const u32 height = static_cast<u32>(f->height);
+    const u32 steps = (height + band_rows - 1) / band_rows;
+    const u32 bands = (std::min)(static_cast<u32>(BANDS), steps);
+    if (bands < 2 || height < 720) {
+        return false;
+    }
+    const auto first_row = [&](u32 band) { return (std::min)(steps * band / bands * band_rows, height); };
+    for (u32 band = 0; band < bands; ++band) {
+        const int rows = static_cast<int>(first_row(band + 1) - first_row(band));
+        band_scalers[band] = sws_getCachedContext(
+            band_scalers[band], f->width, rows, AV_PIX_FMT_YUV420P, f->width, rows, target,
+            SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (band_scalers[band] == nullptr) {
+            return false;
+        }
+        SetColours(band_scalers[band], f);
+    }
+    if (!workers) {
+        workers = std::make_unique<Common::ThreadWorker>(BANDS - 1, "nx2:vdec rows");
+    }
+    const auto convert = [&](u32 band) {
+        const u32 first = first_row(band);
+        const u32 rows = first_row(band + 1) - first;
+        const std::array<const u8*, 4> from{f->data[0] + s64{first} * f->linesize[0],
+                                            f->data[1] + s64{first / 2} * f->linesize[1],
+                                            f->data[2] + s64{first / 2} * f->linesize[2], nullptr};
+        const std::array<u8*, 4> to{out.data() + first * pitch, nullptr, nullptr, nullptr};
+        const std::array<int, 4> strides{static_cast<int>(pitch), 0, 0, 0};
+        sws_scale(band_scalers[band], from.data(), f->linesize, 0, static_cast<int>(rows), to.data(),
+                  strides.data());
+        if (rows_ready) {
+            rows_ready(first, rows);
+        }
+    };
+    std::latch done{static_cast<std::ptrdiff_t>(bands - 1)};
+    for (u32 band = 1; band < bands; ++band) {
+        workers->QueueWork([&, band] {
+            convert(band);
+            done.count_down();
+        });
+    }
+    convert(0);
+    done.wait();
+    return true;
+}
+
 void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format, u32 width,
-                             u32 height, u64 pitch, u64 chroma_offset, std::span<u8> out) {
+                             u32 height, u64 pitch, u64 chroma_offset, std::span<u8> out,
+                             u32 band_rows,
+                             const std::function<void(u32, u32)>& rows_ready) {
+    bool rows_told = false;
+    SCOPE_EXIT {
+        if (rows_ready && !rows_told) {
+            rows_ready(0, height);
+        }
+    };
     const AVFrame* f = picture.frame->GetFrame();
     const u64 needed = format == Nx2PictureFormat::Nv12
                            ? chroma_offset + pitch * ((u64{height} + 1) / 2)
@@ -358,6 +468,11 @@ void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format,
         }
         return;
     }
+    if (static_cast<u32>(f->width) == width && static_cast<u32>(f->height) == height &&
+        impl->RenderBands(f, format, target, pitch, out, band_rows, rows_ready)) {
+        rows_told = true;
+        return;
+    }
     impl->scaler = sws_getCachedContext(impl->scaler, f->width, f->height,
                                         static_cast<AVPixelFormat>(f->format),
                                         static_cast<int>(width), static_cast<int>(height), target,
@@ -369,17 +484,7 @@ void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format,
         return;
     }
     if (format != Nx2PictureFormat::Nv12) {
-        // The stream's matrix and range; untagged HD video is BT.709.
-        int space = SWS_CS_ITU601;
-        if (f->colorspace == AVCOL_SPC_BT709 ||
-            (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720)) {
-            space = SWS_CS_ITU709;
-        } else if (f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL) {
-            space = SWS_CS_BT2020;
-        }
-        const int* coefficients = sws_getCoefficients(space);
-        sws_setColorspaceDetails(impl->scaler, coefficients, f->color_range == AVCOL_RANGE_JPEG,
-                                 coefficients, 1, 0, 1 << 16, 1 << 16);
+        SetColours(impl->scaler, f);
     }
     std::array<u8*, 4> planes{out.data(), nullptr, nullptr, nullptr};
     std::array<int, 4> strides{static_cast<int>(pitch), 0, 0, 0};

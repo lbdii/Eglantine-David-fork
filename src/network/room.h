@@ -132,6 +132,9 @@ public:
 
     /// How the internet sees the room, and the way opened for a guest (Network::Puncher).
     [[nodiscard]] std::optional<Endpoint> Mine() const;
+    [[nodiscard]] std::optional<Endpoint> MineSix() const; ///< By IPv6
+    /// By the one who hosts: somebody goes, and can't come back while the room is open.
+    void PutOut(const std::string& nickname);
     void Towards(const Endpoint& guest);
 
     /**

@@ -1340,6 +1340,9 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         break;
     }
     default:
+        if (g_nx2_ampere && method_call.method >= 0x17 && method_call.method <= 0x19) {
+            break; // Address and payload, kept above for SEM_EXECUTE.
+        }
         LOG_ERROR(HW_GPU, "Special puller engine method {:X} not implemented", method);
         if (static bool dumped = false; g_nx2_ampere && !dumped) {
             dumped = true;

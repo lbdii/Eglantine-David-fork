@@ -17,6 +17,7 @@
 #include "enet/enet.h"
 #include "network/packet.h"
 #include "network/room.h"
+#include "network/six.h"
 #include "network/verify_user.h"
 
 namespace Network {
@@ -25,6 +26,9 @@ class Room::RoomImpl {
 public:
     ENetHost* server = nullptr; ///< Network interface.
     std::unique_ptr<Puncher> puncher;
+    std::unique_ptr<SixWay> six;
+    std::mutex put_out_mutex;
+    std::vector<std::string> put_out; ///< Done by the room's own thread, as ENet wants it
 
     std::atomic<State> state{State::Closed}; ///< Current state of the room.
     RoomInformation room_information;        ///< Information about this room.
@@ -234,12 +238,15 @@ public:
      * to all other clients.
      */
     void HandleClientDisconnection(ENetPeer* client);
+
+    void PutOutAsked();
 };
 
 // RoomImpl
 void Room::RoomImpl::StartLoop() {
     room_thread.emplace([&](std::stop_token stoken) {
         while (state != State::Closed) {
+            PutOutAsked();
             ENetEvent event;
             if (enet_host_service(server, &event, 1) > 0) {
                 switch (event.type) {
@@ -400,6 +407,37 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         SendJoinSuccessAsMod(event->peer, preferred_fake_ip);
     } else {
         SendJoinSuccess(event->peer, preferred_fake_ip);
+    }
+}
+
+void Room::RoomImpl::PutOutAsked() {
+    std::vector<std::string> names;
+    {
+        std::scoped_lock lock{put_out_mutex};
+        names.swap(put_out);
+    }
+    for (const std::string& nickname : names) {
+        std::string username, ip;
+        {
+            std::scoped_lock lock{member_mutex};
+            const auto it = std::ranges::find(members, nickname, &Member::nickname);
+            if (it == members.end()) {
+                continue;
+            }
+            SendUserKicked(it->peer);
+            username = it->user_data.username;
+            std::array<char, 256> ip_raw{};
+            enet_address_get_host_ip(&it->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
+            ip = ip_raw.data();
+            enet_peer_disconnect_later(it->peer, 0);
+            members.erase(it);
+        }
+        if (ip != "127.0.0.1") {
+            std::scoped_lock lock{ban_list_mutex};
+            ip_ban_list.push_back(ip);
+        }
+        SendStatusMessage(IdMemberKicked, nickname, username, ip);
+        BroadcastRoomInformation();
     }
 }
 
@@ -1062,12 +1100,14 @@ bool Room::Create(const std::string& name, const std::string& description,
 
     // In order to send the room is full message to the connecting client, we need to leave one
     // slot open so enet won't reject the incoming connection without telling us
-    room_impl->server = enet_host_create(&address, max_connections + 1, NumChannels, 0, 0);
+    // Somebody who comes by several ways at once takes a slot for each, for some seconds.
+    room_impl->server = enet_host_create(&address, max_connections + 9, NumChannels, 0, 0);
     if (!room_impl->server) {
         return false;
     }
     room_impl->state = State::Open;
     room_impl->puncher = std::make_unique<Puncher>(room_impl->server);
+    room_impl->six = SixWay::ForHost(server_port);
 
     room_impl->room_information.name = name;
     room_impl->room_information.description = description;
@@ -1131,7 +1171,22 @@ std::optional<Endpoint> Room::Mine() const {
     return room_impl->puncher ? room_impl->puncher->Mine() : std::nullopt;
 }
 
+std::optional<Endpoint> Room::MineSix() const {
+    return room_impl->six ? std::optional{room_impl->six->Mine()} : std::nullopt;
+}
+
+void Room::PutOut(const std::string& nickname) {
+    std::scoped_lock lock{room_impl->put_out_mutex};
+    room_impl->put_out.push_back(nickname);
+}
+
 void Room::Towards(const Endpoint& guest) {
+    if (IsSix(guest)) {
+        if (room_impl->six) {
+            room_impl->six->Towards(guest);
+        }
+        return;
+    }
     if (room_impl->puncher) {
         room_impl->puncher->Towards(guest);
     }
@@ -1141,6 +1196,7 @@ void Room::Destroy() {
     room_impl->state = State::Closed;
     room_impl->room_thread.reset();
     room_impl->puncher.reset();
+    room_impl->six.reset();
 
     if (room_impl->server) {
         enet_host_destroy(room_impl->server);

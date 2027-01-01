@@ -279,6 +279,9 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 
 #ifdef _WIN32
 #include "common/windows/timer_resolution.h"
+#ifdef _WIN32
+#include "common/windows/hang_report.h"
+#endif
 #include "core/core_timing.h"
 
 #include <QPlatformSurfaceEvent>
@@ -662,6 +665,10 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         MaybeStartMcpServer(false, std::nullopt, false);
         QTimer::singleShot(900, this, &MainWindow::WelcomeOrUpdate);
     }
+    CleanAfterUpdate();
+    if (std::getenv("EDEN_NX2_PREPARE_ALL") != nullptr) { // Tests: without a hand on the menus
+        QTimer::singleShot(12'000, this, &MainWindow::PrepareAllGames);
+    }
 }
 
 static QString HomeText(const char* english, const char* french);
@@ -827,6 +834,7 @@ void MainWindow::InitializeShare() {
         home_view);
     connect(share, &Share::Changed, home_view, [this] {
         const Share::State now = share->Now();
+        home_menus->FollowRoom(false);
         home_view->SetOnline(now == Share::State::Hosting ||
                              online->Now() == Online::State::Hosting ||
                              online->Now() == Online::State::Joined);
@@ -839,6 +847,7 @@ void MainWindow::InitializeShare() {
         home_view->Reload();
     });
     connect(share, &Share::Failed, home_view, [this](const QString& why) {
+        home_menus->FollowRoom(true);
         home_view->Ask(HomeText("Play with others", "Jouer à plusieurs"), why,
                        {QStringLiteral("OK")}, 0, [this](int) { home_view->EndAsking(); });
     });
@@ -1032,6 +1041,21 @@ void MainWindow::ShowSwitch1Files(bool keys, bool firmware) {
             }
         },
         std::move(off));
+}
+
+void MainWindow::CleanAfterUpdate() {
+    // This version runs: the one before is no longer needed. Its last files may still be held by
+    // the program that is closing, and a download uses the same folders.
+    auto* const timer = new QTimer(this);
+    connect(timer, &QTimer::timeout, this, [this, timer, tries = 0]() mutable {
+        if (updater != nullptr || emulation_running) {
+            return;
+        }
+        if (ForkUpdater::Clean() || ++tries == 5) {
+            timer->deleteLater();
+        }
+    });
+    timer->start(20'000);
 }
 
 void MainWindow::LookForUpdate(bool asked) {
@@ -1943,6 +1967,7 @@ void MainWindow::InitializeHome() {
     hooks.prepare = [this](const QString& path, u64 id) {
         OnGameListPrepareShaderWarm(id, path.toStdString());
     };
+    hooks.prepare_all = [this] { PrepareAllGames(); };
     hooks.saves = [this](const QString& path, u64 id) {
         OnGameListOpenFolder(id, GameListOpenTarget::SaveData, path.toStdString());
     };
@@ -2027,6 +2052,7 @@ void MainWindow::InitializeHome() {
     hooks.install = [this](const QString& file) { InstallFiles({file}); };
     hooks.firmware = [this] { OnInstallFirmware(); };
     hooks.keys = [this] { OnInstallDecryptionKeys(); };
+    hooks.old_keys = [this] { return firmware_unreadable; };
     hooks.all_settings = [this] {
         OnConfigure();
         FixScaling();
@@ -2115,12 +2141,22 @@ void MainWindow::InitializeHome() {
     InitializeShare();
     home_menus->SetOnline(*online, *share, *hub);
     connect(online, &Online::Changed, home_view, [this] {
+        home_menus->FollowRoom(false);
         home_view->SetOnline(online->Now() == Online::State::Hosting ||
                              online->Now() == Online::State::Joined ||
                              share->Now() == Share::State::Hosting);
         home_view->Reload();
     });
+    connect(online, &Online::Spoke, home_menus,
+            [this](const QString& name, const QString& phrase) { home_menus->Say(name, phrase); });
+    connect(online, &Online::Came, home_menus, [this](const QString& name) {
+        home_menus->Say(name, HomeText("is in the room", "est dans le salon"));
+    });
+    connect(online, &Online::Gone, home_menus, [this](const QString& name) {
+        home_menus->Say(name, HomeText("has left the room", "a quitté le salon"));
+    });
     connect(online, &Online::Failed, home_view, [this](const QString& why) {
+        home_menus->FollowRoom(true);
         home_view->Ask(HomeText("Play with others", "Jouer à plusieurs"), why,
                        {QStringLiteral("OK")}, 0, [this](int) { home_view->EndAsking(); });
     });
@@ -4621,6 +4657,11 @@ bool MainWindow::OnShutdownBegin() {
     ErrorDisplayRequestExit();
     status_bar_update_timer.stop();
     LOG_INFO(Frontend, "Shutdown requested; waiting for emulation thread");
+#ifdef _WIN32
+    Common::Windows::StartHangReport(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) /
+                                     "hang_report.txt");
+    Common::Windows::ExpectEnd(true);
+#endif
     discord_rpc->Pause();
 
     RequestGameExit();
@@ -4694,6 +4735,9 @@ void MainWindow::OnEmulationStopped() {
         QtCommon::emu_thread->disconnect();
         QtCommon::emu_thread->wait();
         QtCommon::emu_thread.reset();
+#ifdef _WIN32
+        Common::Windows::ExpectEnd(false);
+#endif
     }
 
     if (shutdown_dialog) {
@@ -4732,9 +4776,15 @@ void MainWindow::OnEmulationStopped() {
                          "continue from there.")
                           .arg(done)
                           .arg(total);
-            QTimer::singleShot(500, this, [this, text] {
-                QMessageBox::information(this, tr("Pre-compile Shaders"), text);
-            });
+            if (prepare_all && done >= total) {
+                ++prepare_all->prepared;
+                QTimer::singleShot(1500, this, &MainWindow::PrepareNextGame);
+            } else {
+                prepare_all.reset(); // Stopped by the player
+                QTimer::singleShot(500, this, [this, text] {
+                    QMessageBox::information(this, tr("Pre-compile Shaders"), text);
+                });
+            }
         }
     }
     ErrorDisplayRequestExit();
@@ -6854,6 +6904,95 @@ void MainWindow::StartPrecompile(const QString& game_path, bool all) {
     }
 }
 
+void MainWindow::PrepareAllGames() {
+    if (prepare_all || emulation_running || QtCommon::emu_thread != nullptr || nup_running) {
+        return;
+    }
+    prepare_all.emplace();
+    for (const HomeView::Game& game : home_view->Games()) {
+        // One without any is read again: it takes some seconds, and a new version may find them.
+        const auto summary = VideoCommon::ShaderWarm::ReadPrecompileSummary(game.program_id);
+        if (!summary || !ShadersPrepared(*summary)) {
+            prepare_all->left.emplace_back(game.program_id, game.path);
+        }
+    }
+    prepare_all->total = prepare_all->left.size();
+    LOG_INFO(Frontend, "Shaders of all the games: {} to do", prepare_all->total);
+    PrepareNextGame();
+}
+
+void MainWindow::PrepareNextGame() {
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    if (!prepare_all) {
+        return;
+    }
+    if (prepare_all->left.empty()) {
+        const PrepareAll done = *std::exchange(prepare_all, std::nullopt);
+        home_view->SetMessage({});
+        home_view->Ask(HomeText("Prepare all the games", "Préparer tous les jeux"),
+                       HomeText("Done: %1 prepared, %2 without shaders that can be read ahead. "
+                                "These make theirs while you play.",
+                                "Terminé : %1 préparés, %2 sans shaders lisibles à l'avance. "
+                                "Ceux-là les fabriquent pendant que vous jouez.")
+                           .arg(done.prepared)
+                           .arg(done.without),
+                       {QStringLiteral("OK")}, 0, [this](int) { home_view->EndAsking(); });
+        return;
+    }
+    const auto [id, path] = prepare_all->left.front();
+    prepare_all->left.erase(prepare_all->left.begin());
+    const HomeView::Game* const game = home_view->Find(id);
+    home_view->SetMessage(HomeText("Reading the shaders of %1… (%2 of %3)",
+                                   "Lecture des shaders de %1… (%2 sur %3)")
+                              .arg(game != nullptr ? game->title : path)
+                              .arg(prepare_all->total - prepare_all->left.size())
+                              .arg(prepare_all->total));
+    std::thread([this, id, path] {
+        const auto file = std::filesystem::path{path.toStdWString()};
+        const auto result = ShaderWarm::BuildWarmFiles(
+            *QtCommon::system, file, id, [](const ShaderWarm::Progress&) {}, {});
+        if (result.ok) { // What is left to compile, for ReadPrecompileSummary
+            if (const auto programs =
+                    ShaderWarm::ReadGraphicsWarmFile(ShaderWarm::GraphicsWarmPath(id))) {
+                ShaderWarm::SummarizePrecompile(id, *programs);
+            }
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, id, path, ok = result.ok] {
+                if (!prepare_all) {
+                    return;
+                }
+                const auto summary = ShaderWarm::ReadPrecompileSummary(id);
+                const QString group = StartGroup(id), version = InstalledVersion(path, id);
+                QSettings starts = FirstStarts();
+                if (!ok || !summary || summary->all.sets == 0) {
+                    if (ok) {
+                        starts.setValue(group + QStringLiteral("no_shaders"),
+                                        NoShadersMark(version));
+                    }
+                    ++prepare_all->without;
+                    return PrepareNextGame();
+                }
+                LOG_INFO(Frontend, "Shaders of {:016x}: {} of {} done", id, summary->all.done,
+                         summary->all.sets);
+                if (ShadersPrepared(*summary)) {
+                    starts.setValue(group + QStringLiteral("version"), version);
+                    ++prepare_all->prepared;
+                    return PrepareNextGame();
+                }
+                starts.setValue(group + QStringLiteral("preparing"), version);
+                starts.sync();
+                home_view->SetMessage({});
+                StartPrecompile(path, true);
+                if (!emulation_running) {
+                    PrepareNextGame();
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
 void MainWindow::OnPrecompileFinished() {
     if (!emulation_running || !QtCommon::emu_thread) {
         return;
@@ -8030,6 +8169,25 @@ void MainWindow::SetFirmwareVersion() {
 
     const std::string display_version(firmware_data.display_version.data());
     const std::string display_title(firmware_data.display_title.data());
+
+    // The firmware of a console updated since its keys were taken can't be read: its files are
+    // there, but the games get stand-ins, and the version above is only that of the stand-in.
+    const auto* const contents = QtCommon::system->GetFileSystemController().GetSystemNANDContents();
+    const auto version_file =
+        contents != nullptr
+            ? contents->GetEntry(0x0100000000000809ULL, FileSys::ContentRecordType::Data)
+            : nullptr;
+    firmware_unreadable = version_file == nullptr ||
+                          version_file->GetStatus() != Loader::ResultStatus::Success;
+    if (firmware_unreadable) {
+        LOG_WARNING(Frontend, "The installed firmware can't be read: its keys are missing or older "
+                              "than it");
+        firmware_label->setText(HomeText("Firmware: keys too old", "Firmware : clés trop anciennes"));
+        home_view->SetFirmware(HomeText("can't be read, keys too old",
+                                        "illisible, clés trop anciennes"));
+        firmware_label->setToolTip({});
+        return;
+    }
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_version);
 

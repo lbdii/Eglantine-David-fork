@@ -11,8 +11,8 @@
 class QNetworkAccessManager;
 
 /// New versions of this fork, from its releases on GitHub. Only the program's own files are
-/// replaced: games, saves, play time, users and settings are never touched. The files replaced are
-/// kept in "_ancienne_version", beside the program.
+/// replaced: games, saves, play time, users and settings are never touched. Windows can't erase the
+/// files in use: they wait in "_ancienne_version", beside the program, until the new version runs.
 class ForkUpdater : public QObject {
     Q_OBJECT
 
@@ -28,6 +28,9 @@ public:
     /// To call at the very end of the program.
     static void RestartIfAsked();
     static void AskRestart();
+    /// Erases what an update left behind. To call once this version is known to work. False when
+    /// something is still in use.
+    static bool Clean();
 
 signals:
     void Found(const QString& tag, const QString& notes, qint64 size);

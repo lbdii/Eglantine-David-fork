@@ -28,6 +28,8 @@ namespace {
 constexpr char Releases[] =
     "https://api.github.com/repos/lbdii/Eglantine-David-fork/releases?per_page=15";
 constexpr char Program[] = "eglantine.exe";
+constexpr char OldFolder[] = "_ancienne_version";
+constexpr char WorkFolder[] = "_mise_a_jour";
 bool restart = false;
 
 QNetworkRequest RequestFor(const QUrl& url) {
@@ -44,6 +46,21 @@ bool IsPlayers(const QString& name) {
     const QString first = name.section(QLatin1Char{'/'}, 0, 0).toLower();
     return first == QStringLiteral("user") || first == QStringLiteral("nx2_switches.txt") ||
            first.startsWith(QLatin1Char{'_'});
+}
+
+bool SameContent(const QString& a, const QString& b) {
+    QFile one{a}, two{b};
+    if (one.size() != two.size() || !one.open(QIODevice::ReadOnly) ||
+        !two.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    while (!one.atEnd()) {
+        const QByteArray part = one.read(1 << 20);
+        if (part.isEmpty() || part != two.read(part.size())) {
+            return false;
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -112,9 +129,9 @@ void ForkUpdater::Check() {
 
 void ForkUpdater::Download() {
     const QDir home{QCoreApplication::applicationDirPath()};
-    const QString work = home.filePath(QStringLiteral("_mise_a_jour"));
+    const QString work = home.filePath(QString::fromUtf8(WorkFolder));
     QDir{work}.removeRecursively();
-    if (!home.mkpath(QStringLiteral("_mise_a_jour"))) {
+    if (!home.mkpath(QString::fromUtf8(WorkFolder))) {
         return emit Failed(QStringLiteral("write"));
     }
     const QString archive = work + QStringLiteral("/version.zip");
@@ -179,7 +196,7 @@ bool ForkUpdater::Install(const QString& archive, QString& why) {
         return false;
     }
     const QDir source{from}, home{QCoreApplication::applicationDirPath()};
-    QDir old{home.filePath(QStringLiteral("_ancienne_version"))};
+    QDir old{home.filePath(QString::fromUtf8(OldFolder))};
     old.removeRecursively();
     std::vector<std::pair<QString, QString>> moved; // From, to
     const auto move = [&moved](const QString& a, const QString& b) {
@@ -199,6 +216,9 @@ bool ForkUpdater::Install(const QString& archive, QString& why) {
             continue;
         }
         const QString here = home.filePath(name);
+        if (SameContent(source.filePath(name), here)) {
+            continue;
+        }
         good = (!QFileInfo::exists(here) || move(here, old.filePath(name))) &&
                move(source.filePath(name), here);
     }
@@ -211,6 +231,23 @@ bool ForkUpdater::Install(const QString& archive, QString& why) {
     }
     LOG_INFO(Frontend, "Version {} installed: {} files moved", tag.toStdString(), moved.size());
     return true;
+}
+
+bool ForkUpdater::Clean() {
+    bool all = true;
+    const QDir home{QCoreApplication::applicationDirPath()};
+    for (const char* const each : {OldFolder, WorkFolder}) {
+        QDir folder{home.filePath(QString::fromUtf8(each))};
+        // A link to somewhere else is not ours.
+        if (!folder.exists() || QFileInfo{folder.path()}.isSymLink() ||
+            QFileInfo{folder.path()}.isJunction()) {
+            continue;
+        }
+        const bool gone = folder.removeRecursively();
+        LOG_INFO(Frontend, "Left by the update, {}: {}", each, gone ? "erased" : "still in use");
+        all = all && gone;
+    }
+    return all;
 }
 
 void ForkUpdater::AskRestart() {

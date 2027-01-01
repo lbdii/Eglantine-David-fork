@@ -47,11 +47,14 @@ public:
 
     /// How the internet sees the host, and the way opened for a guest (Network::Puncher).
     [[nodiscard]] std::optional<Endpoint> Mine() const;
+    [[nodiscard]] std::optional<Endpoint> MineSix() const; ///< By IPv6
     void Towards(const Endpoint& guest);
 
     void SendPicture(std::span<const u8> data, bool key);
     void SendSound(std::span<const u8> data);
     void SendRumble(size_t guest, float low, float high);
+    /// This guest goes, and can't come back until Close.
+    void PutOut(size_t guest);
     /// Tells a guest which controller it holds.
     void SetPlayer(size_t guest, size_t player);
     /// What is played, shown by the guests while there is no picture.

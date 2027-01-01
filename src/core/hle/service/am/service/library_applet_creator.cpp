@@ -20,7 +20,12 @@
 #include "core/hle/service/am/service/library_applet_accessor.h"
 #include "core/hle/service/am/service/library_applet_creator.h"
 
+#include "core/core.h"
+#include "core/file_sys/content_archive.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/hle/api_version.h"
+#include "core/hle/service/filesystem/filesystem.h"
+#include "core/loader/loader.h"
 #include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/am/window_system.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -30,7 +35,20 @@ namespace Service::AM {
 
 namespace {
 
-bool ShouldCreateGuestApplet(AppletId applet_id) {
+/// The firmware's own screens stop when the data they share can't be read, which happens to a
+/// firmware newer than the keys: some of its files are readable, the screens among them, and others
+/// are not. The Mii editor then ended the game that had opened it.
+bool CanGuestAppletsRun(Core::System& system) {
+    constexpr u64 ControllerIcon = 0x010000000000081E;
+    const auto* const contents = system.GetFileSystemController().GetSystemNANDContents();
+    if (contents == nullptr) {
+        return false;
+    }
+    const auto data = contents->GetEntry(ControllerIcon, FileSys::ContentRecordType::Data);
+    return data != nullptr && data->GetStatus() == Loader::ResultStatus::Success;
+}
+
+bool ShouldCreateGuestApplet(Core::System& system, AppletId applet_id) {
 #define X(Name, name)                                                                              \
     if (applet_id == AppletId::Name &&                                                             \
         Settings::values.name##_applet_mode.GetValue() != Settings::AppletMode::LLE) {             \
@@ -55,6 +73,11 @@ bool ShouldCreateGuestApplet(AppletId applet_id) {
 
 #undef X
 
+    if (!CanGuestAppletsRun(system)) {
+        LOG_WARNING(Service_AM, "The firmware can't be read whole: its applet {:#x} is replaced",
+                    static_cast<u32>(applet_id));
+        return false;
+    }
     return true;
 }
 
@@ -228,7 +251,7 @@ Result ILibraryAppletCreator::CreateLibraryApplet(
     applet_id = NormalizeAppletId(applet_id);
 
     std::shared_ptr<ILibraryAppletAccessor> library_applet;
-    if (ShouldCreateGuestApplet(applet_id)) {
+    if (ShouldCreateGuestApplet(system, applet_id)) {
         library_applet =
             CreateGuestApplet(system, m_window_system, m_applet, applet_id, library_applet_mode);
     }
@@ -256,7 +279,7 @@ Result ILibraryAppletCreator::CreateLibraryAppletEx(
     applet_id = NormalizeAppletId(applet_id);
 
     std::shared_ptr<ILibraryAppletAccessor> library_applet;
-    if (ShouldCreateGuestApplet(applet_id)) {
+    if (ShouldCreateGuestApplet(system, applet_id)) {
         library_applet =
             CreateGuestApplet(system, m_window_system, m_applet, applet_id, library_applet_mode);
     }

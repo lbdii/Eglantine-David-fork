@@ -55,6 +55,9 @@ Online::Online(const QString& folder, Hub* hub_, QObject* parent)
     });
     connect(&look, &QTimer::timeout, this, [this] {
         const auto room = Network::GetRoom().lock();
+        if (room && hosting) {
+            hub->SetSix(room->MineSix());
+        }
         const auto mine = room && hosting ? room->Mine() : std::nullopt;
         if (mine) {
             hub->SetAt(*mine);
@@ -83,10 +86,28 @@ Online::Online(const QString& folder, Hub* hub_, QObject* parent)
                         if (hosting) {
                             hub->SetPlayers(static_cast<int>(Members().size()));
                         }
+                        OnMembers();
                         emit Changed();
                     },
                     Qt::QueuedConnection);
             });
+        chat_handle = member->BindOnChatMessageReceived([this](const Network::ChatEntry& entry) {
+            static constexpr std::string_view Mark = "eglantine:";
+            if (!entry.message.starts_with(Mark) || entry.message.size() != Mark.size() + 1) {
+                return;
+            }
+            const int phrase = entry.message.back() - '0';
+            QMetaObject::invokeMethod(
+                this,
+                [this, phrase, who = QString::fromStdString(entry.nickname).left(20)] {
+                    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                    if (state != State::Off && phrase >= 0 && phrase < Phrases().size() &&
+                        now - std::exchange(spoke[who], now) > 1000) {
+                        emit Spoke(who, Phrases()[phrase]);
+                    }
+                },
+                Qt::QueuedConnection);
+        });
     }
 }
 
@@ -95,6 +116,55 @@ Online::~Online() {
         member->Unbind(state_handle);
         member->Unbind(error_handle);
         member->Unbind(room_handle);
+        member->Unbind(chat_handle);
+    }
+}
+
+QStringList Online::Phrases() {
+    return {L("Hello!", "Salut !"),
+            L("Ready?", "Prêts ?"),
+            L("I'm ready!", "Je suis prêt !"),
+            L("I have made the group in the game: come in.",
+              "J'ai créé le groupe dans le jeu : venez."),
+            L("Wait for me, please.", "Attendez-moi, s'il vous plaît."),
+            L("Another round?", "On refait une partie ?"),
+            L("Well played!", "Bien joué !"),
+            L("I have to go, thank you!", "Je dois partir, merci !")};
+}
+
+void Online::Speak(int phrase) {
+    const auto member = Network::GetRoomMember().lock();
+    if (member && member->IsConnected() && phrase >= 0 && phrase < Phrases().size()) {
+        member->SendChatMessage("eglantine:" + std::to_string(phrase));
+    }
+}
+
+void Online::PutOut(const QString& member) {
+    if (const auto room = Network::GetRoom().lock(); room && hosting) {
+        room->PutOut(member.toStdString());
+    }
+}
+
+void Online::OnMembers() {
+    QStringList now;
+    for (const Member& each : Members()) {
+        if (!each.me) {
+            now << each.name;
+        }
+    }
+    const QStringList before = std::exchange(around, now);
+    if (state != State::Hosting && state != State::Joined) {
+        return;
+    }
+    for (const QString& each : now) {
+        if (!before.contains(each)) {
+            emit Came(each);
+        }
+    }
+    for (const QString& each : before) {
+        if (!now.contains(each)) {
+            emit Gone(each);
+        }
     }
 }
 
@@ -331,6 +401,7 @@ void Online::Leave() {
     }
     code.clear();
     warning.clear();
+    around.clear();
     Set(State::Off);
 }
 
@@ -344,6 +415,7 @@ std::vector<Online::Member> Online::Members() const {
     for (const auto& each : member->GetMemberInformation()) {
         out.push_back({QString::fromStdString(each.nickname),
                        QString::fromStdString(each.game_info.name), each.game_info.id,
+                       QString::fromStdString(each.game_info.version),
                        each.nickname == me});
     }
     return out;

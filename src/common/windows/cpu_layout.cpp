@@ -3085,6 +3085,17 @@ void LogOtherThreadStacks(const char* why) {
     // v125: the thread snapshot and the name lookups took ~45 ms, so the stacks showed what the
     // threads did 45 ms after the stall. The wanted threads are listed once, then reused.
     static std::vector<std::pair<DWORD, std::string>> threads;
+    // Another game has other threads, and Windows gives their numbers again.
+    if (std::ranges::any_of(threads, [](const auto& each) {
+            const HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, each.first);
+            const bool ours = t != nullptr && GetProcessIdOfThread(t) == GetCurrentProcessId();
+            if (t != nullptr) {
+                CloseHandle(t);
+            }
+            return !ours;
+        })) {
+        threads.clear();
+    }
     if (threads.empty()) {
         const DWORD owner = GetCurrentProcessId();
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);

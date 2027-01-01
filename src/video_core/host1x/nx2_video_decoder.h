@@ -61,8 +61,11 @@ public:
 
     void Reset();
 
+    /// `rows_ready` gets the bands of rows, multiples of `band_rows` but the last, as they are
+    /// written, from several threads at once; Render returns after the last one.
     void Render(const Nx2Picture& picture, Nx2PictureFormat format, u32 width, u32 height,
-                u64 pitch, u64 chroma_offset, std::span<u8> out);
+                u64 pitch, u64 chroma_offset, std::span<u8> out, u32 band_rows = 0,
+                const std::function<void(u32 first, u32 rows)>& rows_ready = {});
 
 private:
     friend class Nx2VideoDecoderTestAccess;

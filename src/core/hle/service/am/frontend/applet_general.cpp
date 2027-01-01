@@ -10,6 +10,7 @@
 #include "core/core.h"
 #include "core/frontend/applets/general.h"
 #include "core/hle/result.h"
+#include "core/hle/service/sockets/sfdnsres.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/frontend/applet_general.h"
@@ -240,7 +241,16 @@ void StubApplet::Execute() {
     LOG_WARNING(Service_AM, "called (STUBBED)");
     LogCurrentStorage(system.Kernel(), applet.lock(), "Execute");
 
-    PushOutData(std::make_shared<IStorage>(system, std::vector<u8>(0x1000)));
+    // The shop of the Switch 2 (Kirby's extra content) answers with a WebCommonReturnValue of 0x1010
+    // bytes or with a list of 0x2000: the games stop on a shorter one. All zero: the page was left.
+    constexpr u32 Switch2Shop = 0x1000032;
+    const bool nintendo_page = static_cast<u32>(id) == Switch2Shop;
+    if (nintendo_page) {
+        // Kirby asks "Enable the online features?" again and again after a yes: the player is told.
+        Service::Sockets::NoteNintendoOnlineAsked();
+    }
+    const size_t size = nintendo_page ? 0x2000 : 0x1000;
+    PushOutData(std::make_shared<IStorage>(system, std::vector<u8>(size)));
     PushInteractiveOutData(std::make_shared<IStorage>(system, std::vector<u8>(0x1000)));
     Exit();
 }

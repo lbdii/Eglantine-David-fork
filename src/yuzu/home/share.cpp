@@ -402,6 +402,9 @@ Share::Share(const QString& folder, Hooks hooks_, Hub* hub_, QObject* parent)
         }
     });
     connect(&look, &QTimer::timeout, this, [this] {
+        if (sending) {
+            hub->SetSix(sending->link->MineSix());
+        }
         const auto mine = sending ? sending->link->Mine() : std::nullopt;
         if (mine) {
             hub->SetAt(*mine);
@@ -619,6 +622,22 @@ void Share::TellWaiting() {
     }
 }
 
+void Share::PutOut(size_t player) {
+    const auto it = std::ranges::find(guests, player, &Player::player);
+    if (player == 0 || !sending || it == guests.end()) {
+        return;
+    }
+    const Player gone = std::exchange(*it, {}); // Left() then waits for nobody
+    const auto guest = static_cast<size_t>(it - guests.begin());
+    sending->players[guest] = 0;
+    sending->link->PutOut(guest);
+    hooks.press(player, {});
+    hooks.connect(player, false);
+    hub->SetPlayers(1 + static_cast<int>(Players().size()));
+    emit PlayerLeft(player, gone.name);
+    emit Changed();
+}
+
 void Share::GoOn() {
     for (Away& each : away) {
         each.awaited = false;
@@ -664,7 +683,7 @@ void Share::Join(const QString& text, const QString& name) {
         }
     }
     code = QString::fromStdString(target->Text());
-    way_back = [way] { return Network::Meet{[way](const auto&) { return way; }}; };
+    way_back = [way] { return Network::Meet{[way](const auto&, const auto&) { return way; }}; };
     returning = 0;
     Begin(way_back(), name);
 }

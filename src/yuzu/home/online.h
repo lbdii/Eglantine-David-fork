@@ -6,6 +6,7 @@
 #include <array>
 #include <functional>
 #include <vector>
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -33,6 +34,7 @@ public:
         QString name;
         QString game;
         quint64 program_id{};
+        QString version; ///< Of the game
         bool me{};
     };
 
@@ -44,6 +46,12 @@ public:
     void JoinThrough(const Hub::Target& target, const QString& name); ///< Found by the server
     void Join(const QString& code, const QString& name);
     void Leave();
+    void PutOut(const QString& member); ///< By the host, for as long as the room is open
+
+    /// Short messages to all in the room. Only their numbers go around: everybody reads them in
+    /// their own language, and nobody can write anything else.
+    [[nodiscard]] static QStringList Phrases();
+    void Speak(int phrase);
 
     [[nodiscard]] State Now() const {
         return state;
@@ -73,11 +81,15 @@ public:
 
 signals:
     void Changed();
+    void Spoke(const QString& name, const QString& phrase);
+    void Came(const QString& name);
+    void Gone(const QString& name);
     void Failed(const QString& why);
 
 private:
     void OnState(int state);
     void OnError(int error);
+    void OnMembers();
     void Try(); ///< The next of `addresses`
     void Set(State state);
     void Load();
@@ -95,6 +107,8 @@ private:
 
     QStringList addresses;
     OnlineCode target;
+    QHash<QString, qint64> spoke; ///< When, to keep out a flood of them
+    QStringList around; ///< Told of already
     int names_tried{};
     bool hosting{};
     int port{Network::DefaultRoomPort};
@@ -102,4 +116,5 @@ private:
     Network::RoomMember::CallbackHandle<Network::RoomMember::State> state_handle;
     Network::RoomMember::CallbackHandle<Network::RoomMember::Error> error_handle;
     Network::RoomMember::CallbackHandle<Network::RoomInformation> room_handle;
+    Network::RoomMember::CallbackHandle<Network::ChatEntry> chat_handle;
 };

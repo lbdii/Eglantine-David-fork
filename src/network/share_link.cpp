@@ -15,6 +15,7 @@
 #include "common/thread.h"
 #include "enet/enet.h"
 #include "network/share_link.h"
+#include "network/six.h"
 
 namespace Network::Share {
 namespace {
@@ -127,12 +128,15 @@ struct Host::Impl {
     Events events;
     ENetHost* host{};
     std::unique_ptr<Puncher> puncher;
+    std::unique_ptr<SixWay> six;
     std::string password;
     std::array<Place, MaxGuests> places;
     std::atomic<size_t> guests{};
     std::mutex mutex;
     std::deque<Out> outgoing;
     std::string title, waiting;
+    std::vector<size_t> put_out;
+    std::vector<u64> banned; ///< Of this thread only
     std::jthread thread;
 
     void Add(Out out) {
@@ -152,9 +156,28 @@ struct Host::Impl {
                 Take(event);
                 have = enet_host_check_events(host, &event);
             }
+            std::vector<size_t> gone;
             {
                 std::scoped_lock lock{mutex};
                 now.swap(outgoing);
+                gone.swap(put_out);
+            }
+            for (const size_t each : gone) {
+                Place& place = places[each];
+                if (place.peer == nullptr) {
+                    continue;
+                }
+                if (place.id != 0) {
+                    banned.push_back(place.id);
+                }
+                Send(place.peer, Control,
+                     Writer{Kind::Refused}.Put(static_cast<u8>(Guest::End::Closed)).data,
+                     ENET_PACKET_FLAG_RELIABLE);
+                enet_peer_disconnect_later(place.peer, OnPurpose);
+                place.peer = nullptr;
+                place.in = place.started = false;
+                --guests;
+                events.left(each);
             }
             for (const Out& out : now) {
                 for (size_t i = 0; i < places.size(); ++i) {
@@ -280,6 +303,9 @@ struct Host::Impl {
         if (!reader.Get(id)) { // A version before the players could come back
             id = 0;
         }
+        if (id != 0 && std::ranges::find(banned, id) != banned.end()) {
+            return refuse(Guest::End::Closed);
+        }
         // Back before this side saw that the line was cut: the one before is dead.
         for (Place& old : places) {
             if (old.peer != nullptr && id != 0 && old.id == id) {
@@ -329,7 +355,7 @@ Host::~Host() {
 bool Host::Open(u16 port, const std::string& password) {
     Close();
     const ENetAddress address{.host = ENET_HOST_ANY, .port = port};
-    impl->host = enet_host_create(&address, MaxGuests + 2, Channels, 0, 0);
+    impl->host = enet_host_create(&address, MaxGuests + 9, Channels, 0, 0);
     if (impl->host == nullptr) {
         return false;
     }
@@ -338,6 +364,7 @@ bool Host::Open(u16 port, const std::string& password) {
     impl->host->maximumWaitingData = 64u << 10;
     impl->password = password;
     impl->puncher = std::make_unique<Puncher>(impl->host);
+    impl->six = SixWay::ForHost(port);
     impl->thread = std::jthread([this](std::stop_token stop) { impl->Work(stop); });
     return true;
 }
@@ -348,6 +375,7 @@ void Host::Close() {
         impl->thread.join();
     }
     impl->puncher.reset();
+    impl->six.reset();
     if (impl->host != nullptr) {
         enet_host_destroy(impl->host);
         impl->host = nullptr;
@@ -358,6 +386,8 @@ void Host::Close() {
         place.behind = 0;
     }
     impl->guests = 0;
+    impl->put_out.clear();
+    impl->banned.clear();
     impl->outgoing.clear();
 }
 
@@ -365,7 +395,17 @@ std::optional<Endpoint> Host::Mine() const {
     return impl->puncher ? impl->puncher->Mine() : std::nullopt;
 }
 
+std::optional<Endpoint> Host::MineSix() const {
+    return impl->six ? std::optional{impl->six->Mine()} : std::nullopt;
+}
+
 void Host::Towards(const Endpoint& guest) {
+    if (IsSix(guest)) {
+        if (impl->six) {
+            impl->six->Towards(guest);
+        }
+        return;
+    }
     if (impl->puncher) {
         impl->puncher->Towards(guest);
     }
@@ -385,6 +425,13 @@ void Host::SendSound(std::span<const u8> data) {
 
 void Host::SendRumble(size_t guest, float low, float high) {
     impl->Add({Control, Loose, guest, false, Writer{Kind::Rumble}.Put(low).Put(high).data});
+}
+
+void Host::PutOut(size_t guest) {
+    std::scoped_lock lock{impl->mutex};
+    if (guest < impl->places.size()) {
+        impl->put_out.push_back(guest);
+    }
 }
 
 void Host::SetPlayer(size_t guest, size_t player) {
@@ -447,12 +494,23 @@ struct Guest::Impl {
         End why = End::NoAnswer;
         {
             Puncher puncher{host};
-            const Way way = meet(WaitMine(host, puncher));
+            const auto six = SixWay::ForGuest();
+            const auto mine = WaitMine(host, puncher);
+            const Way way = meet(mine, six ? std::optional{six->Mine()} : std::nullopt);
             if (!stop.stop_requested()) {
+                std::vector<Endpoint> where;
                 for (const Endpoint& each : way.where) {
-                    puncher.Towards(each);
+                    if (!IsSix(each)) {
+                        puncher.Towards(each);
+                        where.push_back(each);
+                    } else if (six) {
+                        six->Towards(each);
+                        if (const auto through = six->Through(each)) {
+                            where.push_back(*through);
+                        }
+                    }
                 }
-                Stay(stop, host, way.where, way.password, name, why);
+                Stay(stop, host, where, way.password, name, why);
             }
         }
         enet_host_destroy(host);
@@ -608,7 +666,7 @@ void Guest::Join(std::vector<std::string> addresses, u16 port, const std::string
     for (std::string& each : addresses) {
         way.where.push_back({std::move(each), port});
     }
-    Join([way = std::move(way)](const auto&) { return way; }, name);
+    Join([way = std::move(way)](const auto&, const auto&) { return way; }, name);
 }
 
 void Guest::Join(Meet meet, const std::string& name, u64 id) {

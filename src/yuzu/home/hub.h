@@ -94,6 +94,7 @@ public:
     void Open(const Opening& what);
     void SetPlayers(int players);
     void SetAt(const Network::Endpoint& at); ///< How the internet sees the room
+    void SetSix(const std::optional<Network::Endpoint>& six); ///< Its way by IPv6
     void Close();
     [[nodiscard]] QString Code() const { ///< Of the room, empty until the server has it
         return Spaced(room_code);
@@ -124,6 +125,7 @@ public:
     /// Finds a room. `mine`: where this player is seen, for the host to let them in; without it
     /// only says what the room is. `then` is called on this object's thread.
     void Look(const Target& target, const std::optional<Network::Endpoint>& mine,
+              const std::optional<Network::Endpoint>& mine_six,
               std::function<void(const Found&)> then);
     /// The same for the thread of a connection, which waits (see Network::Meet).
     [[nodiscard]] Network::Meet MeetAt(const Target& target);
@@ -164,7 +166,7 @@ private:
     int tries{};
 
     std::optional<Opening> opening;
-    std::optional<Network::Endpoint> at;
+    std::optional<Network::Endpoint> at, six;
     QString room_code;
 
     std::function<void(const Found&)> looking;

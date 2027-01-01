@@ -16,6 +16,8 @@ namespace Service::Sockets {
 
 /// Whether a game looked for Nintendo's servers of the online modes since the last call.
 bool TakeNintendoOnlineAsked();
+/// A game opened a page of the console that only exists with Nintendo's servers.
+void NoteNintendoOnlineAsked();
 
 class SFDNSRES final : public ServiceFramework<SFDNSRES> {
 public:

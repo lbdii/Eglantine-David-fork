@@ -178,6 +178,7 @@ add_executable(yuzu
     home/game_bar.cpp home/game_bar.h
     home/pad_notice.cpp home/pad_notice.h
     home/hub.cpp home/hub.h
+    home/avatars.cpp home/avatars.h home/firmware_avatars.cpp
     home/online.cpp home/online.h home/online_code.h
     home/port_opener.cpp home/port_opener.h
     home/share.cpp home/share.h home/share_view.cpp home/share_view.h

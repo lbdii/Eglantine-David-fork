@@ -125,6 +125,12 @@ inline const std::map<u64, GamePreset> game_presets{
        {"scaling_filter", ScalingFilter::ScaleForce},
        {"anti_aliasing", AntiAliasing::None}}}},
     {SplatoonRaidersProgramId, {"Splatoon Raiders", {{"use_vsync", VSyncMode::Mailbox}}}},
+    // They take no Pro controller: only one Joy-Con, or the console held in hand, which has all the
+    // buttons and works away from its dock.
+    {0x010003F003A34000ULL,
+     {"Pokémon: Let's Go, Pikachu!", {{"use_docked_mode", ConsoleMode::Handheld}}}},
+    {0x0100187003A36000ULL,
+     {"Pokémon: Let's Go, Eevee!", {{"use_docked_mode", ConsoleMode::Handheld}}}},
 };
 
 // Settings that only affect one game. Per-game configuration shows them in that game's Tweaks tab.
