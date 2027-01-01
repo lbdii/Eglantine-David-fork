@@ -14,6 +14,9 @@ class UpscalerStatus {
 public:
     static void Set(std::string name) {
         std::scoped_lock lock{Mutex()};
+        if (!name.empty()) {
+            OwnFlag().store(true, std::memory_order_relaxed);
+        }
         if (Name() != name) {
             Name() = std::move(name);
             Generation().fetch_add(1, std::memory_order_relaxed);
@@ -62,12 +65,38 @@ public:
         return Toggles().load(std::memory_order_relaxed);
     }
 
+    /// The game has an upscaler of its own, which was replaced at least once.
+    static bool HasOwn() {
+        return OwnFlag().load(std::memory_order_relaxed);
+    }
+
+    /// The one that runs over the finished picture of a game without any (ScreenFsr).
+    struct Screen {
+        std::string name; ///< Empty when none runs
+        unsigned in_height{};
+        unsigned out_height{};
+        bool operator==(const Screen&) const = default;
+    };
+    static void SetScreen(const std::string& name, unsigned in_height, unsigned out_height) {
+        std::scoped_lock lock{Mutex()};
+        if (Screen now{name, in_height, out_height}; ScreenState() != now) {
+            ScreenState() = std::move(now);
+            Generation().fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    static Screen GetScreen() {
+        std::scoped_lock lock{Mutex()};
+        return ScreenState();
+    }
+
     /// A new game: nothing replaced yet.
     static void Reset() {
         {
             std::scoped_lock lock{Mutex()};
             Name().clear();
+            ScreenState() = {};
         }
+        OwnFlag().store(false, std::memory_order_relaxed);
         Sizes().store(0, std::memory_order_relaxed);
         // Each game starts with the replacement on.
         UserOffFlag().store(false, std::memory_order_relaxed);
@@ -82,6 +111,14 @@ private:
     static std::string& Name() {
         static std::string name;
         return name;
+    }
+    static Screen& ScreenState() {
+        static Screen screen;
+        return screen;
+    }
+    static std::atomic<bool>& OwnFlag() {
+        static std::atomic<bool> own{false};
+        return own;
     }
     static std::atomic<unsigned long long>& Sizes() {
         static std::atomic<unsigned long long> sizes{0};

@@ -14,6 +14,7 @@
 #include "common/common_types.h"
 #include "common/param_package.h"
 #include "common/uuid.h"
+#include "core/file_sys/registered_cache.h"
 #include "yuzu/home/home_view.h"
 #include "yuzu/home/hub.h"
 
@@ -57,13 +58,23 @@ public:
         std::function<void(u64 id)> icon_changed;
         std::function<void(u64 id, const QString& title)> find_icon;
         std::function<void()> games_changed; ///< The folders, or what is in them
+        std::function<void()> contents_changed; ///< The folders of updates and extra contents
+        std::function<FileSys::ExternalContentSummary()> contents;
         std::function<void()> save;          ///< Applies the settings and writes them
         std::function<void()> store_for_game; ///< The running game's own settings
         std::function<void()> toggle_docked;
         std::function<bool()> fsr_on;
         std::function<void(bool)> set_fsr;
+        std::function<bool()> fsr_own; ///< In place of a DLSS of the game, not over its picture
+        std::function<bool(u64 id, u32 mode)> offers_rate, rate_has_addon;
+        /// The patch that keeps the game's speed at other rates.
+        enum class RatePatch { Unknown, Looking, None, There, Failed, InUse, OtherVersion };
+        std::function<RatePatch(u64 id)> rate_patch;
+        std::function<void(u64 id, u32 mode)> rate_chosen;
         std::function<bool()> fullscreen;
         std::function<void(bool)> set_fullscreen;
+        std::function<bool()> care; ///< Remedies for a game that runs badly (game_care.h)
+        std::function<void(bool)> set_care;
         std::function<bool()> overlay;
         std::function<void(bool)> set_overlay;
         std::function<void(bool)> set_discord;
@@ -177,6 +188,9 @@ private:
     void OpenSound();
     void OpenConsole();
     void OpenFolders();
+    void OpenContentFolders();
+    void OpenContentsFound();
+    void AddContentFolder(const QString& folder);
     void OpenFiles();
     void OpenAddons(const HomeView::Game& game);
     void OpenGameSettings(const HomeView::Game& game);

@@ -19,6 +19,7 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#include "common/game_trouble.h"
 #include "common/cpu_features.h"
 #include "common/nx2_live.h"
 #include "common/settings.h"
@@ -168,6 +169,9 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
         if (m_debugger_enabled) {
             ReturnException(pc, InstructionBreakpoint);
         } else {
+            if (!Common::GameTrouble::NewTrap(pc)) {
+                return;
+            }
             m_parent.LogBacktrace(m_process);
             LOG_CRITICAL(Core_ARM, "ExceptionRaised(exception = {}, pc = {:08X}, code = {:08X})", static_cast<std::size_t>(exception), pc, m_memory.Read32(pc));
         }

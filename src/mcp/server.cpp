@@ -24,6 +24,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "common/card_state.h"
 #include "common/nx2_try.h"
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
@@ -976,6 +977,11 @@ void Server::BridgeLoop() {
                         out = {{"kinds", kinds}, {"methods", top}, {"calls", ctop},
                                {"image_base", fmt::format("{:#x}", reinterpret_cast<u64>(&VideoCommon::GpuSplit::Get))}};
                     }
+                } else if (tool == "nx2_card") {
+                    if (args.contains("boost")) {
+                        Common::card_boost = args["boost"].get<bool>() ? 1 : 0;
+                    }
+                    out = {{"card", Common::CardState()}};
                 } else if (tool == "nx2_speed") {
                     // {"limit": true|false, "percent": N}: the speed limit, live (false = unlocked).
                     if (args.contains("limit")) {

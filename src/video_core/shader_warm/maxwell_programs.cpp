@@ -14,6 +14,7 @@
 
 #include "common/cityhash.h"
 #include "video_core/shader_warm/maxwell_programs.h"
+#include "video_core/shader_warm/packed_streams.h"
 #include "video_core/shader_warm/shader_archives.h"
 
 namespace VideoCommon::ShaderWarm {
@@ -182,7 +183,8 @@ std::optional<MaxwellRecord> ReadProgram(Bytes data, size_t at, size_t end) {
 struct Search {
     const ZstdDictionaries* dictionaries;
     std::stop_token stop;
-    std::vector<MaxwellRecord> found;
+    size_t starts;
+    std::vector<MaxwellRecord> found{};
     u32 next_group{};
 
     void Scan(Bytes data) {
@@ -245,6 +247,12 @@ struct Search {
             }
         }
         Scan(data);
+        // Archives of the game's own, and Unity's.
+        if (depth <= 2) {
+            ForEachPackedStream(data, depth == 0 ? starts : data.size(), stop,
+                                [&](Bytes inner) { Walk(inner, depth + 1); });
+        }
+        ForEachUnityProgram(data, stop, [&](Bytes inner) { Scan(inner); });
     }
 };
 
@@ -277,9 +285,19 @@ bool MayHoldMaxwellPrograms(std::string_view path) {
 
 std::vector<MaxwellRecord> FindMaxwellPrograms(std::vector<u8> data,
                                                const ZstdDictionaries* dictionaries,
-                                               std::stop_token stop) {
-    Search search{dictionaries, std::move(stop), {}, 0};
-    search.Walk(data, 0);
+                                               std::stop_token stop, size_t starts,
+                                               bool trinity) {
+    Search search{dictionaries, std::move(stop), starts};
+    if (!trinity) {
+        search.Walk(data, 0);
+        return std::move(search.found);
+    }
+    try {
+        for (const auto& file : ParseTrpak(data)) {
+            search.Walk(file, 1);
+        }
+    } catch (const ArchiveError&) { // What was read before stays.
+    }
     return std::move(search.found);
 }
 

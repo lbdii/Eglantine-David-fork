@@ -84,13 +84,16 @@ struct FfxUpscaler::Impl {
 };
 
 namespace {
-u32 ContextFlags(bool hdr, bool depth_inverted) {
+u32 ContextFlags(bool hdr, bool depth_inverted, bool perceptual = false) {
     u32 flags = FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
     if (hdr) {
         flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     }
     if (depth_inverted) {
         flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+    }
+    if (perceptual) {
+        flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
     }
     return flags;
 }
@@ -314,7 +317,7 @@ bool FfxUpscaler::Upscale(const Inputs& in) {
     if (impl->dispatch_failed) {
         return false;
     }
-    const u32 flags = ContextFlags(in.hdr, in.depth_inverted);
+    const u32 flags = ContextFlags(in.hdr, in.depth_inverted, in.perceptual);
     // (While Prepare's thread runs, only it touches the context: Recreate waits for it.)
     if (impl->preparing.valid() || !impl->context || in.upscale_size.width != upscale_extent.width ||
         in.upscale_size.height != upscale_extent.height || flags != context_flags ||

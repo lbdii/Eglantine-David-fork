@@ -24,6 +24,7 @@
 #include <QTimer>
 #include <QTranslator>
 #include "yuzu/home/french.h"
+#include "yuzu/home/game_care.h"
 #include <qaction.h>
 
 #include "common/common_types.h"
@@ -51,6 +52,7 @@
 #include "updater/tester_build_monitor.h"
 #endif
 
+class RatePatches;
 class QtConfig;
 class EmuThread;
 class GameList;
@@ -599,6 +601,7 @@ private:
         std::vector<std::pair<u64, QString>> left;
         size_t total{};
         int prepared{}, without{};
+        std::set<u64> put_off; ///< Those that take a quarter of an hour or more: done last
     };
     std::optional<PrepareAll> prepare_all;
     void PrepareAllGames();
@@ -606,10 +609,28 @@ private:
     bool first_start{}; ///< Nothing of the emulator was there before
     ForkUpdater* updater{};
     u32 frame_rate_at_start{}; ///< Mode the running game was loaded with
+    RatePatches* rate_patches{};
+    std::unique_ptr<GameCare> game_care; ///< Finds remedies for a game that runs badly
+    void InitializeGameCare();
+    void LookAfterGame(const Core::PerfStatsResults& results, int shaders_building);
+    /// The game can't be closed: the emulator starts again instead of staying stuck.
+    void RestartStuck();
+    bool ClosingIsStuck() const;
+    void FitMaximized();
+    int fits{};
+    bool RatePatchFits(u64 program_id);
+    void FollowRatePatch(u64 program_id, u32 mode);
+    bool frame_rate_addon_waits{}; ///< An add-on was turned on or off for it since
+    std::map<u64, std::vector<std::pair<u32, std::string>>> frame_rate_addons;
     /// Asks what has to be known before the first start of a game, then calls `play`.
     void AskBeforeStart(const QString& path, u64 program_id, std::function<void()> play);
-    void AskFrameRate(u64 program_id, std::function<void()> play);
+    void AskFrameRate(const QString& path, u64 program_id, std::function<void()> play);
+    bool OfferSixty(const QString& path, u64 program_id, std::function<void()>& play);
     void NextFrameRate();
+    const std::vector<std::pair<u32, std::string>>& FrameRateAddons(u64 program_id);
+    void FollowFrameRate(u64 program_id, u32 mode);
+    bool OffersFrameRate(u64 program_id, u32 mode);
+    void AskGameSpeed();
     void ShowHomeOverGame();
     void ResumeFromHome();
     void FollowMissingGuests();

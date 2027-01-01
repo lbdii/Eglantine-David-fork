@@ -7,6 +7,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cmath>
 #include <variant>
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/anti_alias_pass.h"
@@ -16,12 +18,14 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 #include "common/settings.h"
+#include "common/upscaler_status.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/fsr3.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
 #include "video_core/renderer_vulkan/present/fxaa.h"
 #include "video_core/renderer_vulkan/present/layer.h"
+#include "video_core/renderer_vulkan/present/screen_fsr.h"
 #ifdef HAS_RESHADE
 #include "video_core/post_processing/fx_chain.h"
 #include "video_core/renderer_vulkan/present/post_process.h"
@@ -66,12 +70,13 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
 
 } // Anonymous namespace
 
-Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_)
+Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_, bool first)
     : memory_allocator(memory_allocator_)
     , scheduler(scheduler_)
     , device_memory(device_memory_)
     , filters(filters_)
     , image_count(image_count_)
+    , is_first(first)
 {
     CreateDescriptorPool(device);
     CreateDescriptorSets(device, layout);
@@ -145,7 +150,14 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         .height = scaled_height,
     };
 
-    if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
+    const VkImageView sharper = SharpenScreen(
+        device, image_index, source_image, source_image_view, render_extent, crop_rect,
+        {layout.screen.GetWidth(), layout.screen.GetHeight()}, is_applet);
+
+    if (sharper != VK_NULL_HANDLE) {
+        source_image_view = sharper;
+        crop_rect = {0, 0, 1, 1};
+    } else if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
         source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
         crop_rect = {0, 0, 1, 1};
     } else if (auto* sgsr = std::get_if<SGSR>(&sr_filter)) {
@@ -165,6 +177,58 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
 
     UpdateDescriptorSet(device, source_image_view, sampler, image_index);
     *out_descriptor_set = descriptor_sets[image_index];
+}
+
+VkImageView Layer::SharpenScreen(const Device& device, size_t image_index, VkImage image,
+                                 VkImageView source, VkExtent2D render,
+                                 const Common::Rectangle<f32>& crop, VkExtent2D output,
+                                 bool is_applet) {
+    if (!is_first || is_applet) {
+        return VK_NULL_HANDLE;
+    }
+    const u32 wanted =
+        Common::UpscalerStatus::HasOwn() ? 0U : Settings::values.nx2_screen_fsr.GetValue();
+    const u32 width = static_cast<u32>(render.width * std::abs(crop.right - crop.left) + 0.5f);
+    const u32 height = static_cast<u32>(render.height * std::abs(crop.bottom - crop.top) + 0.5f);
+    const bool larger = width != 0 && height != 0 && output.width > width && output.height > height;
+    if (wanted == 0 || !larger) { // Nothing asked, or nothing to make larger
+        if (screen_fsr || screen_fsr1) {
+            scheduler.Finish();
+            screen_fsr.reset();
+            screen_fsr1.reset();
+        }
+        Common::UpscalerStatus::SetScreen({}, 0, 0);
+        return VK_NULL_HANDLE;
+    }
+    // Not while the window is being resized: everything here is made again at each size.
+    if (std::chrono::steady_clock::now() - made < std::chrono::milliseconds{400}) {
+        return VK_NULL_HANDLE;
+    }
+    if (wanted == 2) {
+        if (!screen_fsr) {
+            screen_fsr =
+                std::make_unique<ScreenFsr>(device, memory_allocator, scheduler, image_count);
+        }
+        if (!screen_fsr->Failed()) {
+            if (const VkImageView view =
+                    screen_fsr->Draw(image_index, source, render, crop, output)) {
+                return view;
+            }
+        }
+    } else if (screen_fsr) { // It keeps much video memory.
+        scheduler.Finish();
+        screen_fsr.reset();
+    }
+    if (!screen_fsr1 || screen_fsr1_size.width != output.width ||
+        screen_fsr1_size.height != output.height) {
+        if (screen_fsr1) {
+            scheduler.Finish();
+        }
+        screen_fsr1 = std::make_unique<FSR>(device, memory_allocator, image_count, output);
+        screen_fsr1_size = output;
+    }
+    Common::UpscalerStatus::SetScreen("FSR 1", height, output.height);
+    return screen_fsr1->Draw(device, scheduler, image_index, image, source, render, crop);
 }
 
 void Layer::CreateDescriptorPool(const Device& device) {

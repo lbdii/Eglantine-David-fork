@@ -901,7 +901,7 @@ std::vector<Record> ParseG1s(Bytes data) {
 
 // ---------------------------------------------------------------------------------------------
 /// The files of a .trpak, unpacked.
-std::vector<std::vector<u8>> ParseTrpak(Bytes data) {
+std::vector<std::vector<u8>> UnpackTrpak(Bytes data) {
     const auto root = FlatTable::Root(data);
     const auto [first, count] = root.Vector(1);
     if (count > 65536) {
@@ -1003,7 +1003,7 @@ struct Walker {
             }
         } else if (EndsWith(name, ".trpak")) {
             size_t index = 0;
-            for (const auto& file : ParseTrpak(data)) {
+            for (const auto& file : UnpackTrpak(data)) {
                 const std::string member = fmt::format("{}!{}", name, index++);
                 // Shaders, or effects and others with some inside.
                 if (Is(file, 0, "BNSH") || Is(file, 0, "FSHA")) {
@@ -1068,6 +1068,10 @@ struct Walker {
 };
 
 } // Anonymous namespace
+
+std::vector<std::vector<u8>> ParseTrpak(std::span<const u8> data) {
+    return UnpackTrpak(data);
+}
 
 ZstdDictionaries::ZstdDictionaries() = default;
 

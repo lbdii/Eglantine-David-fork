@@ -958,7 +958,8 @@ Tegra::Texture::TICEntry GraphicsEnvironment::ReadSnapshotDescriptor(u32 handle)
     const u32 index{Tegra::Texture::TextureHeaderIndex(
         pair.first, snapshot->texture_pool_limit,
         Tegra::Texture::UsesHeaderByteOffsetHandles(snapshot->native_tiling))};
-    ASSERT(index <= snapshot->texture_pool_limit);
+    // (A handle past the pool gives an empty descriptor: Mario Party Superstars has some now and
+    // then, hundreds of lines in the log for nothing.)
     Tegra::Texture::TICEntry entry{};
     if (index <= snapshot->texture_pool_limit) {
         // Only the pool's own range was checked to be contiguous: never read past it.

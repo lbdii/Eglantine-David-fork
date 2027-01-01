@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include "common/container/unordered_map.h"
@@ -294,6 +295,19 @@ private:
     std::vector<ExternalUpdateEntry> multi_version_entries;
 };
 
+/// What the folders of updates and extra contents hold, for whoever chose them.
+struct ExternalContentSummary {
+    struct Folder {
+        std::string path;
+        std::set<u64> updates; ///< Title ids
+        std::set<u64> contents;
+    };
+    std::vector<Folder> folders;
+    std::vector<std::string> solid;      ///< Names of .nsz files packed in one piece: not readable
+    std::vector<std::string> unreadable; ///< Damaged, or the keys are missing
+    std::vector<std::string> complete;   ///< Nothing but a game: it belongs in a folder of games
+};
+
 class ExternalContentProvider : public ContentProvider {
 public:
     explicit ExternalContentProvider(std::vector<VirtualDir> load_directories = {});
@@ -314,11 +328,16 @@ public:
 
     std::vector<ExternalUpdateEntry> ListUpdateVersions(u64 title_id) const;
     VirtualFile GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const;
+    [[nodiscard]] const ExternalContentSummary& Summary() const noexcept {
+        return summary;
+    }
 
 private:
+    void ScanFolder(const VirtualDir& dir);
     void ScanDirectory(const VirtualDir& dir);
-    void ProcessNSP(const VirtualFile& file);
-    void ProcessXCI(const VirtualFile& file);
+    void ProcessContainer(const VirtualFile& file, bool cartridge);
+
+    ExternalContentSummary summary;
 
     std::vector<VirtualDir> load_dirs;
     ::Common::unordered_map<std::tuple<u64, ContentRecordType, TitleType>, VirtualFile> entries;

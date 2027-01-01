@@ -30,6 +30,7 @@
 #include <QTime>
 #include <QWheelEvent>
 
+#include "common/fs/safe_write.h"
 #include "common/logging.h"
 #include "yuzu/home/home_view.h"
 
@@ -230,6 +231,7 @@ qreal HomeView::Unit() const {
 }
 
 void HomeView::LoadState() {
+    Common::FS::RestoreIfLost(state_file.toStdWString());
     QFile file{state_file};
     if (!file.open(QIODevice::ReadOnly)) {
         return;
@@ -272,14 +274,15 @@ void HomeView::SaveState() const {
             {QStringLiteral("icon"), mark != icon_marks.end() ? mark->second : QString{}},
         });
     }
-    QFile file{state_file};
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.write(QJsonDocument{QJsonObject{{QStringLiteral("last_played"), last},
-                                             {QStringLiteral("games"), games},
-                                             {QStringLiteral("console"), console},
-                                             {QStringLiteral("sounds"), sounds}}}
-                       .toJson());
-    }
+    const QByteArray text = QJsonDocument{QJsonObject{{QStringLiteral("last_played"), last},
+                                                      {QStringLiteral("games"), games},
+                                                      {QStringLiteral("console"), console},
+                                                      {QStringLiteral("sounds"), sounds}}}
+                                .toJson();
+    Common::FS::ReplaceSafely(state_file.toStdWString(), [&text](FILE* file) {
+        return std::fwrite(text.constData(), 1, static_cast<size_t>(text.size()), file) ==
+               static_cast<size_t>(text.size());
+    });
 }
 
 QString HomeView::IconFile(quint64 program_id) const {

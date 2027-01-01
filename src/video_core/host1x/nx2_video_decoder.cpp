@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <thread>
 #include <string_view>
 #include <utility>
 
@@ -390,7 +391,10 @@ bool Nx2VideoDecoder::Impl::RenderBands(const AVFrame* f, Nx2PictureFormat forma
     }
     const u32 height = static_cast<u32>(f->height);
     const u32 steps = (height + band_rows - 1) / band_rows;
-    const u32 bands = (std::min)(static_cast<u32>(BANDS), steps);
+    // Two on a processor with few threads, which the game needs too.
+    static const u32 most =
+        std::thread::hardware_concurrency() >= 8 ? static_cast<u32>(BANDS) : 2U;
+    const u32 bands = (std::min)(most, steps);
     if (bands < 2 || height < 720) {
         return false;
     }

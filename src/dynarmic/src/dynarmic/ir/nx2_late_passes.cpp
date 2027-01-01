@@ -249,17 +249,33 @@ class FlagLiveness {
 public:
     explicit FlagLiveness(const A64::UserConfig& conf_) : conf{conf_} {}
 
+    /// ldp x29, x30, [sp...]: a function that puts back its caller's frame ends for good.
+    [[nodiscard]] static bool IsEpilogue(u32 op) {
+        return (op & 0xFE407FFF) == 0xA8407BFD;
+    }
+
+    [[nodiscard]] std::optional<u32> Read(u64 pc) const {
+        // (The callbacks are those of one core: Nx2Code::Promote is on another thread.)
+        return conf.nx2_read_code ? conf.nx2_read_code(pc) : conf.callbacks->MemoryReadCode(pc);
+    }
+
+    /// Calls and returns: the procedure call standard says that the flags don't outlive them, and
+    /// Nintendo's compiler doesn't follow it in the bits of code it shares between functions ("cmp;
+    /// str; ret", then "b.hi" where it was called from). Luigi's Mansion 3 took its frame memory for
+    /// full that way: characters without light, then a hang. So a direct call is followed, and a
+    /// return only counts as the end when the function had a frame.
     [[nodiscard]] bool LiveAt(u64 pc, int depth = 0) {
+        bool epilogue = false;
         for (int i = 0; i < 32; ++i, pc += 4) {
             if (--budget < 0) {
                 return true;
             }
-            // (The callbacks are those of one core: Nx2Code::Promote is on another thread.)
-            const auto word = conf.nx2_read_code ? conf.nx2_read_code(pc) : conf.callbacks->MemoryReadCode(pc);
+            const auto word = Read(pc);
             if (!word) {
                 return true;
             }
             const u32 op = *word;
+            epilogue |= IsEpilogue(op);
             const u32 group = (op >> 25) & 0xF;
             if ((group & 0b1110) == 0b1000) {
                 // Data processing, immediate. adds/subs (immediate); ands (immediate).
@@ -307,8 +323,8 @@ public:
             if ((group & 0b1110) == 0b1010) {
                 // Branches, exceptions, system.
                 if ((op & 0x7C000000) == 0x14000000) {
-                    if (op & 0x80000000) {
-                        return !Nx2Has(Nx2DeadFlagsAbi); // bl
+                    if ((op & 0x80000000) && !Nx2Has(Nx2DeadFlagsAbi)) {
+                        return true; // bl
                     }
                     const s64 offset = static_cast<s64>(static_cast<s32>(op << 6) >> 6) * 4;
                     if (offset == 0) {
@@ -331,7 +347,7 @@ public:
                     continue;
                 }
                 if ((op & 0xFE000000) == 0xD6000000) {
-                    return !Nx2Has(Nx2DeadFlagsAbi); // br, blr, ret
+                    return !Nx2Has(Nx2DeadFlagsAbi) || LiveAfterJump(op, epilogue);
                 }
                 if ((op & 0xFFFFF01F) == 0xD503201F && (op == 0xD503201F || (op & 0xF00) != 0)) {
                     continue; // nop, bti... (yield, wfe and sev leave through a callback)
@@ -352,12 +368,49 @@ public:
         return true;
     }
 
+    /// br, blr and ret.
+    [[nodiscard]] static bool LiveAfterJump(u32 op, bool epilogue) {
+        switch (op & 0xFFFFFC1F) {
+        case 0xD63F0000: // blr: only true functions are called through a pointer
+            return false;
+        case 0xD65F0000: // ret
+            return !epilogue;
+        case 0xD61F0000: { // br: to another module by x16 or x17, else a jump table or a last call
+            const u32 reg = (op >> 5) & 31;
+            return !epilogue && reg != 16 && reg != 17;
+        }
+        default:
+            return true;
+        }
+    }
+
+    /// The jump a block ends with, which its terminal doesn't tell.
+    [[nodiscard]] bool LiveAfterBlock(const IR::Block& block) const {
+        // (A block can go through several pieces of code: back from its end, to the jump before.)
+        const u64 end = A64::LocationDescriptor{block.EndLocation()}.PC();
+        const auto jump = Read(end - 4);
+        if (!jump) {
+            return true;
+        }
+        const u32 last = *jump;
+        bool epilogue = false;
+        for (u64 back = 2; back <= 16 && !epilogue; ++back) {
+            const auto word = Read(end - back * 4);
+            if (!word || (*word & 0x7C000000) == 0x14000000 || (*word & 0xFE000000) == 0xD6000000) {
+                break;
+            }
+            epilogue = IsEpilogue(*word);
+        }
+        return LiveAfterJump(last, epilogue);
+    }
+
 private:
     const A64::UserConfig& conf;
     int budget = 160;
 };
 
-[[nodiscard]] bool LeafReadsFlags(const IR::Term::LeafTerminal& leaf, FlagLiveness& liveness) {
+[[nodiscard]] bool LeafReadsFlags(const IR::Term::LeafTerminal& leaf, FlagLiveness& liveness,
+                                  const IR::Block& block) {
     const auto live_at = [&](const IR::LocationDescriptor& next) {
         return liveness.LiveAt(A64::LocationDescriptor{next}.PC());
     };
@@ -369,7 +422,7 @@ private:
     }
     if (std::holds_alternative<IR::Term::PopRSBHint>(leaf) ||
         std::holds_alternative<IR::Term::FastDispatchHint>(leaf)) {
-        return !Nx2Has(Nx2DeadFlagsAbi); // ret, br, blr
+        return !Nx2Has(Nx2DeadFlagsAbi) || liveness.LiveAfterBlock(block); // ret, br, blr
     }
     return true;
 }
@@ -378,24 +431,16 @@ private:
     if (!Nx2Has(Nx2DeadFlags)) {
         return true;
     }
-    // bl ends its block with a plain link: the callee doesn't read the caller's flags.
     const auto& terminal = block.terminal;
     FlagLiveness liveness{conf};
     if (const auto* leaf = std::get_if<IR::Term::LeafTerminal>(&terminal)) {
-        if (Nx2Has(Nx2DeadFlagsAbi)) {
-            for (auto it = block.instructions.rbegin(); it != block.instructions.rend(); ++it) {
-                if (it->GetOpcode() == Opcode::PushRSB) {
-                    return false;
-                }
-            }
-        }
-        return LeafReadsFlags(*leaf, liveness);
+        return LeafReadsFlags(*leaf, liveness, block);
     }
     if (const auto* branch = std::get_if<IR::Term::If>(&terminal)) {
-        return LeafReadsFlags(branch->then_, liveness) || LeafReadsFlags(branch->else_, liveness);
+        return LeafReadsFlags(branch->then_, liveness, block) || LeafReadsFlags(branch->else_, liveness, block);
     }
     if (const auto* branch = std::get_if<IR::Term::CheckBit>(&terminal)) {
-        return LeafReadsFlags(branch->then_, liveness) || LeafReadsFlags(branch->else_, liveness);
+        return LeafReadsFlags(branch->then_, liveness, block) || LeafReadsFlags(branch->else_, liveness, block);
     }
     return true;
 }

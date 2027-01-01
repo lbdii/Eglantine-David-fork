@@ -230,6 +230,8 @@ add_library(video_core STATIC
     renderer_vulkan/present/present_push_constants.h
     renderer_vulkan/present/smaa.cpp
     renderer_vulkan/present/smaa.h
+    renderer_vulkan/present/screen_fsr.cpp
+    renderer_vulkan/present/screen_fsr.h
     renderer_vulkan/present/sgsr.cpp
     renderer_vulkan/present/sgsr.h
     renderer_vulkan/present/util.cpp
@@ -476,6 +478,8 @@ add_library(video_core STATIC
     shader_warm/maxwell_programs.cpp
     shader_warm/maxwell_programs.h
     shader_warm/oodle.cpp
+    shader_warm/packed_streams.cpp
+    shader_warm/packed_streams.h
     shader_warm/oodle.h
     shader_warm/ooz.inc
     shader_warm/shader_archives.cpp

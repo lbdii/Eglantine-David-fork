@@ -16,6 +16,7 @@
 #include <system_error>
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/fs/safe_write.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_common.h"
@@ -35,6 +36,7 @@ Config::Config(const ConfigType config_type)
 void Config::ReadGlobalSettingEarly(const std::string& config_name,
                                     Settings::BasicSetting& setting) {
     const auto path = FS::GetEdenPath(FS::EdenPath::ConfigDir) / fmt::format("{}.ini", config_name);
+    FS::RestoreIfLost(path);
     FILE* fp = nullptr;
 #ifdef _WIN32
     _wfopen_s(&fp, path.c_str(), L"rb, ccs=UTF-8");
@@ -109,24 +111,13 @@ void Config::WriteToIni() const {
         break;
     }
     LOG_INFO(Config, "Writing {} configuration to: {}", config_type, config_loc);
-    FILE* fp = nullptr;
-#ifdef _WIN32
-    fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb");
-#else
-    fp = fopen(config_loc.c_str(), "wb");
-#endif
-
-    if (fp == nullptr) {
-        LOG_ERROR(Frontend, "Config file could not be saved!");
-        return;
-    }
-
-    CSimpleIniA::FileWriter writer(fp);
-    const SI_Error rc = config->Save(writer, false);
-    if (rc < 0) {
+    const bool written = FS::ReplaceSafely(FS::ToU8String(config_loc), [this](FILE* file) {
+        CSimpleIniA::FileWriter writer(file);
+        return config->Save(writer, false) >= 0;
+    });
+    if (!written) {
         LOG_ERROR(Frontend, "Config file could not be saved!");
     }
-    fclose(fp);
 }
 
 void Config::SetUpIni() {
@@ -134,6 +125,7 @@ void Config::SetUpIni() {
     config->SetUnicode(true);
     config->SetSpaces(false);
 
+    FS::RestoreIfLost(FS::ToU8String(config_loc));
     FILE* fp = nullptr;
 #ifdef _WIN32
     _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
@@ -1160,6 +1152,7 @@ std::filesystem::path GameConfigPath(const std::string& config_name) {
 }
 
 bool LoadGameIni(CSimpleIniA& ini, const std::filesystem::path& path) {
+    FS::RestoreIfLost(path);
     ini.SetUnicode(true);
     ini.SetSpaces(false);
 #ifdef _WIN32
@@ -1202,28 +1195,24 @@ void Config::StoreGameChoices(const std::string& config_name,
     }
     ini.SetValue(Settings::TranslateCategory(Settings::Category::Renderer), UpscalerOffKey,
                  upscaler_off ? "true" : "false");
-    // Through a second file: a stop halfway leaves the game's settings as they were.
-    auto temporary = path;
-    temporary += ".new";
-#ifdef _WIN32
-    FILE* const file = _wfopen(temporary.c_str(), L"wb");
-#else
-    FILE* const file = fopen(temporary.c_str(), "wb");
-#endif
-    if (file == nullptr) {
-        LOG_ERROR(Config, "Choices for {} not saved: can't write", config_name);
-        return;
-    }
-    CSimpleIniA::FileWriter writer(file);
-    const bool written = ini.Save(writer, false) >= 0;
-    const bool closed = fclose(file) == 0;
-    std::error_code error;
-    if (written && closed) {
-        std::filesystem::rename(temporary, path, error);
-    }
-    if (!written || !closed || error) {
+    if (!FS::ReplaceSafely(path, [&ini](FILE* file) {
+            CSimpleIniA::FileWriter writer(file);
+            return ini.Save(writer, false) >= 0;
+        })) {
         LOG_ERROR(Config, "Choices for {} not saved", config_name);
     }
+}
+
+u32 Config::ReadGameFrameRate(const std::string& config_name) {
+    CSimpleIniA ini;
+    if (!LoadGameIni(ini, GameConfigPath(config_name))) {
+        return 0;
+    }
+    const char* const section = Settings::TranslateCategory(Settings::Category::Core);
+    if (std::string_view{ini.GetValue(section, "nx2_frame_rate\\use_global", "true")} != "false") {
+        return 0;
+    }
+    return static_cast<u32>(ini.GetLongValue(section, "nx2_frame_rate", 0));
 }
 
 bool Config::ReadGameUpscalerOff(const std::string& config_name) {

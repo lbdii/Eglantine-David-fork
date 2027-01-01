@@ -14,6 +14,8 @@
 #include <set>
 #include <boost/algorithm/string/split.hpp>
 #include "common/frame_rate_modes.h"
+#include "common/game_trouble.h"
+#include "common/nx2_like_ocarina.h"
 #include "common/upscaler_status.h"
 #include "common/driver_shader_cache.h"
 #include "common/fs/path_util.h"
@@ -58,7 +60,9 @@
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/virtual_gamepad.h"
 #include "yuzu/home/console_settings.h"
+#include "core/fps_patch_running.h"
 #include "yuzu/home/fork_updater.h"
+#include "yuzu/home/rate_patches.h"
 #include "yuzu/home/fork_version.h"
 #include "yuzu/home/game_bar.h"
 #include "yuzu/home/home_menus.h"
@@ -636,6 +640,10 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             // Frontend launches must be able to use saved settings without an interactive prompt.
             // EDEN_NX2_NO_BOOT=1 (tests): the window only, whatever game the launcher names.
             if (const char* no_boot = std::getenv("EDEN_NX2_NO_BOOT"); no_boot && *no_boot == '1') {
+                if (std::getenv("EDEN_NX2_PREPARE_ALL") != nullptr) {
+                    QTimer::singleShot(900, this, &MainWindow::WelcomeOrUpdate);
+                    QTimer::singleShot(20'000, this, &MainWindow::PrepareAllGames);
+                }
                 return;
             }
             // EDEN_NX2_PRECOMPILE=heavy|all (tests): only its shaders.
@@ -666,12 +674,20 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         QTimer::singleShot(900, this, &MainWindow::WelcomeOrUpdate);
     }
     CleanAfterUpdate();
+    if (const char* const id = std::getenv("EDEN_NX2_RATE_PATCHES")) { // Tests: of this title
+        rate_patches->Get(std::strtoull(id, nullptr, 16));
+    }
     if (std::getenv("EDEN_NX2_PREPARE_ALL") != nullptr) { // Tests: without a hand on the menus
         QTimer::singleShot(12'000, this, &MainWindow::PrepareAllGames);
     }
 }
 
 static QString HomeText(const char* english, const char* french);
+namespace {
+QSettings FirstStarts();
+}
+static QSettings CareNotes();
+static bool CareOn();
 
 /// The very first start asks for a name and languages; the next ones look for a new version.
 void MainWindow::WelcomeOrUpdate() {
@@ -683,8 +699,27 @@ void MainWindow::WelcomeOrUpdate() {
             LookForUpdate(false);
         }
     };
+    if (qEnvironmentVariableIsSet("EDEN_NX2_WAS_STUCK")) {
+        qunsetenv("EDEN_NX2_WAS_STUCK");
+        home_menus->Say(HomeText("The game would not close", "Le jeu refusait de se fermer"),
+                        HomeText("The emulator started again by itself",
+                                 "L'émulateur a redémarré tout seul"));
+    }
     const bool welcome = first_start && !UISettings::values.welcomed.GetValue();
     UISettings::values.welcomed = true;
+    // FSR 1 from the game's size to the screen's, wherever the game has no FSR 3.1 or 4.1 of its
+    // own: on for everyone since v620, once. Off again stays off.
+    if (!FirstStarts().contains(QStringLiteral("screen_fsr_on"))) {
+        FirstStarts().setValue(QStringLiteral("screen_fsr_on"), true);
+        if (Settings::values.nx2_screen_fsr.GetValue(true) == 0) {
+            Settings::values.nx2_screen_fsr.SetGlobal(true);
+            Settings::values.nx2_screen_fsr.SetValue(1);
+        }
+    }
+    if (!FirstStarts().contains(QStringLiteral("screen_fsr_both"))) { // Since v622
+        FirstStarts().setValue(QStringLiteral("screen_fsr_both"), true);
+        ConsoleSettings::PutInOther(Settings::values.nx2_screen_fsr, 1);
+    }
     OnSaveConfig();
     if (!welcome) {
         return look();
@@ -1922,6 +1957,8 @@ static QString HomeText(const char* english, const char* french) {
     return QString::fromUtf8(in_french ? french : english);
 }
 
+static bool UsesOwnUpscaler();
+
 /// As in the add-ons page of the game's settings.
 static std::vector<HomeMenus::Addon> GameAddons(const QString& path, u64 program_id) {
     std::vector<HomeMenus::Addon> addons;
@@ -1952,6 +1989,154 @@ static std::vector<HomeMenus::Addon> GameAddons(const QString& path, u64 program
         }
     }
     return addons;
+}
+
+/// What was tried on each game and came of it (yuzu/home/game_care.h).
+static QSettings CareNotes() {
+    return QSettings{QString::fromStdString(Common::FS::PathToUTF8String(
+                         Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) /
+                         "game_care.ini")),
+                     QSettings::IniFormat};
+}
+static bool CareOn() {
+    return !CareNotes().value(QStringLiteral("off")).toBool();
+}
+
+void MainWindow::InitializeGameCare() {
+    using Remedy = GameCare::Remedy;
+    namespace Like = Common::Nx2LikeOcarina;
+    const auto part = [](Remedy remedy) {
+        return remedy == Remedy::QuickReads ? Like::OptimisticReads : Like::BackWait;
+    };
+    game_care = std::make_unique<GameCare>(GameCare::Hooks{
+        .usable =
+            [this, part](Remedy remedy) {
+                switch (remedy) {
+                case Remedy::QuickReads:
+                    return !Like::Has(part(remedy));
+                case Remedy::ShortQueue:
+                    return Settings::CurrentProgramIsSwitch2() && !Like::Has(part(remedy)) &&
+                           running_program_id != Common::GameIds::MarioKartWorldProgramId &&
+                           !Common::GameIds::IsMarioParty(running_program_id);
+                case Remedy::LighterFsr:
+                    return Settings::values.nx2_screen_fsr.GetValue() == 2 &&
+                           !Common::UpscalerStatus::GetScreen().name.empty();
+                case Remedy::OwnRate:
+                    return Settings::values.nx2_frame_rate.GetValue() !=
+                           Common::FrameRateModes::Game;
+                }
+                return false;
+            },
+        .set =
+            [this, part](Remedy remedy, bool on) {
+                switch (remedy) {
+                case Remedy::QuickReads:
+                case Remedy::ShortQueue:
+                    if (on) {
+                        Like::learned.fetch_or(part(remedy));
+                    } else {
+                        Like::learned.fetch_and(~static_cast<u32>(part(remedy)));
+                    }
+                    return;
+                case Remedy::LighterFsr:
+                    KeepForGame(Settings::values.nx2_screen_fsr);
+                    Settings::values.nx2_screen_fsr.SetValue(on ? 1U : 2U);
+                    break;
+                case Remedy::OwnRate: {
+                    static u32 before = 0;
+                    auto& rate = Settings::values.nx2_frame_rate;
+                    if (on) {
+                        before = rate.GetValue();
+                    }
+                    KeepForGame(rate);
+                    rate.SetValue(on ? static_cast<u32>(Common::FrameRateModes::Game) : before);
+                    FollowFrameRate(running_program_id, rate.GetValue());
+                    break;
+                }
+                }
+                StoreGameChoices();
+                UpdateGameBar();
+            },
+        .read =
+            [](const std::string& key) {
+                return CareNotes().value(QString::fromStdString(key)).toString().toStdString();
+            },
+        .write =
+            [](const std::string& key, const std::string& value) {
+                QSettings notes = CareNotes();
+                if (value.empty()) {
+                    notes.remove(QString::fromStdString(key));
+                } else {
+                    notes.setValue(QString::fromStdString(key), QString::fromStdString(value));
+                }
+                notes.sync();
+            },
+        .kept =
+            [this](Remedy remedy, double before, double after) {
+                home_menus->Say(
+                    HomeText("Game adjusted by itself", "Jeu ajusté automatiquement"),
+                    remedy == Remedy::OwnRate
+                        ? HomeText("Too heavy here: back to the game's own frames a second",
+                                   "Trop lourd ici : retour aux images par seconde du jeu")
+                        : HomeText("%1 → %2 frames a second", "%1 → %2 images par seconde")
+                              .arg(std::lround(before))
+                              .arg(std::lround(after)));
+            },
+    });
+}
+
+void MainWindow::LookAfterGame(const Core::PerfStatsResults& results, int shaders_building) {
+    namespace Modes = Common::FrameRateModes;
+    static u64 traps_told = 0;
+    static int since_told = 0;
+    if (const u64 traps = Common::GameTrouble::traps.load(std::memory_order_relaxed);
+        traps != traps_told && ++since_told >= 20) {
+        LOG_WARNING(Frontend, "The game met {} more of its own \"this can't be\" stops",
+                    traps - traps_told);
+        traps_told = traps;
+        since_told = 0;
+    }
+    const u32 mode = Modes::Current(running_program_id);
+    const u32 own = Modes::patched.load(std::memory_order_relaxed)
+                        ? static_cast<u32>(Modes::Thirty)
+                        : Modes::game_rate.load(std::memory_order_relaxed);
+    game_care->Look({
+        .fps = results.average_game_fps,
+        .rate = mode != Modes::Game ? mode : own,
+        .own_rate = own,
+        .read_wait_us = Common::GameTrouble::read_wait_us.load(std::memory_order_relaxed),
+        .still = home_over_game || shaders_building > 0 || loading_screen->isVisible() ||
+                 !QtCommon::emu_thread->IsRunning() ||
+                 !Settings::values.use_speed_limit.GetValue() ||
+                 Settings::values.current_speed_mode.GetValue() != Settings::SpeedMode::Standard ||
+                 VideoCommon::ShaderWarm::CurrentPrecompile().mode.load() !=
+                     VideoCommon::ShaderWarm::PrecompileMode::None,
+    });
+}
+
+/// A window the system holds for maximized and that is smaller than the screen all the same: seen
+/// at the start, 1440x810 in a corner of a screen of 2560x1440.
+void MainWindow::FitMaximized() {
+    const auto wrong = [this] {
+        const QScreen* const on = screen();
+        return on != nullptr && isVisible() && isMaximized() && !isFullScreen() &&
+               (windowFlags() & Qt::FramelessWindowHint) == 0 &&
+               (width() < on->availableGeometry().width() * 9 / 10 ||
+                height() < on->availableGeometry().height() * 8 / 10);
+    };
+    if (!wrong() || fits >= 3) {
+        return;
+    }
+    QTimer::singleShot(150, this, [this, wrong] {
+        if (!wrong() || fits >= 3) {
+            return;
+        }
+        ++fits;
+        LOG_WARNING(Frontend, "Maximized window of {}x{}: made again at the screen's size", width(),
+                    height());
+        showNormal();
+        showMaximized();
+    });
 }
 
 void MainWindow::InitializeHome() {
@@ -2010,7 +2195,23 @@ void MainWindow::InitializeHome() {
             menu.actions().front()->trigger();
         }
     };
-    hooks.games_changed = [this] { OnGameListRefresh(); };
+    hooks.contents = [] {
+        const auto* const provider =
+            QtCommon::system->GetFileSystemController().GetExternalContentProvider();
+        return provider != nullptr ? provider->Summary() : FileSys::ExternalContentSummary{};
+    };
+    hooks.contents_changed = [this] {
+        if (emulation_running || QtCommon::system->IsPoweredOn()) {
+            return; // The game reads from them.
+        }
+        // (The list doesn't look when there is no folder of games yet.)
+        QtCommon::system->GetFileSystemController().CreateFactories(*QtCommon::vfs);
+        game_list->RefreshExternalContent();
+    };
+    hooks.games_changed = [this] {
+        frame_rate_addons.clear();
+        OnGameListRefresh();
+    };
     hooks.save = [this] {
         OnSaveConfig();
         ConsoleSettings::Keep();
@@ -2025,11 +2226,57 @@ void MainWindow::InitializeHome() {
         }
     };
     hooks.toggle_docked = [this] { OnToggleDockedMode(); };
-    hooks.fsr_on = [] { return !Common::UpscalerStatus::UserOff(); };
+    hooks.fsr_on = [] {
+        return UsesOwnUpscaler() ? !Common::UpscalerStatus::UserOff()
+                                 : Settings::values.nx2_screen_fsr.GetValue() != 0;
+    };
     hooks.set_fsr = [this](bool on) {
-        if (on == Common::UpscalerStatus::UserOff()) {
+        if (on != (UsesOwnUpscaler() ? !Common::UpscalerStatus::UserOff()
+                                     : Settings::values.nx2_screen_fsr.GetValue() != 0)) {
             ToggleGameUpscaler();
         }
+    };
+    hooks.fsr_own = [] { return UsesOwnUpscaler(); };
+    hooks.offers_rate = [this](u64 id, u32 mode) { return OffersFrameRate(id, mode); };
+    hooks.rate_has_addon = [this](u64 id, u32 mode) {
+        return std::ranges::any_of(FrameRateAddons(id),
+                                   [mode](const auto& addon) { return addon.first == mode; });
+    };
+    rate_patches = new RatePatches(this);
+    InitializeGameCare();
+    connect(rate_patches, &RatePatches::Changed, this, [this](quint64 id) {
+        if (id == running_program_id) {
+            FollowRatePatch(id, Settings::values.nx2_frame_rate.GetValue());
+        }
+        home_view->Reload();
+        UpdateGameBar();
+    });
+    hooks.rate_patch = [this](u64 id) {
+        using Patch = HomeMenus::Hooks::RatePatch;
+        const bool runs = emulation_running && id == running_program_id;
+        if (runs && Common::FrameRateModes::patched) {
+            return Patch::InUse;
+        }
+        switch (rate_patches->Of(id)) {
+        case RatePatches::State::Looking:
+            return Patch::Looking;
+        case RatePatches::State::None:
+            return Patch::None;
+        case RatePatches::State::Failed:
+            return Patch::Failed;
+        case RatePatches::State::There:
+            return runs && !RatePatchFits(id) ? Patch::OtherVersion : Patch::There;
+        default:
+            return Patch::Unknown;
+        }
+    };
+    hooks.rate_chosen = [this](u64 id, u32 mode) {
+        FollowFrameRate(id, mode);
+        UpdateGameBar();
+    };
+    hooks.care = [] { return CareOn(); };
+    hooks.set_care = [](bool on) {
+        CareNotes().setValue(QStringLiteral("off"), !on);
     };
     hooks.fullscreen = [this] { return ui->action_Fullscreen->isChecked(); };
     hooks.set_fullscreen = [this](bool on) {
@@ -2612,6 +2859,7 @@ void MainWindow::ShowHomeOverGame() {
     home_view->SetRunning(running_program_id);
     discord_rpc->SetAway(true);
     UpdateHome();
+    AskGameSpeed();
 }
 
 /// A guest of the shared game went away: the game waits, held on the home, until they are back or
@@ -2721,13 +2969,74 @@ bool ShadersPrepared(const VideoCommon::ShaderWarm::PrecompileSummary& summary) 
     const auto done = [](const auto& choice) {
         return choice.sets != 0 && choice.done * 100 >= choice.sets * 97;
     };
-    return done(summary.heavy) || done(summary.all);
+    // Only the heavy ones may have been asked for. With many more than these, all of them were, and
+    // it was stopped on the way.
+    return done(summary.all) ||
+           (done(summary.heavy) && summary.all.done <= summary.heavy.sets + summary.heavy.sets / 4 + 200);
 }
 
 /// Noted for a game whose files were read and have no shaders: an update of the game or of what
 /// reads them may find some.
 QString NoShadersMark(const QString& version) {
-    return QStringLiteral("%1/%2").arg(VideoCommon::ShaderWarm::WarmBuilderVersion).arg(version);
+    constexpr int Reader = 2; // 2: large files, packed streams, Unity and Trinity on Switch 1
+    return QStringLiteral("%1.%2/%3")
+        .arg(VideoCommon::ShaderWarm::WarmBuilderVersion)
+        .arg(Reader)
+        .arg(version);
+}
+
+/// The graphics cards and their drivers. What was compiled ahead is for one driver: after another
+/// one is installed all of it has to be made again. Empty when it is not known.
+QString GraphicsDrivers() {
+    QString found;
+#ifdef _WIN32
+    for (int i = 0; i < 16; ++i) {
+        const QSettings card{
+            QStringLiteral("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                           "{4d36e968-e325-11ce-bfc1-08002be10318}\\%1")
+                .arg(i, 4, 10, QLatin1Char{'0'}),
+            QSettings::NativeFormat};
+        const QString version = card.value(QStringLiteral("DriverVersion")).toString();
+        // Not the adapters of remote desktops and virtual screens.
+        if (!version.isEmpty() &&
+            card.contains(QStringLiteral("HardwareInformation.qwMemorySize"))) {
+            found += card.value(QStringLiteral("DriverDesc")).toString() + QLatin1Char{' '} +
+                     version + QLatin1Char{';'};
+        }
+    }
+#endif
+    return found;
+}
+
+/// The shaders of a game are prepared, for this version of it and this driver.
+void NotePrepared(QSettings& starts, const QString& group, const QString& version) {
+    starts.setValue(group + QStringLiteral("version"), version);
+    starts.setValue(group + QStringLiteral("driver"), GraphicsDrivers());
+}
+
+/// Prepared with another driver. What was noted as done then is forgotten: none of it serves.
+bool ForgetOtherDriver(u64 program_id) {
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    const QString key = StartGroup(program_id) + QStringLiteral("driver");
+    QSettings starts = FirstStarts();
+    const QString known = starts.value(key).toString(), now = GraphicsDrivers();
+    if (now.isEmpty() || known == now) {
+        return false;
+    }
+    if (known.isEmpty()) { // Prepared before this was noted down
+        starts.setValue(key, now);
+        return false;
+    }
+    LOG_INFO(Frontend, "Shaders of {:016x}: prepared for {}, now {}", program_id,
+             known.toStdString(), now.toStdString());
+    std::error_code ec;
+    std::filesystem::remove(ShaderWarm::PrecompileDonePath(program_id), ec);
+    if (const auto programs =
+            ShaderWarm::ReadGraphicsWarmFile(ShaderWarm::GraphicsWarmPath(program_id))) {
+        ShaderWarm::SummarizePrecompile(program_id, *programs);
+    }
+    starts.setValue(key, now);
+    return true;
 }
 
 /// Empty when it is not known.
@@ -2746,6 +3055,31 @@ QString InstalledVersion(const QString& path, u64 program_id) {
         return QString::fromStdString(control.GetVersionString());
     }
     return {};
+}
+
+/// The version of the program that would start, as the patches made for one name it: 0 when it
+/// can't be told. (InstalledVersion has made the game's file known.)
+u64 InstalledBuild(const QString& path, u64 program_id) {
+    QtCommon::Content::configureFilesystemProvider(path.toStdString());
+    const auto& content = QtCommon::system->GetContentProviderUnion();
+    const auto program = content.GetEntry(program_id, FileSys::ContentRecordType::Program);
+    const auto base = program ? program->GetExeFS() : nullptr;
+    if (base == nullptr) {
+        return 0;
+    }
+    const FileSys::PatchManager pm{program_id, QtCommon::system->GetFileSystemController(),
+                                   content};
+    const auto programs = pm.PatchExeFS(base);
+    const auto main = programs ? programs->GetFile("main") : nullptr;
+    std::array<u8, 8> id{};
+    if (main == nullptr || main->Read(id.data(), id.size(), 0x40) != id.size()) {
+        return 0;
+    }
+    u64 build = 0;
+    for (const u8 byte : id) {
+        build = build << 8 | byte;
+    }
+    return build;
 }
 
 /// A computer that should not be counted on for 60 frames a second in a heavy game.
@@ -2792,13 +3126,17 @@ void MainWindow::AskBeforeStart(const QString& path, u64 program_id, std::functi
     const QString group = StartGroup(program_id);
     const QSettings starts = FirstStarts();
     if (starts.value(group + QStringLiteral("never_prepare")).toBool()) {
-        return AskFrameRate(program_id, std::move(play));
+        return AskFrameRate(path, program_id, std::move(play));
     }
     const QString version = InstalledVersion(path, program_id);
     if (starts.value(group + QStringLiteral("no_shaders")).toString() == NoShadersMark(version)) {
-        return AskFrameRate(program_id, std::move(play));
+        return AskFrameRate(path, program_id, std::move(play));
     }
-    const auto summary = ShaderWarm::ReadPrecompileSummary(program_id);
+    auto summary = ShaderWarm::ReadPrecompileSummary(program_id);
+    const bool other_driver = summary && summary->all.done != 0 && ForgetOtherDriver(program_id);
+    if (other_driver) {
+        summary = ShaderWarm::ReadPrecompileSummary(program_id);
+    }
     const bool prepared = summary && ShadersPrepared(*summary);
     const bool begun = summary && (summary->heavy.done != 0 || summary->all.done != 0);
     const QString known = starts.value(group + QStringLiteral("version")).toString();
@@ -2807,15 +3145,23 @@ void MainWindow::AskBeforeStart(const QString& path, u64 program_id, std::functi
         if (known.isEmpty()) { // Prepared before this was noted down
             FirstStarts().setValue(group + QStringLiteral("version"), version);
         }
-        return AskFrameRate(program_id, std::move(play));
+        return AskFrameRate(path, program_id, std::move(play));
     }
     home_view->Ask(
-        updated ? HomeText("The game was updated", "Le jeu a été mis à jour")
+        other_driver ? HomeText("The graphics driver was changed",
+                                "Le pilote graphique a été changé")
+        : updated ? HomeText("The game was updated", "Le jeu a été mis à jour")
         : begun ? HomeText("The shaders are not all prepared",
                            "Les shaders ne sont pas tous préparés")
                 : HomeText("The shaders are not prepared yet",
                            "Les shaders ne sont pas encore préparés"),
-        (updated
+        (other_driver
+             ? HomeText("The shaders of this game were prepared for the former driver, and the new "
+                        "one can't use them. Preparing them again avoids stutters.",
+                        "Les shaders de ce jeu avaient été préparés pour l'ancien pilote, et le "
+                        "nouveau ne peut pas s'en servir. Refaire la préparation évite des "
+                        "saccades.")
+         : updated
              ? HomeText("The shaders were prepared for version %1, and version %2 may bring new "
                         "ones. Preparing them again only does what is missing and avoids stutters.",
                         "Les shaders ont été préparés pour la version %1, et la version %2 peut en "
@@ -2855,12 +3201,106 @@ void MainWindow::AskBeforeStart(const QString& path, u64 program_id, std::functi
             if (answer == 2) {
                 FirstStarts().setValue(group + QStringLiteral("never_prepare"), true);
             }
-            AskFrameRate(program_id, play);
+            AskFrameRate(path, program_id, play);
         });
 }
 
-void MainWindow::AskFrameRate(u64 program_id, std::function<void()> play) {
+/// Says that the game can show more pictures than it was made to, where something made for this
+/// very version of it keeps its speed, and offers it before it starts. Once for each version.
+bool MainWindow::OfferSixty(const QString& path, u64 program_id, std::function<void()>& play) {
     using namespace Common::FrameRateModes;
+    auto& rate = Settings::values.nx2_frame_rate;
+    // A game that makes 60 by itself has nothing to gain.
+    const QString group = StartGroup(program_id);
+    if (FirstStarts().value(group + QStringLiteral("own_rate")).toUInt() >= Sixty) {
+        return false;
+    }
+    const auto& addons = FrameRateAddons(program_id);
+    const auto addon = std::ranges::find(addons, static_cast<u32>(Sixty),
+                                         &std::pair<u32, std::string>::first);
+    const u64 build =
+        (program_id >> 48) == 0x0100 && addon == addons.end() ? InstalledBuild(path, program_id) : 0;
+    const bool patch = build != 0 && RatePatches::Listed(program_id, build);
+    if (!patch && addon == addons.end()) {
+        return false;
+    }
+    const QString key = group + QStringLiteral("sixty_offered");
+    const QString mark = patch ? QString::number(build, 16)
+                               : QStringLiteral("addon ") + QString::fromStdString(addon->second);
+    if (FirstStarts().value(key).toString() == mark) {
+        return false;
+    }
+    const bool modest = ModestComputer();
+    home_view->Ask(
+        HomeText("The 60 frames a second mode can work for this game",
+                 "Le mode 60 images/s peut fonctionner pour ce jeu"),
+        (patch ? HomeText("A patch made by the community (FPSLocker) for this very version of the "
+                          "game doubles its pictures without changing its speed.",
+                          "Un correctif de la communauté (FPSLocker), fait pour cette version "
+                          "précise du jeu, double ses images sans changer sa vitesse.")
+               : HomeText("An add-on of yours made for it is there.",
+                          "Un de vos add-ons, prévu pour cela, est présent.")) +
+            QStringLiteral(" ") +
+            (modest ? HomeText("This computer may be too light for it.",
+                               "Ce PC risque d'être un peu juste.")
+                    : HomeText("It asks more of the computer. If it does not hold, the emulator "
+                               "goes back to the game's own rate by itself.",
+                               "Il demande plus au PC. S'il ne tient pas, l'émulateur revient de "
+                               "lui-même au mode d'origine.")) +
+            QStringLiteral("\n\n") +
+            HomeText("It can be changed at any time in the settings of the game.",
+                     "Cela se change à tout moment dans les réglages du jeu."),
+        {HomeText("Play in 60", "Jouer en 60"), HomeText("As the game is", "Mode d'origine")},
+        modest ? 1 : 0, [this, program_id, key, mark, patch, play](int answer) {
+            home_view->EndAsking();
+            if (answer < 0) {
+                return; // B: not started
+            }
+            FirstStarts().setValue(key, mark);
+            if (answer != 0) {
+                return play();
+            }
+            auto& rate = Settings::values.nx2_frame_rate;
+            rate.SetGlobal(false);
+            rate.SetValue(Sixty);
+            const std::array<const Settings::BasicSetting*, 1> choices{&rate};
+            const std::string id = fmt::format("{:016X}", program_id);
+            Config::StoreGameChoices(id, choices, Config::ReadGameUpscalerOff(id));
+            rate.SetGlobal(true); // Read again as the game starts
+            FollowFrameRate(program_id, Sixty);
+            if (!patch || rate_patches->Of(program_id) != RatePatches::State::Looking) {
+                return play();
+            }
+            // The patch is on its way: a second or two, and the game needs it as it starts.
+            auto* const wait = new QTimer(this);
+            auto* const left = new int{40};
+            connect(wait, &QObject::destroyed, [left] { delete left; });
+            connect(wait, &QTimer::timeout, this, [this, wait, left, program_id, play] {
+                const auto state = rate_patches->Of(program_id);
+                if (state == RatePatches::State::Looking && --*left > 0) {
+                    return;
+                }
+                wait->stop();
+                wait->deleteLater();
+                if (state != RatePatches::State::There) {
+                    home_menus->Say(HomeText("No patch for now", "Pas de correctif pour l'instant"),
+                                    HomeText("It could not be downloaded: the game keeps its rate",
+                                             "Téléchargement impossible : le jeu garde son mode"));
+                }
+                play();
+            });
+            wait->start(250);
+        });
+    return true;
+}
+
+void MainWindow::AskFrameRate(const QString& path, u64 program_id, std::function<void()> play) {
+    using namespace Common::FrameRateModes;
+    if (Settings::values.nx2_frame_rate.GetValue(true) == Game &&
+        Config::ReadGameFrameRate(fmt::format("{:016X}", program_id)) == 0 &&
+        OfferSixty(path, program_id, play)) {
+        return;
+    }
     const QString key =
         QString::fromStdString(fmt::format("{:016X}/frame_rate_asked", program_id));
     if (!KeepsSpeed(program_id, Thirty) || Settings::values.nx2_frame_rate.GetValue(true) != Game ||
@@ -2896,20 +3336,142 @@ void MainWindow::AskFrameRate(u64 program_id, std::function<void()> play) {
         });
 }
 
+/// The add-ons of a game whose name speaks of a rate ("60 FPS"), read once.
+const std::vector<std::pair<u32, std::string>>& MainWindow::FrameRateAddons(u64 program_id) {
+    const auto [it, fresh] = frame_rate_addons.try_emplace(program_id);
+    if (fresh) {
+        if (const HomeView::Game* const game = home_view->Find(program_id)) {
+            for (const auto& addon : GameAddons(game->path, program_id)) {
+                if (const u32 rate = Common::FrameRateModes::RateOfAddon(addon.key); rate != 0) {
+                    it->second.emplace_back(rate, addon.key);
+                }
+            }
+        }
+    }
+    return it->second;
+}
+
+/// A patch is there for the very version that runs.
+bool MainWindow::RatePatchFits(u64 program_id) {
+    const auto& build_id = QtCommon::system->GetApplicationProcessBuildID();
+    std::string name;
+    for (size_t i = 0; i < 8; ++i) {
+        name += fmt::format("{:02X}", build_id[i]);
+    }
+    std::error_code ec;
+    return std::filesystem::exists(Core::FpsPatch::Folder(program_id) / (name + ".yaml"), ec);
+}
+
+/// Looks for the patch that keeps the game's speed. Found while the game runs without it, the
+/// choice waits for the next start: until then the game would run too fast.
+void MainWindow::FollowRatePatch(u64 program_id, u32 mode) {
+    using namespace Common::FrameRateModes;
+    if ((program_id >> 48) != 0x0100) { // There are none for the second console.
+        return;
+    }
+    const bool runs = emulation_running && program_id == running_program_id;
+    if (mode == Game) {
+        patch_waits = false;
+        return;
+    }
+    rate_patches->Get(program_id);
+    if (runs && !patched && rate_patches->Of(program_id) == RatePatches::State::There) {
+        patch_waits = RatePatchFits(program_id);
+    }
+}
+
+/// The add-on made for the rate goes with it, and no other: read as the game starts.
+void MainWindow::FollowFrameRate(u64 program_id, u32 mode) {
+    FollowRatePatch(program_id, mode);
+    const auto& addons = FrameRateAddons(program_id);
+    if (addons.empty()) {
+        return;
+    }
+    auto disabled = Settings::values.disabled_addons[program_id];
+    const auto before = disabled;
+    bool taken = false;
+    for (const auto& [rate, key] : addons) {
+        std::erase(disabled, key);
+        if (rate != mode || std::exchange(taken, true)) {
+            disabled.push_back(key);
+        }
+    }
+    const auto sorted = [](std::vector<std::string> names) {
+        std::ranges::sort(names);
+        return names;
+    };
+    if (sorted(disabled) != sorted(before)) {
+        Settings::values.disabled_addons[program_id] = std::move(disabled);
+        Common::FS::RemoveFile(Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) /
+                               "game_list" / fmt::format("{:016X}.pv.txt", program_id));
+        OnSaveConfig();
+        if (program_id == running_program_id) {
+            frame_rate_addon_waits = true;
+        }
+    }
+}
+
+/// What can be asked of a game: not what was seen to change its speed, unless an add-on is there
+/// for it, nor more than the screen shows.
+bool MainWindow::OffersFrameRate(u64 program_id, u32 mode) {
+    using namespace Common::FrameRateModes;
+    if (mode > Sixty && screen() != nullptr && screen()->refreshRate() < mode * 0.95) {
+        return false;
+    }
+    return What(program_id, mode) != Known::Bad ||
+           rate_patches->Of(program_id) == RatePatches::State::There ||
+           std::ranges::any_of(FrameRateAddons(program_id),
+                               [mode](const auto& addon) { return addon.first == mode; });
+}
+
 void MainWindow::NextFrameRate() {
     using namespace Common::FrameRateModes;
     auto& rate = Settings::values.nx2_frame_rate;
-    const std::array modes{static_cast<u32>(Game), static_cast<u32>(Thirty),
-                           static_cast<u32>(Ninety)};
-    size_t at = static_cast<size_t>(std::ranges::find(modes, Current(running_program_id)) -
-                                    modes.begin());
+    const u32 shown = patched || patch_waits ? rate.GetValue() : Current(running_program_id);
+    size_t at = static_cast<size_t>(std::ranges::find(Modes, shown) -
+                                    Modes.begin()) % Modes.size();
     do {
-        at = (at + 1) % modes.size();
-    } while (!KeepsSpeed(running_program_id, modes[at]));
+        at = (at + 1) % Modes.size();
+    } while (Modes[at] != Game && (!OffersFrameRate(running_program_id, Modes[at]) ||
+                                   Modes[at] == game_rate.load(std::memory_order_relaxed)));
     KeepForGame(rate);
-    rate.SetValue(modes[at]);
+    rate.SetValue(Modes[at]);
+    FollowFrameRate(running_program_id, Modes[at]);
     StoreGameChoices();
     UpdateGameBar();
+}
+
+/// Once the player has seen the game at a rate nobody tried with it: is its speed right?
+void MainWindow::AskGameSpeed() {
+    using namespace Common::FrameRateModes;
+    const u64 title = running_program_id;
+    const u32 mode = Current(title);
+    const QString key = QString::fromStdString(fmt::format("{:016X}/speed_right_{}", title, mode));
+    if (patched || patch_waits || What(title, mode) != Known::No || FirstStarts().contains(key) ||
+        std::ranges::any_of(FrameRateAddons(title),
+                            [mode](const auto& addon) { return addon.first == mode; })) {
+        return;
+    }
+    home_view->Ask(
+        HomeText("%1 frames a second", "%1 images par seconde").arg(mode),
+        HomeText("Does the game run at its usual speed? Some games run faster or slower at another "
+                 "rate than their own.",
+                 "Le jeu va-t-il à sa vitesse habituelle ? Certains jeux accélèrent ou ralentissent "
+                 "quand on change leur nombre d'images."),
+        {HomeText("Yes, keep it", "Oui, garder"),
+         HomeText("No, back to the game's own", "Non, revenir à celui du jeu"),
+         HomeText("Ask me later", "Plus tard")},
+        0, [this, key, title](int answer) {
+            home_view->EndAsking();
+            if (answer == 0) {
+                FirstStarts().setValue(key, true);
+            } else if (answer == 1 && emulation_running && title == running_program_id) {
+                KeepForGame(Settings::values.nx2_frame_rate);
+                Settings::values.nx2_frame_rate.SetValue(Common::FrameRateModes::Game);
+                StoreGameChoices();
+                UpdateGameBar();
+            }
+        });
 }
 
 void MainWindow::FixScaling() {
@@ -2920,7 +3482,20 @@ void MainWindow::FixScaling() {
     Settings::UpdateRescalingInfo();
 }
 
+/// The game has a DLSS of its own to replace, or had: the switch is about that one.
+static bool UsesOwnUpscaler() {
+    return Common::UpscalerStatus::HasOwn() || Common::UpscalerStatus::UserOff();
+}
+
 void MainWindow::ToggleGameUpscaler() {
+    if (!UsesOwnUpscaler()) {
+        auto& over = Settings::values.nx2_screen_fsr;
+        KeepForGame(over);
+        over.SetValue(over.GetValue() == 0 ? 1U : 0U);
+        StoreGameChoices();
+        UpdateGameBar();
+        return;
+    }
     const bool turn_on = Common::UpscalerStatus::UserOff();
     Common::UpscalerStatus::SetUserOff(!turn_on);
     if (turn_on) { // No other filter over it
@@ -2941,22 +3516,28 @@ void MainWindow::UpdateGameBar() {
         fsr += in == out ? QStringLiteral(" · %1p").arg(out)
                          : QStringLiteral(" · %1p → %2p").arg(in).arg(out);
     }
+    const bool own = UsesOwnUpscaler();
+    const auto over = Common::UpscalerStatus::GetScreen();
+    if (!own) {
+        fsr = over.name.empty() ? QString{}
+                               : QStringLiteral("%1 · %2p → %3p")
+                                     .arg(QString::fromStdString(over.name))
+                                     .arg(over.in_height)
+                                     .arg(over.out_height);
+    }
     game_bar->Show({
         .docked = Settings::IsDockedMode(),
-        .fsr_on = !Common::UpscalerStatus::UserOff(),
+        .fsr_on = own ? !Common::UpscalerStatus::UserOff()
+                      : Settings::values.nx2_screen_fsr.GetValue() != 0,
         .fsr = fsr,
-        // Neither Mario Kart World nor Pokopia runs a DLSS of its own, which FSR stands in for.
-        .fsr_never = fsr.isEmpty() && (running_program_id == 0x0400C3F00006E000ULL ||
-                                       running_program_id == 0x0400A3A01EE4C000ULL),
-        .frame_rate = Common::FrameRateModes::Current(running_program_id),
-        .frame_rate_fixed =
-            (!Common::FrameRateModes::KeepsSpeed(running_program_id,
-                                                 Common::FrameRateModes::Thirty) &&
-             !Common::FrameRateModes::KeepsSpeed(running_program_id,
-                                                 Common::FrameRateModes::Ninety)),
+        .fsr_over = !own,
+        .frame_rate = Common::FrameRateModes::patched || Common::FrameRateModes::patch_waits
+                          ? Settings::values.nx2_frame_rate.GetValue()
+                          : Common::FrameRateModes::Current(running_program_id),
         .frame_rate_waits =
-            Common::FrameRateModes::AtLoad(running_program_id) &&
-            Common::FrameRateModes::Current(running_program_id) != frame_rate_at_start,
+            frame_rate_addon_waits || Common::FrameRateModes::patch_waits ||
+            (Common::FrameRateModes::AtLoad(running_program_id) &&
+             Common::FrameRateModes::Current(running_program_id) != frame_rate_at_start),
         .volume = Settings::values.volume.GetValue(),
         .muted = Settings::values.audio_muted.GetValue(),
         .full_screen = ui->action_Fullscreen->isChecked(),
@@ -4484,6 +5065,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     QElapsedTimer load_timer;
     load_timer.start();
+    Common::Nx2LikeOcarina::learned = 0;
+    game_care->Begin(title_id == 0 ? std::string{} : fmt::format("{:016X}", title_id),
+                     title_id != 0 && CareOn());
     if (!LoadROM(filename, params)) {
         LOG_ERROR(Frontend, "Core load failed: elapsed_ms={}", load_timer.elapsed());
         return;
@@ -4602,6 +5186,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     status_bar_update_timer.start(500);
     // In a window or not: as the player left it, for every game and the home alike.
     frame_rate_at_start = Common::FrameRateModes::Current(title_id);
+    frame_rate_addon_waits = false;
+    Common::FrameRateModes::game_rate = 0;
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
     } else {
@@ -4704,6 +5290,13 @@ void MainWindow::OnEmulationStopTimeExpired() {
         QtCommon::emu_thread->ForceStop();
         emu_terminate_timer.setSingleShot(true);
         emu_terminate_timer.start(EmuThreadStopTimeoutMs);
+        auto* const stuck = new QTimer(QtCommon::emu_thread.get());
+        connect(stuck, &QTimer::timeout, this, [this] {
+            if (ClosingIsStuck()) {
+                OnEmulationStopTimeout();
+            }
+        });
+        stuck->start(500);
         connect(&emu_terminate_timer, &QTimer::timeout, this, &MainWindow::OnEmulationStopTimeout,
                 Qt::UniqueConnection);
     }
@@ -4714,8 +5307,33 @@ void MainWindow::OnEmulationStopTimeout() {
     OnEmulationStopped();
 }
 
+bool MainWindow::ClosingIsStuck() const {
+    const s64 since = Common::GameTrouble::closing_since.load(std::memory_order_relaxed);
+    return since != 0 && Common::GameTrouble::NowMs() - since > 8'000;
+}
+
+void MainWindow::RestartStuck() {
+    LOG_ERROR(Frontend, "The game can't be closed: the emulator {}",
+              close_pending ? "ends here" : "starts again");
+    OnSaveConfig();
+#ifdef _WIN32
+    if (!close_pending) {
+        qputenv("EDEN_NX2_WAS_STUCK", "1");
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), {},
+                                QCoreApplication::applicationDirPath());
+    }
+    Common::Log::Stop();
+    TerminateProcess(GetCurrentProcess(), 0);
+#endif
+}
+
 void MainWindow::TerminateEmulationThread() {
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
+#ifdef _WIN32
+        // Ending the thread leaves its locks taken and its memory half written: the emulator fell
+        // a moment later, which looked like a crash.
+        return RestartStuck();
+#endif
         LOG_ERROR(Frontend, "Emulation thread failed to stop, terminating it");
         QtCommon::emu_thread->terminate();
         QtCommon::emu_thread->wait();
@@ -4745,6 +5363,12 @@ void MainWindow::OnEmulationStopped() {
         shutdown_dialog = nullptr;
     }
 
+    game_care->End();
+    if (const u32 own = Common::FrameRateModes::game_rate.load();
+        own != 0 && !Common::FrameRateModes::patched && session_timer.isValid() &&
+        session_timer.elapsed() > 60'000) {
+        FirstStarts().setValue(StartGroup(running_program_id) + QStringLiteral("own_rate"), own);
+    }
     emulation_running = false;
     home_over_game = false;
     const u64 stopped_program_id = std::exchange(running_program_id, 0);
@@ -4765,7 +5389,7 @@ void MainWindow::OnEmulationStopped() {
                 const QString group = StartGroup(stopped_program_id);
                 if (const auto version = starts.value(group + QStringLiteral("preparing"));
                     version.isValid()) {
-                    starts.setValue(group + QStringLiteral("version"), version);
+                    NotePrepared(starts, group, version.toString());
                 }
             }
             const QString text =
@@ -4885,7 +5509,7 @@ void MainWindow::ShutdownGame() {
         // waited for the whole time-out, 9 s for each change of game.
         QTimer done;
         connect(&done, &QTimer::timeout, &loop, [this, &loop] {
-            if (!emulation_running) {
+            if (!emulation_running || ClosingIsStuck()) {
                 loop.quit();
             }
         });
@@ -6365,7 +6989,8 @@ void MainWindow::StoreGameChoices() {
     }
     // Only those the game has of its own: a click on one button must not pin the others.
     // The others are written as the shared ones they are.
-    const std::array<const Settings::BasicSetting*, 7> choices{
+    const std::array<const Settings::BasicSetting*, 8> choices{
+        &Settings::values.nx2_screen_fsr,
         &Settings::values.nx2_frame_rate,
         &Settings::values.anti_aliasing, &Settings::values.use_docked_mode,
         &Settings::values.gpu_accuracy,  &Settings::values.max_anisotropy,
@@ -6910,6 +7535,10 @@ void MainWindow::PrepareAllGames() {
     }
     prepare_all.emplace();
     for (const HomeView::Game& game : home_view->Games()) {
+        if (const auto before = VideoCommon::ShaderWarm::ReadPrecompileSummary(game.program_id);
+            before && before->all.done != 0) {
+            ForgetOtherDriver(game.program_id);
+        }
         // One without any is read again: it takes some seconds, and a new version may find them.
         const auto summary = VideoCommon::ShaderWarm::ReadPrecompileSummary(game.program_id);
         if (!summary || !ShadersPrepared(*summary)) {
@@ -6971,14 +7600,21 @@ void MainWindow::PrepareNextGame() {
                         starts.setValue(group + QStringLiteral("no_shaders"),
                                         NoShadersMark(version));
                     }
+                    LOG_INFO(Frontend, "Shaders of {:016x}: none to prepare", id);
                     ++prepare_all->without;
                     return PrepareNextGame();
                 }
                 LOG_INFO(Frontend, "Shaders of {:016x}: {} of {} done", id, summary->all.done,
                          summary->all.sets);
                 if (ShadersPrepared(*summary)) {
-                    starts.setValue(group + QStringLiteral("version"), version);
+                    NotePrepared(starts, group, version);
                     ++prepare_all->prepared;
+                    return PrepareNextGame();
+                }
+                constexpr u64 Many = 20'000;
+                if (summary->all.sets - summary->all.done > Many && !prepare_all->left.empty() &&
+                    prepare_all->put_off.insert(id).second) {
+                    prepare_all->left.emplace_back(id, path);
                     return PrepareNextGame();
                 }
                 starts.setValue(group + QStringLiteral("preparing"), version);
@@ -7047,7 +7683,7 @@ void MainWindow::OnGameListPrepareShaderWarm(u64 program_id, const std::string& 
                 if (summary->all.sets == 0) {
                     starts.setValue(group + QStringLiteral("no_shaders"), NoShadersMark(version));
                 } else if (ShadersPrepared(*summary)) {
-                    starts.setValue(group + QStringLiteral("version"), version);
+                    NotePrepared(starts, group, version);
                 } else {
                     starts.setValue(group + QStringLiteral("preparing"), version);
                 }
@@ -7856,6 +8492,7 @@ void MainWindow::UpdateStatusBar() {
 
     game_fps_label->setText(fpsText);
     UpdateSessionTimer();
+    LookAfterGame(results, shaders_building);
 
     emu_frametime_label->setText(tr("Frame: %1 ms").arg(results.frametime * 1000.0, 0, 'f', 2));
 
@@ -8381,6 +9018,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {
+    FitMaximized();
     emit sizeChanged(event->size());
 }
 

@@ -5,7 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <openssl/evp.h>
@@ -306,25 +308,59 @@ static void UpsertExternalVersionEntry(std::vector<ExternalUpdateEntry>& multi_v
     }
 }
 
-template <typename EntryMap, typename VersionMap>
-static bool AddExternalEntriesFromContainer(const std::shared_ptr<NSP>& nsp, EntryMap& entries,
-                                            VersionMap& versions,
-                                            std::vector<ExternalUpdateEntry>& multi_version_entries) {
-    return ForEachContainerEntry(
-        nsp, true, std::nullopt,
-        [&entries, &versions,
-         &multi_version_entries](TitleType title_type, ContentRecordType content_type, u64 title_id,
-                                 const VirtualFile& file, u32 version,
-                                 const std::string& version_string) {
-            entries[{title_id, content_type, title_type}] = file;
+namespace {
+/// What one container of a folder gives. Kept as long as the file stays the same: reading it takes
+/// a while, and the folders are looked through again each time the library is.
+struct ExternalContainer {
+    enum class State { Read, Solid, Unreadable };
+    struct Entry {
+        TitleType title_type;
+        ContentRecordType content_type;
+        u64 title_id;
+        VirtualFile file;
+        u32 version;
+        std::string version_string;
+    };
+    State state{State::Unreadable};
+    std::vector<Entry> entries;
+};
 
-            if (title_type == TitleType::Update) {
-                versions[title_id] = version;
-                UpsertExternalVersionEntry(multi_version_entries, title_id, version, version_string,
-                                           content_type, file);
-            }
-        });
+std::shared_ptr<const ExternalContainer> ReadExternalContainer(const VirtualFile& file,
+                                                               bool cartridge) {
+    static std::mutex mutex;
+    static std::map<std::pair<std::string, u64>, std::shared_ptr<const ExternalContainer>> known;
+    const std::pair key{file->GetFullPath(), static_cast<u64>(file->GetSize())};
+    {
+        std::scoped_lock lock{mutex};
+        if (const auto it = known.find(key); it != known.end()) {
+            return it->second;
+        }
+    }
+    auto read = std::make_shared<ExternalContainer>();
+    const auto nsp = OpenContainerAsNsp(file, cartridge ? Loader::FileType::XCI
+                                                        : Loader::FileType::NSP);
+    if (!nsp) {
+        return read; // Not kept: the keys may come.
+    }
+    // Solid NCZ (.nsz without -B) has no random access.
+    if (!ContainerIsFullyBlockCompressed(nsp)) {
+        read->state = ExternalContainer::State::Solid;
+    } else if (nsp->GetNCAs().empty()) {
+        return read;
+    } else {
+        read->state = ExternalContainer::State::Read;
+        ForEachContainerEntry(nsp, true, std::nullopt,
+                              [&read](TitleType title_type, ContentRecordType content_type,
+                                      u64 title_id, const VirtualFile& entry, u32 version,
+                                      const std::string& version_string) {
+                                  read->entries.push_back({title_type, content_type, title_id,
+                                                           entry, version, version_string});
+                              });
+    }
+    std::scoped_lock lock{mutex};
+    return known.try_emplace(key, std::move(read)).first->second;
 }
+} // Anonymous namespace
 
 ContentRecordType GetCRTypeFromNCAType(NCAContentType type) {
     switch (type) {
@@ -1429,7 +1465,7 @@ ExternalContentProvider::~ExternalContentProvider() = default;
 void ExternalContentProvider::AddDirectory(VirtualDir directory) {
     if (directory != nullptr) {
         load_dirs.push_back(std::move(directory));
-        ScanDirectory(load_dirs.back());
+        ScanFolder(load_dirs.back());
     }
 }
 
@@ -1438,17 +1474,37 @@ void ExternalContentProvider::ClearDirectories() {
     entries.clear();
     versions.clear();
     multi_version_entries.clear();
+    summary = {};
 }
 
 void ExternalContentProvider::Refresh() {
     entries.clear();
     versions.clear();
     multi_version_entries.clear();
+    summary = {};
+    const auto start = std::chrono::steady_clock::now();
     for (const auto& dir : load_dirs) {
         if (dir != nullptr) {
-            ScanDirectory(dir);
+            ScanFolder(dir);
         }
     }
+    for (const auto& folder : summary.folders) {
+        LOG_INFO(Service_FS, "Contents of {}: {} updates, {} extra contents", folder.path,
+                 folder.updates.size(), folder.contents.size());
+    }
+    if (!load_dirs.empty()) {
+        LOG_INFO(Service_FS, "Folders of contents read in {} ms, left out: {} solid, {} unreadable, "
+                             "{} without any",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count(),
+                 summary.solid.size(), summary.unreadable.size(), summary.complete.size());
+    }
+}
+
+void ExternalContentProvider::ScanFolder(const VirtualDir& dir) {
+    summary.folders.push_back({.path = dir->GetFullPath(), .updates = {}, .contents = {}});
+    ScanDirectory(dir);
 }
 
 void ExternalContentProvider::ScanDirectory(const VirtualDir& dir) {
@@ -1467,10 +1523,8 @@ void ExternalContentProvider::ScanDirectory(const VirtualDir& dir) {
         const auto extension = Common::ToLower(filename.substr(dot_pos + 1));
         // .xcz is an XCI container, but its updates only work through the NSP/PFS0 path
         // (DecompressNCZ), not ProcessXCI. So route .xcz here on purpose.
-        if (extension == "nsp" || extension == "nsz" || extension == "xcz") {
-            ProcessNSP(file);
-        } else if (extension == "xci") {
-            ProcessXCI(file);
+        if (extension == "nsp" || extension == "nsz" || extension == "xcz" || extension == "xci") {
+            ProcessContainer(file, extension == "xci");
         }
     }
 
@@ -1479,29 +1533,41 @@ void ExternalContentProvider::ScanDirectory(const VirtualDir& dir) {
     }
 }
 
-void ExternalContentProvider::ProcessNSP(const VirtualFile& file) {
-    const auto nsp = OpenContainerAsNsp(file, Loader::FileType::NSP);
-    if (!nsp) {
+void ExternalContentProvider::ProcessContainer(const VirtualFile& file, bool cartridge) {
+    const auto container = ReadExternalContainer(file, cartridge);
+    if (container->state != ExternalContainer::State::Read) {
+        (container->state == ExternalContainer::State::Solid ? summary.solid : summary.unreadable)
+            .push_back(file->GetName());
         return;
     }
-
-    // Reject solid NCZ (.nsz without -B): Eden only supports block-compressed NCZ.
-    if (!ContainerIsFullyBlockCompressed(nsp)) {
-        LOG_DEBUG(Service_FS, "Skipping solid-compressed container: {}", file->GetName());
+    if (container->entries.empty()) {
+        summary.complete.push_back(file->GetName());
         return;
     }
-
-    LOG_DEBUG(Service_FS, "Processing NSP file: {}", file->GetName());
-    AddExternalEntriesFromContainer(nsp, entries, versions, multi_version_entries);
-}
-
-void ExternalContentProvider::ProcessXCI(const VirtualFile& file) {
-    const auto nsp = OpenContainerAsNsp(file, Loader::FileType::XCI);
-    if (!nsp) {
-        return;
+    auto& folder = summary.folders.back();
+    for (const auto& entry : container->entries) {
+        const std::tuple key{entry.title_id, entry.content_type, entry.title_type};
+        if (entry.title_type != TitleType::Update) {
+            entries[key] = entry.file;
+            folder.contents.insert(entry.title_id);
+            continue;
+        }
+        folder.updates.insert(entry.title_id);
+        UpsertExternalVersionEntry(multi_version_entries, entry.title_id, entry.version,
+                                   entry.version_string, entry.content_type, entry.file);
+        // Of several updates of a game, the latest is the one used.
+        const auto [version, first] = versions.try_emplace(entry.title_id, entry.version);
+        if (!first && entry.version > version->second) {
+            version->second = entry.version;
+            for (size_t type = 0; type < static_cast<size_t>(ContentRecordType::Count); ++type) {
+                entries.erase({entry.title_id, static_cast<ContentRecordType>(type),
+                               TitleType::Update});
+            }
+        }
+        if (entry.version == version->second) {
+            entries[key] = entry.file;
+        }
     }
-
-    AddExternalEntriesFromContainer(nsp, entries, versions, multi_version_entries);
 }
 
 bool ExternalContentProvider::HasEntry(u64 title_id, ContentRecordType type) const {

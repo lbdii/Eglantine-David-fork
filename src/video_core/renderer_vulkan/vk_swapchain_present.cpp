@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 
 #ifdef __ANDROID__
 #include <android/api-level.h>
 #endif
 
+#include "common/card_state.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -106,6 +108,7 @@ VkResult Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
                      "(max {:.1f}), present {:.2f} ms (max {:.1f})",
                      count, acquire_ns / 1e6 / count, acquire_max / 1e6, fence_ns / 1e6 / count,
                      fence_max / 1e6, g_present_ns / 1e6 / count, g_present_max / 1e6);
+            FollowClocks();
             report = now;
             count = acquire_ns = fence_ns = acquire_max = fence_max = 0;
             g_present_ns = g_present_max = 0;
@@ -126,6 +129,28 @@ VkResult Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
     }
     image_index = acquired_index;
     return result;
+}
+
+void Swapchain::FollowClocks() {
+    if (!device.IsNvLowLatency2Supported()) {
+        return;
+    }
+    // EDEN_NX2_CARD_BOOST=1. Off: on an RTX 3060 Laptop the clock went from 1050 to 1700 MHz and the
+    // power from 28 to 38 W, out of what the processor shares, for the same 58 frames a second. The
+    // driver raises the clocks by itself where the card is what holds the game back.
+    static const bool allowed = [] {
+        const char* const value = std::getenv("EDEN_NX2_CARD_BOOST");
+        return value != nullptr && value[0] == '1';
+    }();
+    const int asked = Common::card_boost.load(std::memory_order_relaxed);
+    const bool wanted = asked >= 0 ? asked != 0 : allowed && !Common::OnBattery();
+    if (wanted == clocks_hinted) {
+        return;
+    }
+    const VkResult result = swapchain.HintHigherClocks(wanted);
+    LOG_INFO(Render_Vulkan, "Graphics card: higher clocks {} ({})", wanted ? "asked for" : "let go",
+             static_cast<int>(result));
+    clocks_hinted = wanted;
 }
 
 VkResult Swapchain::WaitForRendererTick(u64 tick, bool may_flush) {

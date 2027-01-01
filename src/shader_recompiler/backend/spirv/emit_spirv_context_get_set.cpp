@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "common/log_once.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
@@ -611,7 +612,7 @@ Id EmitInvocationInfo(EmitContext& ctx) {
     case Stage::Geometry:
         return ctx.OpShiftLeftLogical(ctx.U32[1], ctx.Const(InputTopologyVertices::vertices(ctx.runtime_info.input_topology)), ctx.Const(16u));
     default:
-        LOG_WARNING(Shader, "(STUBBED) called");
+        LOG_WARNING_ONCE(Shader, "(STUBBED) called");
         return ctx.Const(0x00ff0000u);
     }
 }
@@ -625,12 +626,12 @@ Id EmitIsHelperInvocation(EmitContext& ctx) {
 }
 
 Id EmitSR_WScaleFactorXY(EmitContext& ctx) {
-    LOG_WARNING(Shader, "(STUBBED) called");
+    LOG_WARNING_ONCE(Shader, "(STUBBED) called");
     return ctx.Const(0x00ff0000u);
 }
 
 Id EmitSR_WScaleFactorZ(EmitContext& ctx) {
-    LOG_WARNING(Shader, "(STUBBED) called");
+    LOG_WARNING_ONCE(Shader, "(STUBBED) called");
     return ctx.Const(0x00ff0000u);
 }
 

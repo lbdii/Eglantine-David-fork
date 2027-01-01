@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "game_settings.h"
+#include "common/game_trouble.h"
 #include "common/cpu_features.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
@@ -525,7 +526,9 @@ struct System::Impl {
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
+        Common::GameTrouble::closing_since = Common::GameTrouble::NowMs();
         kernel.CloseServices();
+        Common::GameTrouble::closing_since = 0;
         kernel.ShutdownCores();
         services.reset();
         service_manager.reset();

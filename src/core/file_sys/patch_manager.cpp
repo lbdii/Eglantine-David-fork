@@ -184,25 +184,54 @@ bool IsVersionedExternalUpdateDisabled(const std::vector<std::string>& disabled,
 std::vector<ExternalUpdateEntry> ListVersionedUpdates(const ContentProviderUnion& provider,
                                                        u64 update_tid) {
     std::vector<ExternalUpdateEntry> updates;
-    if (const auto* external = provider.GetExternalProvider()) {
-        updates = external->ListUpdateVersions(update_tid);
-    }
-    if (const auto* manual = static_cast<const ManualContentProvider*>(
-            provider.GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-        manual && updates.empty()) {
-        updates = manual->ListUpdateVersions(update_tid);
-    }
-    if (const auto* archive = static_cast<const ManualContentProvider*>(
-            provider.GetSlotProvider(ContentProviderUnionSlot::GameArchive))) {
-        for (auto& update : archive->ListUpdateVersions(update_tid)) {
+    const auto add = [&updates](std::vector<ExternalUpdateEntry> more) {
+        for (auto& update : more) {
             if (std::ranges::none_of(updates, [&](const auto& existing) {
                     return existing.version == update.version;
                 })) {
                 updates.push_back(std::move(update));
             }
         }
-        std::ranges::sort(updates, std::greater{}, &ExternalUpdateEntry::version);
+    };
+    if (const auto* external = provider.GetExternalProvider()) {
+        add(external->ListUpdateVersions(update_tid));
     }
+    for (const auto slot :
+         {ContentProviderUnionSlot::FrontendManual, ContentProviderUnionSlot::GameArchive}) {
+        if (const auto* manual =
+                static_cast<const ManualContentProvider*>(provider.GetSlotProvider(slot))) {
+            add(manual->ListUpdateVersions(update_tid));
+        }
+    }
+    std::ranges::stable_sort(updates, std::greater{}, &ExternalUpdateEntry::version);
+    return updates;
+}
+
+/// The same, without those older than an installed update that is in use: the latest one wins,
+/// wherever it is.
+std::vector<ExternalUpdateEntry> ListUsableUpdates(const ContentProviderUnion& provider,
+                                                   u64 update_tid,
+                                                   const std::vector<std::string>& disabled) {
+    auto updates = ListVersionedUpdates(provider, update_tid);
+    const auto is_off = [&disabled](std::string_view name) {
+        return std::ranges::find(disabled, name) != disabled.end();
+    };
+    if (updates.empty() || is_off("Update")) {
+        return updates;
+    }
+    // (Without either, the installed update is not used when there is no other.)
+    if (is_off("Update (NAND)") || is_off("Update (SDMC)")) {
+        return updates;
+    }
+    u32 installed = 0;
+    for (const auto slot : {ContentProviderUnionSlot::SysNAND, ContentProviderUnionSlot::UserNAND,
+                            ContentProviderUnionSlot::SDMC}) {
+        const auto* const cache = provider.GetSlotProvider(slot);
+        if (cache != nullptr && cache->HasEntry(update_tid, ContentRecordType::Program)) {
+            installed = std::max(installed, cache->GetEntryVersion(update_tid).value_or(0));
+        }
+    }
+    std::erase_if(updates, [installed](const auto& update) { return update.version < installed; });
     return updates;
 }
 
@@ -289,7 +318,7 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs) const {
     const ContentProvider* update_provider = &content_provider;
     const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
     const auto update_tid = GetUpdateTitleID(title_id);
-    const auto updates = ListVersionedUpdates(*content_union, update_tid);
+    const auto updates = ListUsableUpdates(*content_union, update_tid, disabled);
     for (const auto& update : updates) {
         if (!IsVersionedExternalUpdateDisabled(disabled, update.version)) {
             update_disabled = false;
@@ -732,7 +761,7 @@ VirtualFile PatchManager::PatchRomFS(const NCA* base_nca, VirtualFile base_romfs
     std::optional<u32> enabled_version;
     VirtualFile update_raw = nullptr;
     const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
-    const auto updates = ListVersionedUpdates(*content_union, update_tid);
+    const auto updates = ListUsableUpdates(*content_union, update_tid, disabled);
     for (const auto& update : updates) {
         if (!IsVersionedExternalUpdateDisabled(disabled, update.version)) {
             update_disabled = false;
@@ -949,6 +978,9 @@ std::vector<Patch> PatchManager::GetPatches(
             }
         }
     }
+
+    // The latest first: it is the one used.
+    std::ranges::stable_sort(out, std::greater{}, &Patch::numeric_version);
 
     // General Mods (LayeredFS and IPS)
     const auto mod_dir = fs_controller.GetModificationLoadRoot(title_id);

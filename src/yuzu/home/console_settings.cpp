@@ -98,4 +98,12 @@ void Use(int console) {
     file.setValue(QStringLiteral("current"), current);
     LOG_INFO(Frontend, "Settings of the Switch {}", console);
 }
+
+void PutInOther(const Settings::BasicSetting& setting, unsigned value) {
+    QSettings file = File();
+    const int other = current == 1 ? 2 : 1;
+    if (file.contains(Name(other, setting))) {
+        file.setValue(Name(other, setting), value);
+    }
+}
 } // namespace ConsoleSettings

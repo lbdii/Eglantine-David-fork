@@ -17,7 +17,7 @@ enum Nx2JitOption : std::uint32_t {
     Nx2FuseCheckBit = 1u << 2,   ///< cbz/cbnz/tbz/tbnz as test + conditional jump
     Nx2FuseCompare = 1u << 3,    ///< cmp + b.cond/csel as cmp + jcc/cmov
     Nx2DeadFlags = 1u << 4,      ///< the guest flags aren't stored when nothing can read them
-    Nx2DeadFlagsAbi = 1u << 5,   ///< ... nor across calls and returns (AAPCS64: not preserved)
+    Nx2DeadFlagsAbi = 1u << 5,   ///< ... followed through calls and returns
     Nx2CompactLinks = 1u << 6,   ///< block links without padding, unlinked exits in cold code
     Nx2ColdCode = 1u << 7,       ///< fault paths away from the code that runs
     Nx2FastReturn = 1u << 8,     ///< shorter call/return prediction, one indirect jump per return

@@ -794,6 +794,13 @@ u64 Nx2WideAffinity(const KProcess* owner) {
     void KThread::RequestSuspend(KernelCore& kernel, SuspendType type) {
         KScopedSchedulerLock sl{kernel};
 
+        // A thread that is told to end must run to do so. Closing a game suspends its threads, and
+        // one that the game was ending at that very moment stayed suspended for good: the service
+        // that waited for its end never answered again, and the emulator hung.
+        if (this->IsTerminationRequested()) {
+            return;
+        }
+
         // Note the request in our flags.
         m_suspend_request_flags |=
             (1U << (static_cast<u32>(ThreadState::SuspendShift) + static_cast<u32>(type)));

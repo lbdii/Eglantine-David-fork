@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdlib>
 
 #include "common/common_types.h"
@@ -34,6 +35,9 @@ enum Part : u32 {
     return 0;
 }
 
+/// The bits that helped the game that runs when they were tried on it (yuzu/home/game_care.h).
+inline std::atomic<u32> learned{0};
+
 [[nodiscard]] inline bool Has(Part part) {
     const u64 id = Settings::GetCurrentProgramID();
     if (id == GameIds::OcarinaOfTimeProgramId) {
@@ -43,7 +47,9 @@ enum Part : u32 {
         const char* const value = std::getenv("EDEN_NX2_LIKE_OOT");
         return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 16)) : ~0u;
     }();
-    return ((forced != ~0u ? forced : DefaultFor(id)) & part) != 0;
+    return ((forced != ~0u ? forced
+                            : DefaultFor(id) | learned.load(std::memory_order_relaxed)) &
+            part) != 0;
 }
 
 } // namespace Common::Nx2LikeOcarina

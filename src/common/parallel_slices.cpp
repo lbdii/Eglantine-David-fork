@@ -14,7 +14,10 @@ namespace Common {
 namespace {
 // v369: arriving in an area, Ocarina of Time's new textures were copied out of guest memory by the
 // GPU back thread alone (42% of a 783 ms frame), while most other cores waited for it.
-const size_t NumHelpers = std::thread::hardware_concurrency() >= 12 ? 5 : 3;
+// A processor with few threads has none to spare: the game's own four are running.
+const size_t NumHelpers = std::thread::hardware_concurrency() >= 12  ? 5
+                          : std::thread::hardware_concurrency() >= 8 ? 3
+                                                                     : 1;
 
 struct Job {
     size_t count;

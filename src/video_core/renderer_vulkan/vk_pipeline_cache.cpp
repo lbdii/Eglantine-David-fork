@@ -1840,9 +1840,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     /// Disk replay on: the skipped keys, in file order; their envs stay in skipped_disk_envs.
     std::vector<GraphicsPipelineCacheKey> deferred_replay_keys;
 
-    if (VideoCommon::OptimisticReads::Enabled()) {
-        VideoCommon::OptimisticReads::Open(base_dir / "optimistic_reads.txt");
-    }
+    // (Also where it is off: it may be turned on while the game runs.)
+    VideoCommon::OptimisticReads::Open(base_dir / "optimistic_reads.txt");
 
     // VK_KHR_pipeline_binary: the compiled pipelines themselves, kept in the shader folder.
     pipeline_binary_store = PipelineBinaryStore::Open(device, cache_path("vulkan_binaries"));

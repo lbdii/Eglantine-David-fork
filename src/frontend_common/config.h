@@ -64,6 +64,8 @@ public:
 
     /// Whether the user turned the replacement of this game's upscaler off (StoreGameChoices).
     [[nodiscard]] static bool ReadGameUpscalerOff(const std::string& config_name);
+    /// Frames a second chosen for that game alone, 0 for none.
+    [[nodiscard]] static u32 ReadGameFrameRate(const std::string& config_name);
 
 protected:
     explicit Config(ConfigType config_type = ConfigType::GlobalConfig);

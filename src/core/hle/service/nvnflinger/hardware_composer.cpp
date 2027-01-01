@@ -8,6 +8,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "common/frame_rate_modes.h"
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/hle/service/nvnflinger/buffer_item.h"
 #include "core/hle/service/nvnflinger/buffer_item_consumer.h"
@@ -39,6 +40,16 @@ s32 NormalizeSwapInterval(f32* out_speed_scale, s32 swap_interval) {
     }
 
     return swap_interval;
+}
+
+/// The one of the game, unless the player chose another rate for it.
+s32 PacedInterval(s32 swap_interval) {
+    using namespace Common::FrameRateModes;
+    const u64 title = Settings::GetCurrentProgramID();
+    return AtLoad(title) ? swap_interval
+                         : static_cast<s32>(
+                               Paced(Current(title), {Sixty, static_cast<u32>(swap_interval)})
+                                   .interval);
 }
 
 } // namespace
@@ -86,7 +97,8 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
             auto fb_it = m_framebuffers.find(consumer_id);
             if (fb_it != m_framebuffers.end() && fb_it->second.is_acquired) {
                 const u64 frames_since_last_acquire = m_frame_number - fb_it->second.last_acquire_frame;
-                const s32 expected_interval = NormalizeSwapInterval(nullptr, fb_it->second.item.swap_interval);
+                const s32 expected_interval = PacedInterval(
+                    NormalizeSwapInterval(nullptr, fb_it->second.item.swap_interval));
 
                 if (frames_since_last_acquire < static_cast<u64>(expected_interval)) {
                     should_try_acquire = false;
@@ -140,7 +152,10 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
 
         // We need to compose again either before this frame is supposed to
         // be released, or exactly on the vsync period it should be released.
-        const s32 item_swap_interval = NormalizeSwapInterval(out_speed_scale, item.swap_interval);
+        const s32 game_interval = NormalizeSwapInterval(out_speed_scale, item.swap_interval);
+        Common::FrameRateModes::game_rate.store(60U / static_cast<u32>(game_interval),
+                                                std::memory_order_relaxed);
+        const s32 item_swap_interval = PacedInterval(game_interval);
 
         // TODO: handle cases where swap intervals are relatively prime. So far,
         // only swap intervals of 0, 1 and 2 have been observed, but if 3 were
@@ -220,7 +235,10 @@ bool HardwareComposer::TryAcquireFramebufferLocked(Layer& layer, Framebuffer& fr
     }
 
     // We succeeded, so set the new release frame info.
-    const s32 swap_interval = layer.is_overlay ? 1 : NormalizeSwapInterval(nullptr, framebuffer.item.swap_interval);
+    const s32 swap_interval =
+        layer.is_overlay
+            ? 1
+            : PacedInterval(NormalizeSwapInterval(nullptr, framebuffer.item.swap_interval));
     framebuffer.release_frame_number = m_frame_number + swap_interval;
     framebuffer.last_acquire_frame = m_frame_number;
     framebuffer.is_acquired = true;

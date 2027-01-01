@@ -140,6 +140,7 @@ VK_DEFINE_HANDLE(VmaPool)
     EXTENSION(KHR, PIPELINE_LIBRARY, pipeline_library)                                             \
     EXTENSION(NV, DEVICE_DIAGNOSTICS_CONFIG, device_diagnostics_config)                            \
     EXTENSION(NV, FRAGMENT_COVERAGE_TO_COLOR, fragment_coverage_to_color)                           \
+    EXTENSION(NV, LOW_LATENCY_2, low_latency2)                                                     \
     EXTENSION(NV, FRAMEBUFFER_MIXED_SAMPLES, framebuffer_mixed_samples)                            \
     EXTENSION(EXT, SAMPLE_LOCATIONS, sample_locations)                                             \
     EXTENSION(NV, GEOMETRY_SHADER_PASSTHROUGH, geometry_shader_passthrough)                        \
@@ -786,6 +787,11 @@ FN_MAX_LIMIT_LIST
     /// Returns true if VK_KHR_pipeline_executable_properties is enabled.
     bool IsKhrPipelineExecutablePropertiesEnabled() const {
         return extensions.pipeline_executable_properties;
+    }
+
+    /// Returns true if VK_NV_low_latency2 is enabled: the card can be asked to stay awake.
+    bool IsNvLowLatency2Supported() const {
+        return extensions.low_latency2;
     }
 
     /// Returns true if VK_KHR_swapchain_mutable_format is enabled.

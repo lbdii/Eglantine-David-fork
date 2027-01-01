@@ -64,8 +64,8 @@ GameBar::GameBar(QWidget* parent) : QWidget{parent} {
                        "Image plus nette, à la place du DLSS du jeu"),
                  &GameBar::FsrPressed);
     fsr->setCheckable(true);
-    frame_rate = button({}, L("30 is steadier on a slow computer; the game keeps its speed",
-                              "30 : plus régulier sur un PC lent, le jeu garde sa vitesse"),
+    frame_rate = button({}, L("30, 60, 90 or 120; the emulation keeps its speed",
+                              "30, 60, 90 ou 120 : la vitesse de l'émulation ne change pas"),
                         &GameBar::FrameRatePressed);
     frame_rate->setCheckable(true);
     mute = button({}, L("Turns the sound off and on", "Coupe et remet le son"),
@@ -91,15 +91,20 @@ GameBar::GameBar(QWidget* parent) : QWidget{parent} {
 
 void GameBar::Show(const State& state) {
     docked->setText(state.docked ? L("Docked", "Docké") : L("Handheld", "Portable"));
-    fsr->setChecked(state.fsr_on && !state.fsr_never);
-    fsr->setVisible(!state.fsr_never); // Nothing to choose: it read as something broken
-    fsr->setText(!state.fsr_on ? L("FSR off", "FSR coupé")
-                 : state.fsr.isEmpty() ? L("FSR waiting", "FSR en attente")
-                                       : state.fsr);
-    frame_rate->setVisible(!state.frame_rate_fixed);
+    fsr->setChecked(state.fsr_on);
+    fsr->setToolTip(state.fsr_over
+                        ? L("FSR over the picture of the game, which has no DLSS",
+                            "FSR par-dessus l'image du jeu, qui n'a pas de DLSS")
+                        : L("Sharper picture, in place of the game's DLSS",
+                            "Image plus nette, à la place du DLSS du jeu"));
+    fsr->setText(!state.fsr_on          ? L("FSR off", "FSR coupé")
+                 : !state.fsr.isEmpty() ? state.fsr
+                 : state.fsr_over       ? L("FSR: already full size", "FSR : déjà à la taille")
+                                        : L("FSR waiting", "FSR en attente"));
     frame_rate->setChecked(state.frame_rate != 0);
-    frame_rate->setText(L("%1 fps mode", "Mode %1 images/s")
-                            .arg(state.frame_rate == 0 ? 60 : state.frame_rate) +
+    frame_rate->setText((state.frame_rate == 0
+                             ? L("Frames: the game's", "Images/s : du jeu")
+                             : L("%1 fps mode", "Mode %1 images/s").arg(state.frame_rate)) +
                         (state.frame_rate_waits ? L(" at the next start", " au prochain lancement")
                                                 : QString{}));
     mute->setText(state.muted ? L("Muted", "Son coupé")

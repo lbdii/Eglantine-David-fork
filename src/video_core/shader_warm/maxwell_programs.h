@@ -30,10 +30,13 @@ struct MaxwellRecord {
 [[nodiscard]] bool MayHoldMaxwellPrograms(std::string_view path);
 
 /// Every graphics program inside a game file, whatever its format: the NVN library's shaders start
-/// with a magic number wherever they are. Unpacks zstd, Yaz0 and the archives inside archives.
-/// Groups are unique within a call. Damaged parts are left out.
+/// with a magic number wherever they are. Unpacks zstd, Yaz0, the archives inside archives, and
+/// what ForEachPackedStream finds. Groups are unique within a call. Damaged parts are left out.
+/// `starts`: for one part of a file too large to be held, streams that begin later belong to the
+/// next part. `trinity`: a .trpak (ListTrinityPacks).
 std::vector<MaxwellRecord> FindMaxwellPrograms(std::vector<u8> data,
                                                const ZstdDictionaries* dictionaries,
-                                               std::stop_token stop);
+                                               std::stop_token stop,
+                                               size_t starts = ~size_t{0}, bool trinity = false);
 
 } // namespace VideoCommon::ShaderWarm

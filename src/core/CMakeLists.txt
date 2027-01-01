@@ -18,6 +18,10 @@ add_library(core STATIC
     arm/symbols.h
     constants.cpp
     constants.h
+    fps_patch.cpp
+    fps_patch.h
+    fps_patch_running.cpp
+    fps_patch_running.h
     core.cpp
     core.h
     game_settings.cpp
@@ -1299,6 +1303,7 @@ else()
             debugger/nx2_debug_tools.cpp
             file_sys/extraction_boundary.cpp
             file_sys/nup_writer.cpp
+            fps_patch.cpp
             hle/service/bcat/news/builtin_news_boundary.cpp
             launch_timestamp_cache_json.cpp
             loader/nx.cpp

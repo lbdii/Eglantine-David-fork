@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -1132,9 +1133,12 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                     throw NotImplementedException("Failed to track bindless texture constant buffer (stopped at {}, budget {})",
                                                   g_handle_failure, budget);
                 }
-                LOG_WARNING(Shader, "Bindless texture handle is not computable per draw (stopped at {}, budget {}); "
-                                    "falling back to constant buffer c{}[{:#x}]",
-                            g_handle_failure, budget, legacy->index, legacy->offset);
+                static std::atomic<u32> told{};
+                if (told.fetch_add(1, std::memory_order_relaxed) < 50) {
+                    LOG_WARNING(Shader, "Bindless texture handle is not computable per draw (stopped at {}, budget {}); "
+                                        "falling back to constant buffer c{}[{:#x}]",
+                                g_handle_failure, budget, legacy->index, legacy->offset);
+                }
                 return TextureInst{.cbuf = *legacy, .inst = &inst, .block = block};
             }
             auto& programs{*g_handle_programs};

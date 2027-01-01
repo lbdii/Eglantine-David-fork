@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/log_once.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
@@ -138,10 +139,10 @@ enum class SpecialRegister : u64 {
     case SpecialRegister::SR_CTAID_Z:
         return ir.WorkgroupIdZ();
     case SpecialRegister::SR_WSCALEFACTOR_XY:
-        LOG_WARNING(Shader, "(STUBBED) SR_WSCALEFACTOR_XY");
+        LOG_WARNING_ONCE(Shader, "(STUBBED) SR_WSCALEFACTOR_XY");
         return ir.SR_WScaleFactorXY();
     case SpecialRegister::SR_WSCALEFACTOR_Z:
-        LOG_WARNING(Shader, "(STUBBED) SR_WSCALEFACTOR_Z");
+        LOG_WARNING_ONCE(Shader, "(STUBBED) SR_WSCALEFACTOR_Z");
         return ir.SR_WScaleFactorZ();
     case SpecialRegister::SR_LANEID:
         return ir.LaneId();
@@ -158,7 +159,7 @@ enum class SpecialRegister : u64 {
     case SpecialRegister::SR_Y_DIRECTION:
         return ir.BitCast<IR::U32>(ir.YDirection());
     case SpecialRegister::SR_AFFINITY:
-        LOG_WARNING(Shader, "(STUBBED) SR_AFFINITY");
+        LOG_WARNING_ONCE(Shader, "(STUBBED) SR_AFFINITY");
         return ir.Imm32(0); // This is the default value hardware returns.
     default:
         LOG_CRITICAL(Shader, "(STUBBED) Special register {}", special_register);

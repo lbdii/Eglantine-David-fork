@@ -21,6 +21,7 @@
 
 #include "video_core/fast_assert.h"
 #include "common/game_presets.h"
+#include "common/game_trouble.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
@@ -391,11 +392,16 @@ struct GPU::Impl {
                 gpu_flush_us.fetch_add(elapsed.count(), std::memory_order_relaxed);
             }
         });
+        const auto waiting = Clock::now();
         gpu_thread.TickGPU(is_async);
         WaitForSyncOperation(fence);
         if (finish) {
             finish();
         }
+        Common::GameTrouble::read_wait_us.fetch_add(
+            static_cast<u64>(
+                std::chrono::duration_cast<Micros>(Clock::now() - waiting).count()),
+            std::memory_order_relaxed);
         if (learn) {
             std::array<u8, VideoCommon::OptimisticReads::MaxSize> bytes{};
             system.Host1x().MemoryManager().ReadBlockUnsafe(addr, bytes.data(), size);

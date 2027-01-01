@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Motion between two finished pictures of a game, for an upscaler that needs it where the game
+// gives none. Blocks are matched in small copies of the pictures first, then in larger ones around
+// what was found; at the end each pixel takes the best of what its surroundings found or no motion
+// at all, so a menu doesn't follow the scenery behind it. A pixel nothing explains points outside
+// of the picture: the upscaler then starts it again instead of leaving a trail.
+// Motion is in pixels of the full picture, from this picture to the one before.
+
+#version 460 core
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D first;
+layout(binding = 1) uniform sampler2D second;
+layout(binding = 2) uniform sampler2D coarser;
+layout(binding = 3, rgba16f) uniform writeonly image2D out_color;
+layout(binding = 4, r16f) uniform writeonly image2D out_luma;
+layout(binding = 5, rg16f) uniform writeonly image2D out_motion;
+
+layout(push_constant) uniform PushConstants {
+    vec4 crop; // Of the game's picture: offset and size
+    vec2 size; // Of what is written
+    vec2 full; // Of the full picture
+    int pass;
+    int has_history;
+};
+
+const int PREPARE = 0; // first: the game's picture
+const int SHRINK = 1;  // first: a larger copy
+const int SEARCH = 2;  // first, second: the smallest copies, this picture's and the last one's
+const int REFINE = 3;  // and coarser: the motion found in the copy before
+const int CHOOSE = 4;
+
+float Luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+/// Mean difference of a small block around `uv` and the one `motion` away in the picture before.
+float BlockError(vec2 uv, vec2 motion, vec2 texel, int radius) {
+    const vec2 there = uv + motion / full;
+    float sum = 0.0;
+    for (int y = -radius; y <= radius; ++y) {
+        for (int x = -radius; x <= radius; ++x) {
+            const vec2 offset = vec2(x, y) * texel;
+            sum += abs(textureLod(first, uv + offset, 0.0).r -
+                       textureLod(second, there + offset, 0.0).r);
+        }
+    }
+    const float side = float(2 * radius + 1);
+    // What leaves the picture is known by nothing.
+    const vec2 outside = max(-there, there - 1.0);
+    return sum / (side * side) + (max(outside.x, outside.y) > 0.0 ? 0.25 : 0.0);
+}
+
+float CrossError(vec2 uv, vec2 motion, vec2 texel) {
+    const vec2 there = uv + motion / full;
+    const vec2 offsets[5] = vec2[](vec2(0.0), vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0),
+                                   vec2(0.0, -1.0));
+    float sum = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        sum += abs(textureLod(first, uv + offsets[i] * texel, 0.0).r -
+                   textureLod(second, there + offsets[i] * texel, 0.0).r);
+    }
+    const vec2 outside = max(-there, there - 1.0);
+    return sum / 5.0 + (max(outside.x, outside.y) > 0.0 ? 0.25 : 0.0);
+}
+
+void main() {
+    const ivec2 place = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(vec2(place), size))) {
+        return;
+    }
+    const vec2 texel = 1.0 / size;
+    const vec2 uv = (vec2(place) + 0.5) * texel;
+
+    if (pass == PREPARE) {
+        const vec3 color = textureLod(first, crop.xy + uv * crop.zw, 0.0).rgb;
+        imageStore(out_color, place, vec4(color, 1.0));
+        imageStore(out_luma, place, vec4(Luma(color)));
+        return;
+    }
+    if (pass == SHRINK) {
+        const vec2 quarter = 0.25 * texel; // Each reads four pixels at least.
+        const float sum = textureLod(first, uv + vec2(-quarter.x, -quarter.y), 0.0).r +
+                          textureLod(first, uv + vec2(quarter.x, -quarter.y), 0.0).r +
+                          textureLod(first, uv + vec2(-quarter.x, quarter.y), 0.0).r +
+                          textureLod(first, uv + quarter, 0.0).r;
+        imageStore(out_luma, place, vec4(0.25 * sum));
+        return;
+    }
+    if (has_history == 0) {
+        imageStore(out_motion, place, vec4(2.0 * full, 0.0, 0.0));
+        return;
+    }
+    const vec2 unit = full / size; // Pixels of the full picture in one of this copy
+
+    // Longer motion has to be clearly better: flat areas would pick anything.
+    const float cost = 0.0004;
+
+    if (pass == SEARCH) {
+        vec2 best = vec2(0.0);
+        float least = BlockError(uv, best, texel, 2) - cost;
+        for (int y = -5; y <= 5; ++y) {
+            for (int x = -5; x <= 5; ++x) {
+                const vec2 motion = vec2(x, y) * unit;
+                const float error = BlockError(uv, motion, texel, 2) + cost * length(vec2(x, y));
+                if (error < least) {
+                    least = error;
+                    best = motion;
+                }
+            }
+        }
+        imageStore(out_motion, place, vec4(best, 0.0, 0.0));
+        return;
+    }
+
+    const ivec2 last = textureSize(coarser, 0) - 1;
+    const vec2 above = uv * vec2(last + 1);
+    const ivec2 middle = ivec2(above);
+
+    if (pass == REFINE) {
+        // What lies around is tried first: where nothing tells them apart (a clear sky), the
+        // motion of the surroundings is the likeliest.
+        vec2 best = texelFetch(coarser, clamp(middle, ivec2(0), last), 0).rg;
+        float least = BlockError(uv, best, texel, 2) - cost;
+        for (int i = 0; i < 9; ++i) {
+            const vec2 motion = i == 4 ? vec2(0.0)
+                                       : texelFetch(coarser,
+                                                    clamp(middle + ivec2(i % 3, i / 3) - 1,
+                                                          ivec2(0), last), 0).rg;
+            const float error = BlockError(uv, motion, texel, 2) + (i == 4 ? 2.0 * cost : 0.0);
+            if (error < least) {
+                least = error;
+                best = motion;
+            }
+        }
+        for (float stride = 1.0; stride > 0.1; stride *= 0.5) {
+            const vec2 center = best;
+            for (int i = 0; i < 4; ++i) {
+                const float way = (i & 1) == 0 ? stride : -stride;
+                const vec2 motion = center + (i < 2 ? vec2(way, 0.0) : vec2(0.0, way)) * unit;
+                const float error = BlockError(uv, motion, texel, 2) + 0.5 * cost;
+                if (error < least) {
+                    least = error;
+                    best = motion;
+                }
+            }
+        }
+        imageStore(out_motion, place, vec4(best, 0.0, 0.0));
+        return;
+    }
+
+    // CHOOSE: between the surroundings, smoothed where they agree, and no motion.
+    const ivec2 corner = ivec2(floor(above - 0.5));
+    const vec2 part = fract(above - 0.5);
+    vec2 around[4];
+    for (int i = 0; i < 4; ++i) {
+        around[i] =
+            texelFetch(coarser, clamp(corner + ivec2(i & 1, i >> 1), ivec2(0), last), 0).rg;
+    }
+    vec2 best = mix(mix(around[0], around[1], part.x), mix(around[2], around[3], part.x), part.y);
+    float least = CrossError(uv, best, texel) - 2.0 * cost;
+    for (int i = 0; i < 4; ++i) {
+        const float error = CrossError(uv, around[i], texel);
+        if (error < least) {
+            least = error;
+            best = around[i];
+        }
+    }
+    const float still = CrossError(uv, vec2(0.0), texel);
+    // Exactly the same pixels: a menu, or a place where it makes no difference.
+    if (still < 0.0012 || still + cost < least) {
+        least = still;
+        best = vec2(0.0);
+    }
+    {
+        // More than the detail around it can explain: something new.
+        const float here = textureLod(first, uv, 0.0).r;
+        float detail = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const float way = (i & 1) == 0 ? 1.0 : -1.0;
+            const vec2 offset = (i < 2 ? vec2(way, 0.0) : vec2(0.0, way)) * texel;
+            detail = max(detail, abs(textureLod(first, uv + offset, 0.0).r - here));
+        }
+        if (least > 0.04 + 0.35 * detail) {
+            best = 2.0 * full;
+        }
+    }
+    imageStore(out_motion, place, vec4(best, 0.0, 0.0));
+}

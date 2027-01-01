@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <QDir>
+#include <QDirIterator>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -223,7 +224,13 @@ void GameListModel::ResetExternalWatcher() {
     }
 
     for (const std::string& dir : Settings::values.external_content_dirs) {
-        external_watcher->addPath(QString::fromStdString(dir));
+        const QString path = QString::fromStdString(dir);
+        QStringList watched{path};
+        QDirIterator below{path, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories};
+        while (below.hasNext() && watched.size() < 200) {
+            watched.append(below.next());
+        }
+        external_watcher->addPaths(watched);
     }
 }
 

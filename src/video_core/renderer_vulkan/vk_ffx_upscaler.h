@@ -42,6 +42,7 @@ public:
         f32 sharpness; ///< 0 to 1.
         bool hdr = true;            ///< Pokemon Z-A: scene-referred colour; false after a tonemap.
         bool depth_inverted = true; ///< Pokemon Z-A: reversed depth; false for Ocarina of Time.
+        bool perceptual = false;    ///< Gamma corrected colour: a finished picture.
     };
 
     /// The SDK's loader DLL loads and EDEN_NX2_FFX isn't 0 (checked once).

@@ -100,6 +100,9 @@ struct KoeiFile {
 /// Throws ArchiveError.
 std::vector<KoeiFile> ListKoeiShaders(std::span<const u8> rdb, std::span<const u8> rdx);
 
+/// The files of a .trpak, unpacked. Throws ArchiveError.
+std::vector<std::vector<u8>> ParseTrpak(std::span<const u8> data);
+
 /// What the precache builder does with a RomFS file.
 enum class GameFileKind : u8 {
     Other,            ///< Not read

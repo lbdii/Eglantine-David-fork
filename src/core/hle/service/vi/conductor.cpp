@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "common/adpf.h"
+#include "common/frame_rate_modes.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
@@ -21,6 +22,12 @@ constexpr auto FrameNs = std::chrono::nanoseconds{1000000000 / 60};
 constexpr s64 UNLOCKED_TARGET_DIVISOR = 4;
 
 namespace Service::VI {
+namespace {
+/// Vertical blanks a second: 60, more when the player asked for more frames.
+f32 RefreshRate() {
+    return static_cast<f32>(Common::FrameRateModes::Refresh(Settings::GetCurrentProgramID()));
+}
+} // Anonymous namespace
 
 Conductor::Conductor(Core::System& system, Container& container, DisplayList& displays)
     : m_system(system), m_container(container) {
@@ -121,7 +128,7 @@ s64 Conductor::GetNextTicks() const {
         speed_scale = 1.f;
     }
 
-    const f32 effective_fps = 60.f / static_cast<f32>(m_swap_interval);
+    const f32 effective_fps = RefreshRate() / static_cast<f32>(m_swap_interval);
     return static_cast<s64>(speed_scale * (1000000000.f / effective_fps));
 }
 
@@ -138,7 +145,7 @@ s64 Conductor::GetFramePeriodNs() const {
     }
     speed_scale /= m_compose_speed_scale;
 
-    const f32 effective_fps = 60.f / static_cast<f32>(m_swap_interval);
+    const f32 effective_fps = RefreshRate() / static_cast<f32>(m_swap_interval);
     s64 period = static_cast<s64>(speed_scale * (1000000000.f / effective_fps));
     if (unlocked) {
         period /= UNLOCKED_TARGET_DIVISOR;

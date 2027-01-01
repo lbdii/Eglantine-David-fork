@@ -43,6 +43,7 @@
 #include "common/nx2_sampler.h"
 #include "common/settings.h"
 #include "common/thread.h"
+#include "core/hle/service/nx2_film.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "video_core/nx2_diag.h"
@@ -2293,8 +2294,7 @@ private:
                 });
             LOG_INFO(Service, "nx2:vi2 display release syncpoint {}", m_release_syncpoint);
         }
-        const u32 swap_interval = SwapInterval(timing);
-        const u32 refresh_rate = RefreshRate(timing & 0xffff);
+        const auto [refresh_rate, swap_interval] = PaceOf(timing);
         const u32 paced = (swap_interval << 16) | refresh_rate;
         if (paced != std::exchange(m_swap_word, paced)) {
             LOG_INFO(Service, "nx2:vi2 present #{} queued swap interval {} at {} Hz",
@@ -2433,26 +2433,23 @@ private:
         if (forced_interval != 0 && !system.GPU().IsNx2VideoPlaying()) {
             swap_interval = forced_interval;
         }
-        // Chosen by the player, where the game keeps its speed (its videos too: Donkey Kong Bananza
-        // decodes one in its scenery all along). A game already at 30 stays there.
-        if (process != nullptr && swap_interval == 1 &&
-            !Common::FrameRateModes::AtLoad(process->GetProgramId()) &&
-            Common::FrameRateModes::Current(process->GetProgramId()) ==
-                Common::FrameRateModes::Thirty) {
-            swap_interval = 2;
-        }
         return swap_interval;
     }
 
-    /// The rate frames are shown at, `asked` by the game.
-    u32 RefreshRate(u32 asked) {
-        const u32 rate = asked >= 30 && asked <= 240 ? asked : 60;
+    /// As the game asks, unless the player chose another rate (its videos too: Donkey Kong Bananza
+    /// decodes one in its scenery all along).
+    Common::FrameRateModes::Pace PaceOf(u32 timing) {
+        const u32 asked = timing & 0xffff;
+        const Common::FrameRateModes::Pace game{asked >= 30 && asked <= 240 ? asked : 60,
+                                                SwapInterval(timing)};
+        Common::FrameRateModes::game_rate.store(game.refresh / game.interval,
+                                                std::memory_order_relaxed);
         const auto* const process = system.ApplicationProcess();
-        return process != nullptr && rate == 60 &&
-                       Common::FrameRateModes::Current(process->GetProgramId()) ==
-                           Common::FrameRateModes::Ninety
-                   ? 90
-                   : rate;
+        if (process == nullptr || Common::FrameRateModes::AtLoad(process->GetProgramId())) {
+            return game;
+        }
+        return Common::FrameRateModes::Paced(
+            Common::FrameRateModes::Current(process->GetProgramId()), game);
     }
 
     bool PresentCoreClock() const {
@@ -2475,8 +2472,7 @@ private:
             }
             return;
         }
-        const u32 swap_interval = SwapInterval(timing);
-        const u32 refresh_rate = RefreshRate(timing & 0xffff);
+        const auto [refresh_rate, swap_interval] = PaceOf(timing);
         const u32 paced = (swap_interval << 16) | refresh_rate;
         if (paced != std::exchange(m_swap_word, paced)) {
             LOG_INFO(Service, "nx2:vi2 present #{} swap interval {} at {} Hz (word 12 = {:#x})",
@@ -2936,6 +2932,7 @@ private:
         }
         system.GPU().RequestComposite(std::move(layers), std::move(fences));
         CaptureFrame();
+        Nx2Film::OnPresent(system);
         DumpRanges();
         // With the release fence pacing the game, limiting here would hold the present thread
         // again (the wait the games' frame timers must not see).
@@ -3479,16 +3476,24 @@ private:
             }
             m_vsync_timer = Core::Timing::CreateEvent(
                 "nx2:vi2 vsync",
-                [vsync_state = m_vsync, &kernel = system.Kernel(), core_clock](
+                [vsync_state = m_vsync, &system_ref = system, &kernel = system.Kernel(), core_clock](
                     s64 scheduled, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+                    // More often when the player asked for more than 60 frames a second.
+                    const auto* const process = system_ref.ApplicationProcess();
+                    const std::chrono::nanoseconds period{
+                        1'000'000'000LL /
+                        (process != nullptr
+                             ? Common::FrameRateModes::Refresh(process->GetProgramId())
+                             : 60U)};
                     std::scoped_lock lk{vsync_state->mutex};
                     if (core_clock) {
                         vsync_state->phase = std::chrono::nanoseconds{scheduled};
+                        vsync_state->period = period;
                     }
                     for (auto* vsync : vsync_state->events) {
                         vsync->Signal(kernel);
                     }
-                    return std::nullopt;
+                    return period;
                 });
             if (core_clock) {
                 system.CoreTiming().ScheduleLoopingEvent(first_vblank, VblankInterval, m_vsync_timer,

@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <memory>
 #include <optional>
 #include <variant>
 
@@ -50,13 +52,14 @@ class MemoryAllocator;
 struct PresentPushConstants;
 class RasterizerVulkan;
 class Scheduler;
+class ScreenFsr;
 
 class Layer final {
 public:
     explicit Layer(const Device& device, MemoryAllocator& memory_allocator, Scheduler& scheduler,
                    Tegra::MaxwellDeviceMemoryManager& device_memory, size_t image_count,
                    VkExtent2D output_size, VkDescriptorSetLayout layout,
-                   const PresentFilters& filters);
+                   const PresentFilters& filters, bool first = false);
     ~Layer();
 
     void ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
@@ -84,6 +87,11 @@ private:
     void SetMatrixData(const Device& device, PresentPushConstants& data, const Layout::FramebufferLayout& layout) const;
     void SetVertexData(const Device& device, PresentPushConstants& data, const Layout::FramebufferLayout& layout, const Common::Rectangle<f32>& crop) const;
     void UpdateDescriptorSet(const Device& device, VkImageView image_view, VkSampler sampler, size_t image_index);
+    /// The setting nx2_screen_fsr: the view to show instead of `source`, null for none.
+    VkImageView SharpenScreen(const Device& device, size_t image_index, VkImage image,
+                              VkImageView source, VkExtent2D render,
+                              const Common::Rectangle<f32>& crop, VkExtent2D output,
+                              bool is_applet);
     void UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t image_index);
 
 private:
@@ -105,6 +113,12 @@ private:
     Settings::AntiAliasing anti_alias_setting{};
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
     std::variant<std::monostate, SGSR, FSR, FSR3> sr_filter{};
+    /// Only on the first layer, the game's: each keeps hundreds of MiB of video memory.
+    std::unique_ptr<ScreenFsr> screen_fsr;
+    std::unique_ptr<FSR> screen_fsr1;
+    VkExtent2D screen_fsr1_size{};
+    const bool is_first;
+    const std::chrono::steady_clock::time_point made{std::chrono::steady_clock::now()};
 #ifdef HAS_RESHADE
     std::optional<PostProcessChain> post_process{};
     u64 post_process_generation{};

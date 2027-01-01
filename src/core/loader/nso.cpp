@@ -24,6 +24,7 @@
 #include "common/frame_rate_modes.h"
 #include "common/settings.h"
 #include "common/swap.h"
+#include "core/fps_patch_running.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/hle/kernel/code_set.h"
@@ -170,6 +171,17 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
 
     codeset.DataSegment().size += nso_header.segments[2].bss_size;
     u32 image_size = PageAlignSize(u32(codeset.memory.size()) + nso_header.segments[2].bss_size);
+    // Another number of frames a second than the game's own, with a patch made for it.
+    std::optional<std::string> fps_patch;
+    const u32 fps_data = image_size - static_cast<u32>(module_start);
+    if (nso_file.GetName() == "main" && patches == nullptr) {
+        fps_patch = Core::FpsPatch::Find(nso_header.build_id);
+        if (fps_patch) {
+            codeset.DataSegment().size = PageAlignSize(codeset.DataSegment().size) +
+                                         Core::FpsPatch::DataSize;
+            image_size += Core::FpsPatch::DataSize;
+        }
+    }
     codeset.memory.resize(image_size);
 
     for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
@@ -188,6 +200,18 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         pi_header = pm->PatchNSO(pi_header, name);
 
         std::copy(pi_header.begin() + sizeof(NSOHeader), pi_header.end(), patchable_section.data());
+    }
+
+    if (fps_patch && load_into_process) {
+        const auto& text = nso_header.segments[0];
+        const u64 end = (u64{text.location} + text.size + 15) & ~u64{15};
+        Core::FpsPatch::Start(
+            *fps_patch, std::span{codeset.memory}.subspan(module_start),
+            {.code = end,
+             .code_size = PageAlignSize(static_cast<u32>(u64{text.location} + text.size)) - end,
+             .data = fps_data,
+             .data_size = Core::FpsPatch::DataSize},
+            end, load_base + module_start, process.Is64Bit());
     }
 
     // Star Fox output pacing for the tested build. The engine's explicit-rate path

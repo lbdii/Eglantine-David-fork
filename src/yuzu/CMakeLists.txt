@@ -171,6 +171,8 @@ add_executable(yuzu
     game/game_list.cpp game/game_list.h
     home/fork_version.h
     home/fork_updater.cpp home/fork_updater.h
+    home/rate_patches.cpp home/rate_patches.h home/rate_patch_list.inc
+    home/game_care.cpp home/game_care.h
     home/console_settings.cpp home/console_settings.h
     home/dialog_pages.cpp home/dialog_pages.h
     home/french.cpp

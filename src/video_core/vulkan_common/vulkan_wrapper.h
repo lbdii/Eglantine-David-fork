@@ -200,6 +200,7 @@ struct InstanceDispatch {
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR{};
     PFN_vkGetSwapchainImagesKHR vkGetSwapchainImagesKHR{};
     PFN_vkQueuePresentKHR vkQueuePresentKHR{};
+    PFN_vkSetLatencySleepModeNV vkSetLatencySleepModeNV{};
 };
 
 /// Table holding Vulkan device function pointers.
@@ -1048,6 +1049,21 @@ class SwapchainKHR : public Handle<VkSwapchainKHR, VkDevice, DeviceDispatch> {
 
 public:
     [[nodiscard]] VkResult GetImages(std::vector<VkImage>& images) const;
+
+    /// VK_NV_low_latency2, without its low latency mode: only the hint for higher clocks.
+    VkResult HintHigherClocks(bool higher) const {
+        if (dld->vkSetLatencySleepModeNV == nullptr) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        const VkLatencySleepModeInfoNV info{
+            .sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV,
+            .pNext = nullptr,
+            .lowLatencyMode = VK_FALSE,
+            .lowLatencyBoost = higher ? VK_TRUE : VK_FALSE,
+            .minimumIntervalUs = 0,
+        };
+        return dld->vkSetLatencySleepModeNV(owner, handle, &info);
+    }
 };
 
 class Event : public Handle<VkEvent, VkDevice, DeviceDispatch> {

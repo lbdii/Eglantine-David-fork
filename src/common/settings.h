@@ -216,6 +216,11 @@ struct Values {
     /// Frames a second asked for, 0: the game's own (common/frame_rate_modes.h).
     SwitchableSetting<u32> nx2_frame_rate{linkage, 0U,   "nx2_frame_rate", Category::Core,
                                           Specialization::Default, true, true};
+    /// AMD's FSR over the finished picture of the games that have no DLSS to replace: 0 none,
+    /// 1 FSR 1, made for that, 2 FSR 4 where the card has it
+    /// (video_core/renderer_vulkan/present/screen_fsr.h).
+    SwitchableSetting<u32> nx2_screen_fsr{linkage, 0U,   "nx2_screen_fsr", Category::Renderer,
+                                          Specialization::Default, true, true};
     SwitchableSetting<bool> use_speed_limit{
                                             linkage, true, "use_speed_limit", Category::Core, Specialization::Paired, true, true};
 

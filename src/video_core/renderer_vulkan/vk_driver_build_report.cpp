@@ -10,6 +10,7 @@
 
 #include <fmt/format.h>
 
+#include "common/card_state.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "video_core/nx2_spikes.h"
@@ -104,6 +105,9 @@ void Record(Kind kind, std::chrono::steady_clock::duration time) {
     const auto now = std::chrono::steady_clock::now();
     if (now - window_start >= std::chrono::seconds{10}) {
         window.Log("in the last 10 s");
+        if (const std::string card = Common::CardState(); !card.empty()) {
+            LOG_INFO(Render_Vulkan, "Graphics card: {}", card);
+        }
         window = {};
         window_start = now;
     }

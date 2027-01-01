@@ -44,6 +44,7 @@
 #include "common/settings.h"
 #include "common/settings_input.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
@@ -476,6 +477,11 @@ void HomeMenus::OpenSettings() {
                      .act = [this] { OpenConsole(); }},
                     {.title = L("Game folders", "Dossiers de jeux"),
                      .act = [this] { OpenFolders(); },
+                     .off = any},
+                    {.title = L("Updates and extra content", "Mises à jour et DLC"),
+                     .detail = L("Folders your games take theirs from, without installing.",
+                                 "Des dossiers où vos jeux prennent les leurs, sans installer."),
+                     .act = [this] { OpenContentFolders(); },
                      .off = any},
                     {.title = L("Files", "Fichiers"),
                      .detail = L("Install an update, extra content, a firmware or keys.",
@@ -1531,27 +1537,62 @@ void HomeMenus::MakeReport() {
 HomeView::Row HomeMenus::FrameRateRow(bool own) {
     using namespace Common::FrameRateModes;
     const u64 title = own ? settings_title : hooks.running();
-    const bool some = title == 0 || KeepsSpeed(title, Thirty) || KeepsSpeed(title, Ninety);
-    Choices choices{{0, L("The game's (60)", "Celles du jeu (60)")}};
-    for (const u32 mode : {static_cast<u32>(Thirty), static_cast<u32>(Ninety)}) {
-        if (title == 0 || KeepsSpeed(title, mode)) {
+    auto& setting = Settings::values.nx2_frame_rate;
+    Choices choices{{0, L("The game's own", "Celles du jeu")}};
+    for (const u32 mode : Modes) {
+        // For all the games: only what some were measured with.
+        if (mode != Game && (title == 0 ? mode == Thirty : hooks.offers_rate(title, mode))) {
             choices.emplace_back(mode, QString::number(mode));
         }
     }
-    Row row = Choice(Settings::values.nx2_frame_rate, L("Frames a second", "Images par seconde"),
-                     title == 0 ? L("Only used by the games that keep their speed with it.",
-                                    "Ne sert qu'aux jeux qui gardent leur vitesse avec.")
-                     : AtLoad(title)
-                         ? L("The game keeps its speed. Counts from its next start.",
-                             "Le jeu garde sa vitesse. Compte à partir du prochain lancement.")
-                                : L("The game keeps its speed. 30 is steadier on a slow computer.",
-                                    "Le jeu garde sa vitesse. 30 : plus régulier sur un PC lent."),
-                     choices, own);
-    if (!some) {
-        row.off = true;
-        row.value = QStringLiteral("60");
-        row.detail = L("This game would run faster or slower with another choice.",
-                       "Pas encore vérifié : ce jeu pourrait accélérer ou ralentir.");
+    const u32 now = setting.GetValue();
+    const bool chosen = now != Game && !(own && setting.UsingGlobal());
+    using Patch = Hooks::RatePatch;
+    const Patch patch = title != 0 && chosen ? hooks.rate_patch(title) : Patch::Unknown;
+    const QString detail =
+        title == 0      ? L("Only used by the games measured to keep their speed with it.",
+                            "Ne sert qu'aux jeux dont la vitesse a été vérifiée avec.")
+        : AtLoad(title) ? L("The game keeps its speed. Counts from its next start.",
+                            "Le jeu garde sa vitesse. Compte à partir du prochain lancement.")
+        : !chosen       ? L("The emulation keeps its speed whatever is chosen.",
+                            "La vitesse de l'émulation ne change jamais.")
+        : hooks.rate_has_addon(title, now)
+            ? L("With the add-on made for it. Counts from the next start.",
+                "Avec l'add-on prévu pour. Compte à partir du prochain lancement.")
+        : patch == Patch::InUse
+            ? L("The game keeps its speed: patch made for it (FPSLocker).",
+                "Le jeu garde sa vitesse : correctif fait pour lui (FPSLocker).")
+        : patch == Patch::There
+            ? L("A patch made for this game keeps its speed (FPSLocker). Counts from the next "
+                "start.",
+                "Un correctif fait pour ce jeu garde sa vitesse (FPSLocker). Compte à partir du "
+                "prochain lancement.")
+        : KeepsSpeed(title, now)
+            ? L("The game keeps its speed.", "Le jeu garde sa vitesse.")
+        : patch == Patch::Looking
+            ? L("Looking for a patch that keeps the game's speed…",
+                "Recherche d'un correctif qui garde la vitesse du jeu…")
+        : patch == Patch::OtherVersion
+            ? L("A patch exists, but not for this version of the game: it may run faster or "
+                "slower.",
+                "Un correctif existe, mais pas pour cette version du jeu : il peut accélérer ou "
+                "ralentir.")
+        : patch == Patch::Failed
+            ? L("The patches could not be looked for (no Internet?): the game may run faster or "
+                "slower.",
+                "Les correctifs n'ont pas pu être cherchés (pas d'Internet ?) : le jeu peut "
+                "accélérer ou ralentir.")
+            : L("To be tried: if the game runs faster or slower, take its own again, or add a "
+                "\"%1 FPS\" add-on.",
+                "À essayer : si le jeu accélère ou ralentit, remettez « Celles du jeu », ou ajoutez "
+                "un add-on « %1 FPS ».")
+                  .arg(now);
+    Row row = Choice(setting, L("Frames a second", "Images par seconde"), detail, choices, own);
+    if (title != 0) {
+        row.step = [this, title, &setting, step = std::move(row.step)](int by) {
+            step(by);
+            hooks.rate_chosen(title, setting.GetValue());
+        };
     }
     return row;
 }
@@ -1572,12 +1613,23 @@ std::vector<HomeView::Row> HomeMenus::PictureRows(bool own) {
                         .value = docked ? L("Docked", "Docké") : L("Handheld", "Portable"),
                         .step = [this](int) { hooks.toggle_docked(); }});
     }
-    if (hooks.running() != 0) {
+    if (hooks.running() != 0 && hooks.fsr_own()) {
         const bool on = hooks.fsr_on();
         rows.push_back({.title = L("FSR (sharper picture)", "FSR (image plus nette)"),
                         .detail = L("In place of the game's DLSS.", "À la place du DLSS du jeu."),
                         .step = [this, on](int) { hooks.set_fsr(!on); },
                         .check = on});
+    } else {
+        rows.push_back(Choice(v.nx2_screen_fsr, L("FSR for any game", "FSR pour tous les jeux"),
+                              L("When the screen is larger than the game's picture. FSR 4.1: "
+                                "Radeon RX 7000 and 9000, FSR 1 elsewhere. Games with a DLSS have "
+                                "theirs.",
+                                "Quand l'écran est plus grand que l'image du jeu. FSR 4.1 : Radeon "
+                                "RX 7000 et 9000, sinon FSR 1. Les jeux à DLSS ont déjà le leur."),
+                              {{0, L("Off", "Coupé")},
+                               {1, L("FSR 1, light", "FSR 1, léger")},
+                               {2, L("FSR 4.1, to be compared", "FSR 4.1, à comparer")}},
+                              own));
     }
     rows.push_back(FrameRateRow(own));
     rows.push_back(Choice(v.anti_aliasing, L("Extra smoothing", "Lissage en plus"),
@@ -1628,6 +1680,15 @@ void HomeMenus::OpenPicture() {
                 rows.insert(rows.begin(), {.title = L("Full screen", "Plein écran"),
                                            .step = [this, full](int) { hooks.set_fullscreen(!full); },
                                            .check = full});
+                const bool care = hooks.care();
+                rows.push_back(
+                    {.title = L("Adjust games by itself", "Correction automatique"),
+                     .detail = L("When a game runs badly, what helped others is tried on it, "
+                                 "measured, and only kept if it helps.",
+                                 "Quand un jeu tourne mal, ce qui a aidé les autres est essayé, "
+                                 "mesuré, et gardé seulement si ça aide."),
+                     .step = [this, care](int) { hooks.set_care(!care); },
+                     .check = care});
                 const bool overlay = hooks.overlay();
                 rows.push_back({.title = L("Performance figures", "Mesures de performance"),
                                 .detail = L("Over the game.", "Par-dessus le jeu."),
@@ -2278,6 +2339,196 @@ void HomeMenus::OpenFolders() {
                                             hooks.save();
                                             hooks.games_changed();
                                         }});
+                }
+                return rows;
+            },
+        .wide = true,
+    });
+}
+
+void HomeMenus::AddContentFolder(const QString& folder) {
+    const std::string path = QDir::fromNativeSeparators(QDir{folder}.absolutePath()).toStdString();
+    auto& dirs = Settings::values.external_content_dirs;
+    if (std::ranges::find(dirs, path) == dirs.end()) {
+        dirs.push_back(path);
+        hooks.save();
+        hooks.contents_changed();
+    }
+}
+
+/// Folders beside the games whose name says what they hold, and that nobody added yet.
+static QStringList LikelyContentFolders() {
+    static const QRegularExpression likely{
+        QStringLiteral("update|dlc|patch|mise.?.?.?jour|^maj$|add-?on|extension|contenu"),
+        QRegularExpression::CaseInsensitiveOption};
+    const auto& taken = Settings::values.external_content_dirs;
+    QStringList found;
+    for (const UISettings::GameDir& dir : UISettings::values.game_dirs) {
+        const QDir games{QString::fromStdString(dir.path)};
+        if (!games.exists() || !games.isAbsolute()) { // The console's own storage has no path.
+            continue;
+        }
+        QList<QDir> places{games};
+        if (QDir above = games; above.cdUp() && !above.isRoot()) {
+            places.append(above);
+        }
+        for (const QDir& place : places) {
+            for (const QString& name : place.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                const QString path = place.absoluteFilePath(name);
+                if (name.contains(likely) && !found.contains(path) &&
+                    std::ranges::none_of(taken, [&path](const std::string& dir_path) {
+                        const QString known = QString::fromStdString(dir_path);
+                        return path == known || path.startsWith(known + QLatin1Char{'/'});
+                    })) {
+                    found.append(path);
+                }
+            }
+        }
+    }
+    return found.mid(0, 6);
+}
+
+void HomeMenus::OpenContentFolders() {
+    view->Open({
+        .title = L("Updates and extra content", "Mises à jour et DLC"),
+        .rows =
+            [this] {
+                std::vector<Row> rows{
+                    {.title = L("Choose folders: each game takes its own updates and extra contents "
+                                "from them by itself. Nothing is installed nor copied, so leave the "
+                                "files there. Subfolders count too.",
+                                "Choisissez des dossiers : chaque jeu y prend tout seul ses mises à "
+                                "jour et ses DLC. Rien n'est installé ni copié, laissez donc les "
+                                "fichiers en place. Les sous-dossiers comptent aussi."),
+                     .heading = true,
+                     .note = true},
+                    {.title = L("Add a folder", "Ajouter un dossier"),
+                     .act =
+                         [this] {
+                             Browse(L("Choose a folder of updates or extra contents",
+                                      "Choisir un dossier de mises à jour ou de DLC"),
+                                    {}, {}, [this](const QString& folder) {
+                                        AddContentFolder(folder);
+                                    });
+                         },
+                     .main = true},
+                };
+                for (const QString& folder : LikelyContentFolders()) {
+                    rows.push_back({.title = L("Add %1", "Ajouter %1")
+                                                 .arg(QDir::toNativeSeparators(folder)),
+                                    .detail = L("Found beside your games.",
+                                                "Trouvé à côté de vos jeux."),
+                                    .act = [this, folder] { AddContentFolder(folder); }});
+                }
+                const auto& dirs = Settings::values.external_content_dirs;
+                if (dirs.empty()) {
+                    return rows;
+                }
+                const FileSys::ExternalContentSummary found = hooks.contents();
+                rows.push_back({.title = L("What was found", "Voir ce qui a été trouvé"),
+                                .act = [this] { OpenContentsFound(); }});
+                rows.push_back({.title = L("Look again", "Chercher de nouveau"),
+                                .act = [this] { hooks.contents_changed(); }});
+                rows.push_back({.title = L("Your folders", "Vos dossiers"), .heading = true});
+                for (const std::string& dir : dirs) {
+                    const QString path = QString::fromStdString(dir);
+                    const auto folder =
+                        std::ranges::find_if(found.folders, [&path](const auto& one) {
+                            return QDir{QString::fromStdString(one.path)} == QDir{path};
+                        });
+                    rows.push_back(
+                        {.title = QDir::toNativeSeparators(path),
+                         .detail =
+                             folder == found.folders.end()
+                                 ? L("This folder can't be found. Press to take it off the list.",
+                                     "Ce dossier est introuvable. Appuyez pour le retirer de la "
+                                     "liste.")
+                                 : L("Updates: %1, extra contents: %2. Press to take it off the "
+                                     "list, nothing is deleted.",
+                                     "Mises à jour : %1, DLC : %2. Appuyez pour le retirer de la "
+                                     "liste, rien n'est supprimé.")
+                                       .arg(folder->updates.size())
+                                       .arg(folder->contents.size()),
+                         .act =
+                             [this, dir] {
+                                 std::erase(Settings::values.external_content_dirs, dir);
+                                 hooks.save();
+                                 hooks.contents_changed();
+                             }});
+                }
+                return rows;
+            },
+        .wide = true,
+    });
+}
+
+void HomeMenus::OpenContentsFound() {
+    view->Open({
+        .title = L("What was found", "Contenus trouvés"),
+        .rows =
+            [this] {
+                const FileSys::ExternalContentSummary found = hooks.contents();
+                // By game: whether there is an update, how many extra contents.
+                std::map<u64, std::pair<bool, std::set<u64>>> games;
+                for (const auto& folder : found.folders) {
+                    for (const u64 id : folder.updates) {
+                        games[FileSys::GetBaseTitleID(id)].first = true;
+                    }
+                    for (const u64 id : folder.contents) {
+                        games[FileSys::GetBaseTitleID(id)].second.insert(id);
+                    }
+                }
+                std::vector<Row> rows, others;
+                for (const auto& [id, contents] : games) {
+                    QStringList parts;
+                    if (contents.first) {
+                        parts.append(L("update", "mise à jour"));
+                    }
+                    if (!contents.second.empty()) {
+                        parts.append(L("extra contents: %1", "DLC : %1")
+                                         .arg(contents.second.size()));
+                    }
+                    const HomeView::Game* const game = view->Find(id);
+                    (game != nullptr ? rows : others)
+                        .push_back({.title = game != nullptr
+                                                 ? game->title
+                                                 : QStringLiteral("%1").arg(
+                                                       id, 16, 16, QLatin1Char{'0'}).toUpper(),
+                                    .detail = parts.join(QStringLiteral(", "))});
+                }
+                std::ranges::sort(rows, {}, &Row::title);
+                if (rows.empty()) {
+                    rows.push_back({.title = L("Nothing for the games you have.",
+                                               "Rien pour les jeux que vous avez."),
+                                    .heading = true,
+                                    .note = true});
+                }
+                const auto list = [&rows](const QString& title,
+                                          const std::vector<std::string>& names) {
+                    if (names.empty()) {
+                        return;
+                    }
+                    rows.push_back({.title = title, .heading = true, .note = true});
+                    for (const std::string& name : names) {
+                        rows.push_back({.title = QString::fromStdString(name)});
+                    }
+                };
+                list(L("Can't be read in place: these .nsz files are packed in one piece. Install "
+                       "them from \"Files\", or unpack them to .nsp.",
+                       "Illisibles sur place : ces .nsz sont compressés d'un seul bloc. "
+                       "Installez-les depuis « Fichiers », ou décompressez-les en .nsp."),
+                     found.solid);
+                list(L("Can't be read: damaged, or your keys are too old.",
+                       "Illisibles : fichiers abîmés, ou clés trop anciennes."),
+                     found.unreadable);
+                list(L("Without any update nor extra content: put games in a folder of games.",
+                       "Sans mise à jour ni DLC : mettez les jeux dans un dossier de jeux."),
+                     found.complete);
+                if (!others.empty()) {
+                    rows.push_back({.title = L("For games that are not in your library",
+                                               "Pour des jeux absents de votre bibliothèque"),
+                                    .heading = true});
+                    rows.insert(rows.end(), others.begin(), others.end());
                 }
                 return rows;
             },

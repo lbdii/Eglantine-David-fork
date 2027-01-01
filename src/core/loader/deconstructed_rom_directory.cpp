@@ -20,6 +20,7 @@
 #include "common/random.h"
 #include "common/settings.h"
 #include "common/string_util.h"
+#include "core/fps_patch_running.h"
 #include "core/core.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
@@ -639,6 +640,7 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
                                        "subsdk8", "subsdk9", "sdk"};
 
     std::size_t code_size{};
+    Core::FpsPatch::Loading(is_application ? metadata.GetTitleID() : 0);
 
     // Define an nce patch context for each potential module.
     PatchCollection patch_ctx{is_application};

@@ -21,9 +21,8 @@ public:
         bool docked{};
         bool fsr_on{};       ///< Asked for
         QString fsr;         ///< What runs in place of the game's DLSS, empty when nothing does
-        bool fsr_never{};    ///< The game gives nothing to replace
+        bool fsr_over{};     ///< Over the finished picture: the game has no DLSS
         unsigned frame_rate{};   ///< Asked for, 0: the game's own
-        bool frame_rate_fixed{}; ///< Another one would change the speed of the game
         bool frame_rate_waits{}; ///< Counts from the next start of the game
         int volume{};
         bool muted{};

@@ -32,6 +32,7 @@
 #include "common/cityhash.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
+#include "common/memory_detect.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -83,7 +84,26 @@ struct ArchiveFile {
     std::string path; ///< Inside the RomFS, '/' separated (the archive identity)
     FileSys::VirtualFile file;
     bool spare{}; ///< GraphicsCollector::KeepCommon
+    u64 starts{~u64{0}}; ///< Of one part of a large file: see FindMaxwellPrograms
 };
+
+/// A file of a Switch 1 title, in parts when it can't be held whole (Super Smash Bros. Ultimate is
+/// one file of 13 GB). What begins in a part ends in it: the parts overlap.
+void AddInParts(const ArchiveFile& file, std::vector<ArchiveFile>& out) {
+    constexpr u64 Whole = 256ULL << 20, Part = 96ULL << 20, Overlap = 32ULL << 20;
+    const u64 size = file.file->GetSize();
+    if (size <= Whole) {
+        out.push_back(file);
+        return;
+    }
+    for (u64 at = 0; at < size; at += Part) {
+        out.push_back({fmt::format("{}#{}", file.path, at / Part),
+                       std::make_shared<FileSys::OffsetVfsFile>(
+                           file.file, static_cast<size_t>(std::min(size - at, Part + Overlap)),
+                           static_cast<size_t>(at)),
+                       false, Part});
+    }
+}
 
 /// Appends every file under `dir` to `out`, recursively, with its '/' separated path.
 void ListFiles(const FileSys::VirtualDir& dir, const std::string& prefix,
@@ -1639,16 +1659,21 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     }
     archives.insert(archives.end(), effects.begin(), effects.end());
     if (first_switch) {
-        archives.clear();
+        // The packs of the Trinity engine are already told apart (Scarlet, Violet, Z-A).
+        std::erase_if(archives,
+                      [](const ArchiveFile& file) { return !file.path.ends_with(".trpak"); });
+        const bool trinity = !archives.empty();
         for (const auto& romfs : game.romfs) {
             std::vector<ArchiveFile> files;
             ListFiles(romfs, "", files);
-            std::erase_if(files, [](const ArchiveFile& file) {
+            std::erase_if(files, [trinity](const ArchiveFile& file) {
                 return !MayHoldMaxwellPrograms(file.path) || file.file->GetSize() < 256 ||
-                       file.file->GetSize() > (1ULL << 30);
+                       (trinity && file.path.starts_with("arc/data.trpf"));
             });
             std::ranges::sort(files, {}, &ArchiveFile::path);
-            archives.insert(archives.end(), files.begin(), files.end());
+            for (const auto& file : files) {
+                AddInParts(file, archives);
+            }
         }
     }
     // An update brings whole files: those of the packages before it with the same path are never
@@ -1687,7 +1712,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         ListFiles(game.romfs[i], "", files);
         LOG_INFO(Render_Vulkan, "Shader precache build: RomFS {}: {} files", i, files.size());
     }
-    if (archives.empty() || std::getenv("EDEN_NX2_LIST_GAME_FILES") != nullptr) {
+    const auto list_unknown = [&game] {
         // What the game has instead, to learn its format from a log: by extension, the number of
         // files, their size, and the first bytes and path of the largest.
         struct Kind {
@@ -1724,7 +1749,27 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             }
             LOG_INFO(Render_Vulkan, "Unknown game files: \"{}\": {} files, {} KiB; largest {}: {}",
                      name, kind.count, kind.bytes >> 10, kind.file.path, start);
+            // Tests: "place:size,place:size" (hexadecimal), to learn a format.
+            if (const char* parts = std::getenv("EDEN_NX2_UNKNOWN_PARTS"); parts && i == 0 && kind.largest > (1ULL << 30)) {
+                for (const char* at = parts; *at != '\0';) {
+                    char* end{};
+                    const u64 place = std::strtoull(at, &end, 16);
+                    const u64 size = *end == ':' ? std::strtoull(end + 1, &end, 16) : 0;
+                    const auto data = kind.file.file->ReadBytes(
+                        static_cast<size_t>(std::min<u64>(size, 64ULL << 20)),
+                        static_cast<size_t>(place));
+                    std::ofstream out(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) /
+                                          fmt::format("unknown_{:x}.bin", place),
+                                      std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(data.data()),
+                              static_cast<std::streamsize>(data.size()));
+                    at = *end == ',' ? end + 1 : end + std::strlen(end);
+                }
+            }
         }
+    };
+    if (archives.empty() || std::getenv("EDEN_NX2_LIST_GAME_FILES") != nullptr) {
+        list_unknown();
     }
 
     compute_out.open(compute_tmp, std::ios::binary | std::ios::trunc);
@@ -1784,7 +1829,12 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         std::deque<std::pair<u64, std::future<std::vector<MaxwellRecord>>>> searches;
         u64 waiting = 0;
         size_t searched = 0;
-        const size_t most = std::clamp<size_t>(std::thread::hardware_concurrency(), 4, 16);
+        // What is unpacked takes several times this: less at once where memory is short.
+        const u64 memory = Common::GetMemInfo().TotalPhysicalMemory;
+        const bool small = memory != 0 && memory < (12ULL << 30);
+        const size_t most =
+            std::clamp<size_t>(std::thread::hardware_concurrency(), 2, small ? 4 : 16);
+        const u64 most_waiting = (small ? 192ULL : 512ULL) << 20;
         const auto take = [&] {
             auto records = searches.front().second.get();
             bytes_done += searches.front().first;
@@ -1804,7 +1854,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         for (const auto& archive : archives) {
             const u64 size = archive.file->GetSize();
             while (!searches.empty() &&
-                   (searches.size() >= most || waiting + size > (512ULL << 20))) {
+                   (searches.size() >= most || waiting + size > most_waiting)) {
                 take();
             }
             if (stop.stop_requested()) {
@@ -1813,9 +1863,13 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             waiting += size;
             searches.emplace_back(
                 size, std::async(std::launch::async, [data = archive.file->ReadAllBytes(),
-                                                      &dictionaries, stop]() mutable {
+                                                      &dictionaries, stop,
+                                                      starts = static_cast<size_t>(archive.starts),
+                                                      trinity = archive.path.ends_with(
+                                                          ".trpak")]() mutable {
                     Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
-                    return FindMaxwellPrograms(std::move(data), &dictionaries, stop);
+                    return FindMaxwellPrograms(std::move(data), &dictionaries, stop, starts,
+                                               trinity);
                 }));
         }
         while (!searches.empty()) {
@@ -1830,6 +1884,9 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             where += fmt::format(" {} in \"{}\",", count, extension);
         }
         LOG_INFO(Render_Vulkan, "Shader precache build: programs found:{}", where);
+        if (found_in.empty()) {
+            list_unknown();
+        }
         archives.clear();
     }
     for (size_t archive_index = 0; archive_index < archives.size(); ++archive_index) {

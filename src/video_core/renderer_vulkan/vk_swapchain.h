@@ -142,6 +142,11 @@ private:
     [[nodiscard]] VkResult CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
     [[nodiscard]] VkResult CreateSemaphores();
 
+    /// Asks the card to keep its clocks up. Laptops' slow down between frames as they see it idle
+    /// part of the time, and each frame then takes longer than it should.
+    void FollowClocks();
+    bool clocks_hinted{};
+
     void Destroy();
 
     bool NeedsPresentModeUpdate() const;

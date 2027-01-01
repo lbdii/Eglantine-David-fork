@@ -272,6 +272,15 @@ VkResult Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities
         format_list.pNext = std::exchange(swapchain_ci.pNext, &format_list);
         swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
     }
+    VkSwapchainLatencyCreateInfoNV latency{
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+        .pNext = nullptr,
+        .latencyModeEnable = VK_TRUE,
+    };
+    if (device.IsNvLowLatency2Supported()) {
+        latency.pNext = std::exchange(swapchain_ci.pNext, &latency);
+    }
+    clocks_hinted = false;
     // Request the size again to reduce the possibility of a TOCTOU race condition.
     VkSurfaceCapabilitiesKHR updated_capabilities{};
     if (const VkResult result =
