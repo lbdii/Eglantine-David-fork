@@ -20,6 +20,7 @@
 
 #include "audio_core/sink/sound_share.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "video_core/frame_tap.h"
 #include "video_core/share/stream_codec.h"
@@ -329,6 +330,28 @@ struct Share::Receiving {
         VideoCore::Share::Decoder decoder;
         VideoCore::Share::Decoder::Picture out;
         bool lost = true; ///< Nothing can be shown before a key picture
+        // What this side saw, for the reports.
+        auto told = Clock::now();
+        auto last_shown = told;
+        u32 seen = 0, asked = 0, skipped = 0;
+        double longest = 0.0;
+        const auto tell = [&](Clock::time_point time, bool always) {
+            const double seconds = std::chrono::duration<double>(time - told).count();
+            if (seconds < 10.0 && !(always && seen != 0)) {
+                return;
+            }
+            LOG_INFO(Frontend,
+                     "Shared screen: {:.1f} pictures/s shown {}x{}, longest wait {:.0f} ms, {} "
+                     "skipped, {} new starts asked for, ping {} ms",
+                     seen / (std::max)(seconds, 0.001), out.width, out.height, longest, skipped,
+                     asked, link->Ping());
+            seen = asked = skipped = 0;
+            longest = 0.0;
+            told = time;
+        };
+        SCOPE_EXIT {
+            tell(Clock::now(), true);
+        };
         while (!stop.stop_requested()) {
             Coming now;
             size_t left;
@@ -345,6 +368,7 @@ struct Share::Receiving {
                 std::scoped_lock lock{mutex};
                 coming.clear();
                 lost = true;
+                ++asked;
                 link->WantKey();
             }
             if (lost && !now.key) {
@@ -353,13 +377,23 @@ struct Share::Receiving {
             const bool show = left < 2;
             if (!decoder.Decode(now.data, out, show)) {
                 lost = true;
+                ++asked;
                 link->WantKey();
                 continue;
             }
             lost = false;
             if (!show) {
+                ++skipped;
                 continue;
             }
+            const auto time = Clock::now();
+            if (seen != 0 || time - told > std::chrono::seconds{1}) {
+                longest = (std::max)(
+                    longest, std::chrono::duration<double, std::milli>(time - last_shown).count());
+            }
+            last_shown = time;
+            ++seen;
+            tell(time, false);
             const QImage view{out.pixels.data(), static_cast<int>(out.width),
                               static_cast<int>(out.height), QImage::Format_RGB32};
             QImage own = view.copy();

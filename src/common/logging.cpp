@@ -257,7 +257,17 @@ struct FileBackend final : public Backend {
         old_filename += ".old.txt";
         // Existence checks are done within the functions themselves.
         // We don't particularly care if these succeed or not.
-        void(FS::RemoveFile(old_filename));
+        // The last five are kept: a report is often made after one or two more starts.
+        const auto older = [&filename](int age) {
+            auto path = filename;
+            path += age == 1 ? std::string{".old.txt"} : ".old" + std::to_string(age) + ".txt";
+            return path;
+        };
+        constexpr int Kept = 5;
+        void(FS::RemoveFile(older(Kept)));
+        for (int age = Kept; age > 1; --age) {
+            void(FS::RenameFile(older(age - 1), older(age)));
+        }
         void(FS::RenameFile(filename, old_filename));
         file.emplace(filename, FS::FileAccessMode::Write, FS::FileType::TextFile);
     }

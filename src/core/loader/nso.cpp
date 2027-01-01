@@ -295,6 +295,47 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         }
     }
 
+    // Ray tracing structures. The size a structure shrinks to is written by the driver's builder
+    // programs, which aren't emulated: the game reads zero, allocates nothing, and goes on with a
+    // null block that breaks its allocator's lists (Mario Party Jamboree hung on a white screen
+    // when the next scene loaded). The read is followed by a call to an empty function:
+    //   ldr x25, [x0]; mov x0, x24; bl <ret>; add x0, sp, #0x10
+    // whose two instructions make room for a size when there is none.
+    if (name == "main" && Settings::CurrentProgramIsSwitch2()) {
+        const auto& text = nso_header.segments[0];
+        u8* const code = codeset.memory.data() + module_start + text.location;
+        const size_t count = text.size / sizeof(u32);
+        const auto word = [code](size_t index) {
+            u32 value;
+            std::memcpy(&value, code + index * sizeof(u32), sizeof(value));
+            return value;
+        };
+        for (size_t i = 0; i + 8 < count; ++i) {
+            if (word(i) != 0xF9402518 ||                 // ldr x24, [x8, #0x48]
+                word(i + 1) != 0xAA1803E0 ||             // mov x0, x24
+                (word(i + 2) & 0xFC000000) != 0x94000000 || // bl
+                word(i + 3) != 0xF9400019 ||             // ldr x25, [x0]
+                word(i + 4) != 0xAA1803E0 ||             // mov x0, x24
+                (word(i + 5) & 0xFC000000) != 0x94000000 || // bl
+                word(i + 6) != 0x910043E0) {             // add x0, sp, #0x10
+                continue;
+            }
+            const s64 distance = static_cast<s32>(word(i + 5) << 6) >> 6;
+            const s64 callee = static_cast<s64>(i + 5) + distance;
+            if (callee < 0 || callee >= static_cast<s64>(count) ||
+                word(static_cast<size_t>(callee)) != 0xD65F03C0) { // ret
+                continue;
+            }
+            constexpr std::array<u32, 2> Instead{
+                0xB5000059, // cbnz x25, +8
+                0xD2A00039, // mov x25, #0x10000
+            };
+            std::memcpy(code + (i + 4) * sizeof(u32), Instead.data(), sizeof(Instead));
+            LOG_INFO(Loader, "Ray tracing structures without a size get 64 KiB (main+{:#x})",
+                     text.location + (i + 4) * sizeof(u32));
+        }
+    }
+
     // Hyrule Warriors' frame interval (nx2_frame_interval.h). Its only copy into the global is
     //   adrp x9, got; ...; ldr x9, [x9, #got]; ...; adrp x8, global; add x8, x8, #global;
     //   ldr w19, [x9]; str w19, [x8]

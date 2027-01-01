@@ -1495,7 +1495,9 @@ void HomeMenus::MakeReport() {
         };
         put(QStringLiteral("ordinateur.txt"), ComputerText().toUtf8());
         const QDir logs{folder(EdenPath::LogDir)};
-        for (const char* const name : {"eden_log.txt", "eden_log.txt.old.txt", "crash.txt"}) {
+        for (const char* const name : {"eden_log.txt", "eden_log.txt.old.txt", "eden_log.txt.old2.txt",
+                                     "eden_log.txt.old3.txt", "eden_log.txt.old4.txt",
+                                     "eden_log.txt.old5.txt", "crash.txt", "hang_report.txt"}) {
             put(QString::fromUtf8(name), LogText(logs.filePath(QString::fromUtf8(name))));
         }
         const QDir config{folder(EdenPath::ConfigDir)};
