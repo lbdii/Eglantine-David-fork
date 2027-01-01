@@ -20,6 +20,7 @@
 class GameCare {
 public:
     enum class Remedy {
+        TwoThreads,  ///< The drawing on two threads (Switch 2): common/two_gpu_threads.h
         QuickReads,  ///< Reads of what the GPU wrote don't wait where that never changed them
         ShortQueue,  ///< A picture waits for the back thread, not for the GPU (Switch 2)
         LighterFsr,  ///< FSR 1 in place of FSR 4 over the finished picture
@@ -58,6 +59,7 @@ private:
     static constexpr int BadWindows = 2;     ///< In a row, before anything is tried
     static constexpr int TrialWindows = 2;
     static constexpr double Enough = 0.85;   ///< Of its rate
+    static constexpr double Whole = 0.96;    ///< Under it, TwoThreads is worth a try already
     static constexpr double Gain = 1.05;
 
     struct Trial {

@@ -522,6 +522,10 @@ struct System::Impl {
         if (gpu_core)
             gpu_core->NotifyShutdown();
 
+        // Closed while it opens: the services that wait for one another finish opening first.
+        for (int i = 0; i < 300 && Service::SM::ServiceManager::waiting.load() > 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
         stop_event.request_stop();
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();

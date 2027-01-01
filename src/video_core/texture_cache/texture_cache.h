@@ -283,7 +283,7 @@ void TextureCache<P>::RunGarbageCollector() {
         runtime.Finish();
         for (PendingGcDownload& entry : pending_gc_downloads) {
             Image& image = slot_images[entry.image_id];
-            SwizzleImage(*gpu_memory, image.gpu_addr, image.info, entry.copies,
+            SwizzleImage(*OwnerMemory(image), image.gpu_addr, image.info, entry.copies,
                          entry.map.mapped_span, swizzle_data_buffer);
             if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
                 runtime.FreeDeferredStagingBuffer(entry.map);
@@ -914,7 +914,7 @@ bool TextureCache<P>::PublishComputeCollisionImage(u32 index) {
         info.size.width != 256 || info.size.height != 256 || info.size.depth != 1 ||
         info.pitch != 2048 || info.resources.layers != 1 || info.resources.levels != 1 ||
         !IsDownloadable(image) ||
-        !gpu_memory->IsFullyMappedRange(image.gpu_addr, image.guest_size_bytes)) {
+        !OwnerMemory(image)->IsFullyMappedRange(image.gpu_addr, image.guest_size_bytes)) {
         return false;
     }
     const auto copies = FullDownloadCopies(info);
@@ -934,7 +934,7 @@ bool TextureCache<P>::PublishComputeCollisionImage(u32 index) {
     auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
     image.DownloadMemory(map, copies);
     runtime.Finish();
-    SwizzleImage(*gpu_memory, image.gpu_addr, info, copies, map.mapped_span, swizzle_data_buffer);
+    SwizzleImage(*OwnerMemory(image), image.gpu_addr, info, copies, map.mapped_span, swizzle_data_buffer);
     image.flags &= ~ImageFlagBits::GpuModified;
     return true;
 }
@@ -2294,7 +2294,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
         }
         for (Pending& entry : pending) {
             Image& image = slot_images[entry.image_id];
-            SwizzleImage(*gpu_memory, image.gpu_addr, image.info, entry.copies,
+            SwizzleImage(*OwnerMemory(image), image.gpu_addr, image.info, entry.copies,
                          entry.map.mapped_span, swizzle_data_buffer);
             ResourceTrace::Image("download-complete", image, entry.image_id.Value());
         }
@@ -2989,7 +2989,7 @@ void TextureCache<P>::PopAsyncFlushes() {
                 download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
-                SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span,
+                SwizzleImage(*OwnerMemory(image), image.gpu_addr, image.info, copies, download_span,
                              swizzle_data_buffer);
             } else {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
@@ -3038,7 +3038,7 @@ void TextureCache<P>::PopAsyncFlushes() {
             }
             const ImageBase& image = download_info.GetImage(slot_images);
             const auto copies = FullDownloadCopies(image.info);
-            SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span,
+            SwizzleImage(*OwnerMemory(image), image.gpu_addr, image.info, copies, download_span,
                          swizzle_data_buffer);
             download_map.offset += image.unswizzled_size_bytes;
             download_span = download_span.subspan(image.unswizzled_size_bytes);
@@ -5397,9 +5397,9 @@ template <typename Func>
 void TextureCache<P>::ForEachSparseSegment(ImageBase& image, Func&& func) {
     using FuncReturn = typename std::invoke_result<Func, GPUVAddr, DAddr, size_t>::type;
     constexpr bool RETURNS_BOOL = std::is_same_v<FuncReturn, bool>;
-    const auto segments = gpu_memory->GetSubmappedRange(image.gpu_addr, image.guest_size_bytes);
+    const auto segments = OwnerMemory(image)->GetSubmappedRange(image.gpu_addr, image.guest_size_bytes);
     for (const auto& [gpu_addr, size] : segments) {
-        std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+        std::optional<DAddr> cpu_addr = OwnerMemory(image)->GpuToCpuAddress(gpu_addr);
         ASSERT(cpu_addr);
         if constexpr (RETURNS_BOOL) {
             if (func(gpu_addr, *cpu_addr, size)) {
@@ -5452,6 +5452,9 @@ void TextureCache<P>::RegisterImage(ImageId image_id) {
         nx2_transients.push_back(image_id);
     }
 
+    image.gpu_pages = channel_state->gpu_page_table;
+    image.sparse_pages = channel_state->sparse_page_table;
+    image.owner_memory = gpu_memory;
     ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [this, image_id](u64 page) {
         (*channel_state->gpu_page_table)[page].push_back(image_id);
     });
@@ -5522,8 +5525,8 @@ void TextureCache<P>::UnregisterImage(ImageId image_id) {
                 selected_page_table.erase(page_it);
             }
         };
-    ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [this, &clear_page_table](u64 page) {
-        clear_page_table(page, (*channel_state->gpu_page_table));
+    ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [&image, &clear_page_table](u64 page) {
+        clear_page_table(page, *image.gpu_pages);
     });
     if (False(image.flags & ImageFlagBits::Sparse)) {
         const auto map_id = image.map_view_id;
@@ -5548,8 +5551,8 @@ void TextureCache<P>::UnregisterImage(ImageId image_id) {
         slot_map_views.erase(map_id);
         return;
     }
-    ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [this, &clear_page_table](u64 page) {
-        clear_page_table(page, (*channel_state->sparse_page_table));
+    ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [&image, &clear_page_table](u64 page) {
+        clear_page_table(page, *image.sparse_pages);
     });
     auto it = sparse_views.find(image_id);
     ASSERT(it != sparse_views.end());

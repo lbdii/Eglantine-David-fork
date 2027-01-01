@@ -865,6 +865,11 @@ private:
     Runtime& runtime;
 
     Tegra::MaxwellDeviceMemoryManager& device_memory;
+    /// The memory of the program an image belongs to, which may not be the one that runs.
+    [[nodiscard]] Tegra::MemoryManager* OwnerMemory(const ImageBase& image) const noexcept {
+        return image.owner_memory != nullptr ? image.owner_memory : gpu_memory;
+    }
+
     std::deque<TextureCacheGPUMap> gpu_page_table_storage;
 
     RenderTargets render_targets;

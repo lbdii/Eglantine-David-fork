@@ -431,7 +431,8 @@ int FrameDump::Decode(const Target& target, const u8* pixel, std::array<float, 4
 
 bool FrameDump::BeginPass(const void* framebuffer, std::span<ImageView* const> colors,
                           ImageView* depth_stencil) {
-    if (framebuffer == pass_framebuffer) {
+    const bool each = VideoCore::Nx2Debug::g_capture_each.load(std::memory_order_relaxed);
+    if (framebuffer == pass_framebuffer && !each) {
         return false;
     }
     const bool recorded = EndPass();
@@ -444,6 +445,12 @@ bool FrameDump::BeginPass(const void* framebuffer, std::span<ImageView* const> c
         if (const auto target = MakeTarget(*colors[slot], slot)) {
             pass_targets.push_back(*target);
         }
+        if (each) {
+            break;
+        }
+    }
+    if (each) {
+        depth_stencil = nullptr;
     }
     // The depth-stencil attachment as rt8 (depth) and rt9 (stencil), at the end of the pass.
     if (depth_stencil) {

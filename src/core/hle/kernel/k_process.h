@@ -262,6 +262,10 @@ public:
     KProcessAddress GetEntryPoint() const {
         return m_code_address;
     }
+    /// From there, the program's own code: what it loads later isn't in it.
+    size_t GetStaticCodeSize() const {
+        return m_code_size;
+    }
 
     void SetArgPointer(KProcessAddress addr) {
         m_arg_pointer = addr;

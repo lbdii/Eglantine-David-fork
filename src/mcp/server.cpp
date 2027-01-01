@@ -838,6 +838,7 @@ void Server::BridgeLoop() {
                     VideoCore::Nx2Debug::g_capture_frames = args.value("frames", 1U);
                     VideoCore::Nx2Debug::g_capture_only =
                         args.value("only", std::vector<std::string>{});
+                    VideoCore::Nx2Debug::g_capture_each = args.value("each", false);
                     VideoCore::Nx2Debug::g_capture_shaders.clear();
                     for (const auto& hash :
                          args.value("shaders", std::vector<std::string>{})) {

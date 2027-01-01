@@ -211,6 +211,7 @@ private:
     void OpenPlayer(int player);
     void OpenButtons(int player);
     void OpenDevices(int player);
+    bool undocked_by_type{}; ///< SetType chose the handheld mode (the controller "Handheld")
     void SetType(int player, int by);
     void OpenShortcuts();
     void OpenShortcut(const std::string& name, const QString& title);

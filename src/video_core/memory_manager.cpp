@@ -140,6 +140,10 @@ inline void MemoryManager::SetBigPageContinuous(size_t big_page_index, bool valu
 
 GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size,
                                     PTEKind kind, MemoryManager::EntryType entry_type) {
+    if (gpu_addr >= address_space_size || size > address_space_size - gpu_addr) {
+        LOG_ERROR(HW_GPU, "GPU range {:#x}+{:#x} past the end of its address space", gpu_addr, size);
+        return gpu_addr;
+    }
     [[maybe_unused]] u64 remaining_size{size};
     if (entry_type == EntryType::Mapped) {
         page_table.ReserveRange(gpu_addr, size);
@@ -194,6 +198,10 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
 GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr,
                                        size_t size, PTEKind kind,
                                        MemoryManager::EntryType entry_type) {
+    if (gpu_addr >= address_space_size || size > address_space_size - gpu_addr) {
+        LOG_ERROR(HW_GPU, "GPU range {:#x}+{:#x} past the end of its address space", gpu_addr, size);
+        return gpu_addr;
+    }
     [[maybe_unused]] u64 remaining_size{size};
     GPUVAddr modified_start{};
     u64 modified_size{};

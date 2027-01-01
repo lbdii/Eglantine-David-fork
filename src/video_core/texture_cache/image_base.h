@@ -16,9 +16,14 @@
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/hash.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/texture_cache/types.h"
+
+namespace Tegra {
+class MemoryManager;
+}
 
 namespace VideoCommon {
 
@@ -223,6 +228,11 @@ struct ImageBase {
     /// its constructor gave it, for when it comes back at another address.
     bool nx2_parkable = false;
     bool nx2_unwatched{}; ///< Tracked without counting its pages (TrackImage)
+    /// Where RegisterImage wrote it down: the page tables and the memory of the program that made
+    /// it. Another one may be running when it is deleted (a screen of the console over the game).
+    ::Common::unordered_map<u64, std::vector<ImageId>, Common::IdentityHash<u64>>* gpu_pages{};
+    ::Common::unordered_map<u64, std::vector<ImageId>, Common::IdentityHash<u64>>* sparse_pages{};
+    Tegra::MemoryManager* owner_memory{};
     u32 nx2_transient_index = ~0U; ///< In TextureCache::nx2_transients while registered.
     ImageFlagBits nx2_initial_flags = ImageFlagBits::CpuModified;
 };

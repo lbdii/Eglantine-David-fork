@@ -381,6 +381,7 @@ private:
     u32 dump_instance_count{};
     const Tegra::Engines::Maxwell3D::DrawManager::IndirectParams* dump_indirect{};
     /// Fragment output components the dynamic color write mask was last recorded with
+    bool depth_ends_at_far{}; ///< The draws go to the far depth (EndsAtFarDepth)
     u32 last_color_output_mask{};
 
     /// A depth buffer drawn with a perspective camera since the last evaluation of

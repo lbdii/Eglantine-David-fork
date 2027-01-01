@@ -160,6 +160,11 @@ struct Nx2Code {
                 break;
             }
         }
+        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
+            // The other cores filled it while this one translated: full, not failed.
+            full.store(true, std::memory_order_relaxed);
+            return nullptr;
+        }
         if (!block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE)) {
             Fail(descriptor, Xbyak::ERR_CANT_ALLOC);
             return nullptr;
@@ -317,6 +322,8 @@ public:
     /// Counts what dropped blocks: code translated before then may have changed since.
     std::atomic<u64> invalidations{0};
     std::atomic<bool> failed{false};
+    /// No room for another block: the cores leave this code for new code.
+    std::atomic<bool> full{false};
     /// Compile ahead (Precompile): the list and the next block no core has taken.
     const std::uint64_t* ahead_list = nullptr;
     std::atomic<size_t> ahead_next{0};
@@ -468,6 +475,7 @@ public:
                     everything.add(boost::icl::discrete_interval<u64>::closed(0, ~u64{0} >> 1));
                     std::scoped_lock code_lock{code->emitter.nx2_mutex};
                     code->invalidations.fetch_add(1, std::memory_order_relaxed);
+                    code->full.store(false, std::memory_order_relaxed);
                     if (const int result = code->emitter.InvalidateCacheRanges(everything)) {
                         code->Fail(GetCurrentLocation(), result);
                     }
@@ -755,7 +763,11 @@ private:
         if (code->failed.load(std::memory_order_relaxed))
             return nullptr;
 
-        if (code->block_of_code.SpaceRemaining() < Nx2Code::MINIMUM_REMAINING_CODESIZE) {
+        if (code->full.load(std::memory_order_relaxed) ||
+            code->block_of_code.SpaceRemaining() < Nx2Code::MINIMUM_REMAINING_CODESIZE) {
+            if (mode == Nx2Code::Mode::Ahead) {
+                return nullptr;
+            }
             // Every core leaves this code for new code; this one at once.
             lock.unlock();
             g_jit_stats.full_evictions.fetch_add(1, std::memory_order_relaxed);
@@ -768,7 +780,13 @@ private:
         }
 
         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
-        return code->Compile(ir_block, descriptor, mode, conf, get_code, lock);
+        const CodePtr entrypoint = code->Compile(ir_block, descriptor, mode, conf, get_code, lock);
+        if (entrypoint == nullptr && mode != Nx2Code::Mode::Ahead &&
+            code->full.load(std::memory_order_relaxed)) {
+            lock.unlock();
+            return GetBlock(descriptor, mode);
+        }
+        return entrypoint;
     }
 
 public:
@@ -795,6 +813,19 @@ public:
             if (code->urgent.load(std::memory_order_relaxed) != 0) {
                 std::this_thread::yield();
                 continue;
+            }
+            {
+                // The rest is for what this run meets: filled from the start, all of it would be
+                // dropped and compiled again in the middle of the game.
+                std::scoped_lock lock{code->emitter.nx2_mutex};
+                if (code->block_of_code.Nx2ColdUsed() > 0.5) {
+                    if (!code->ahead_logged.exchange(true)) {
+                        LOG_INFO(Core_ARM, "JIT: {} of {} blocks compiled ahead, half of the room",
+                                 code->ahead_next.load(std::memory_order_relaxed), count);
+                    }
+                    code->ahead_next.store(count, std::memory_order_relaxed);
+                    break;
+                }
             }
             const std::size_t i = code->ahead_next.fetch_add(1, std::memory_order_relaxed);
             if (i < count && GetBlock(IR::LocationDescriptor{descriptors[i]}, Nx2Code::Mode::Ahead) == nullptr) {

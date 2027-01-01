@@ -62,6 +62,7 @@
 #include "yuzu/home/share.h"
 #include "yuzu/home/pad_notice.h"
 #include "yuzu/configuration/configure_input_player_widget.h"
+#include "yuzu/util/input_conflict.h"
 #include "common/frame_rate_modes.h"
 
 namespace {
@@ -1931,6 +1932,14 @@ void HomeMenus::AssignControllers() {
     const auto same = SamePad;
     const auto key = PadKey;
     const std::vector<Common::ParamPackage> pads = Pads();
+    if (static bool started{}; !started) {
+        // The keyboard is chosen until the program closes: a controller that is there when it opens
+        // is the first player's, not the second's.
+        started = true;
+        if (!pads.empty()) {
+            UISettings::values.keyboard_chosen = false;
+        }
+    }
     std::set<std::string> now;
     for (const auto& pad : pads) {
         now.insert(key(pad));
@@ -3034,6 +3043,11 @@ void HomeMenus::SetType(int player, int by) {
     });
     if (type == NpadStyleIndex::Handheld && Settings::IsDockedMode()) {
         hooks.toggle_docked(); // The console can't be held and docked
+        undocked_by_type = true;
+    } else if (type != NpadStyleIndex::Handheld && std::exchange(undocked_by_type, false) &&
+               !Settings::IsDockedMode()) {
+        // Going past "Handheld" in the list left every game in the console's small picture.
+        hooks.toggle_docked();
     }
     hooks.save();
 }
@@ -3169,7 +3183,9 @@ void HomeMenus::ApplyDevice(int player, const Common::ParamPackage& device) {
                 }
             }
         }
-        if (player != 0) {
+        // The first player too, when neither of its two controllers is there: it was given one that
+        // stayed unplugged, and nothing answered until the next start.
+        if (player != 0 || !Used(system.HIDCore(), 0)->IsConnected(true)) {
             all[0]->Connect(true);
         }
     });
@@ -3329,6 +3345,7 @@ void HomeMenus::OpenButtons(int player) {
                                         false, [this, player, index](const Common::ParamPackage& p) {
                                             Change(system.HIDCore(), player, [&](const auto& all) {
                                                 for (auto* const each : all) {
+                                                    InputConflict::Free(*each, p);
                                                     each->SetButtonParam(index, p);
                                                 }
                                             });
@@ -3360,6 +3377,7 @@ void HomeMenus::OpenButtons(int player) {
                                                 Change(system.HIDCore(), player,
                                                        [&](const auto& all) {
                                                            for (auto* const each : all) {
+                                                               InputConflict::Free(*each, p);
                                                                each->SetStickParam(index, p);
                                                            }
                                                        });
@@ -3389,6 +3407,7 @@ void HomeMenus::OpenButtons(int player) {
                                                 Change(system.HIDCore(), player,
                                                        [&](const auto& all) {
                                                            for (auto* const each : all) {
+                                                               InputConflict::Free(*each, p);
                                                                auto whole = each->GetStickParam(index);
                                                                whole.Set(side, p.Serialize());
                                                                each->SetStickParam(index, whole);

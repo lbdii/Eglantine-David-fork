@@ -23,6 +23,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/two_gpu_threads.h"
 #include "common/time_zone.h"
 
 #if defined(__linux__ ) && defined(ARCHITECTURE_arm64)
@@ -137,7 +138,8 @@ void UpdateGPUAccuracy() {
 }
 
 bool IsGPULevelHigh() {
-    return values.current_gpu_accuracy == GpuAccuracy::High;
+    return values.current_gpu_accuracy == GpuAccuracy::High &&
+           !Common::TwoGpuThreads::on.load(std::memory_order_relaxed);
 }
 
 bool IsDMALevelDefault() {
@@ -281,7 +283,7 @@ bool IsDockedMode() {
 }
 
 float Volume() {
-    if (values.audio_muted) {
+    if (values.audio_muted || muted_in_background.load(std::memory_order_relaxed)) {
         return 0.0f;
     }
     return values.volume.GetValue() / static_cast<f32>(values.volume.GetDefault());

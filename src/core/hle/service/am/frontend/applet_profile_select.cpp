@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstring>
 
 #include "common/assert.h"
@@ -50,7 +51,10 @@ void ProfileSelect::Initialize() {
         std::memcpy(&config, user_config.data(), sizeof(UiSettings));
         break;
     default:
-        UNIMPLEMENTED_MSG("Unknown profile_select_version = {}", profile_select_version);
+        // Later versions (Switch 2 games) only add to the end of the settings.
+        LOG_WARNING(Service_AM, "Unknown profile_select_version={}, {:#x} bytes of settings",
+                    profile_select_version, user_config.size());
+        std::memcpy(&config, user_config.data(), std::min(user_config.size(), sizeof(UiSettings)));
         break;
     }
 }
@@ -83,15 +87,13 @@ void ProfileSelect::Execute() {
         break;
     case ProfileSelectAppletVersion::Version2:
     case ProfileSelectAppletVersion::Version3:
+    default:
         parameters = {
             .mode = config.mode,
             .invalid_uid_list = config.invalid_uid_list,
             .display_options = config.display_options,
             .purpose = config.purpose,
         };
-        break;
-    default:
-        UNIMPLEMENTED_MSG("Unknown profile_select_version = {}", profile_select_version);
         break;
     }
 

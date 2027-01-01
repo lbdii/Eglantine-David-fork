@@ -55,6 +55,8 @@ struct CaptureRequest {
 /// image names to keep ("" keeps all). Read by the rasterizer thread once the capture is taken.
 inline std::atomic<u32> g_capture_frames{1};
 inline std::vector<std::string> g_capture_only;
+/// Tests: each draw is a pass of its own, and only its first color target is kept.
+inline std::atomic<bool> g_capture_each{false};
 /// The sampled textures and buffers of these programs only (host shader hashes); empty: all.
 inline std::vector<u64> g_capture_shaders;
 template <typename Hashes>

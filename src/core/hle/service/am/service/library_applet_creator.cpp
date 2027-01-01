@@ -49,6 +49,12 @@ bool CanGuestAppletsRun(Core::System& system) {
 }
 
 bool ShouldCreateGuestApplet(Core::System& system, AppletId applet_id) {
+    // The firmware's screens are Switch 1 programs: their Maxwell commands and macros can't be read
+    // by the GPU while it is set for a Switch 2 game, which froze on the first one drawn.
+    if (Settings::CurrentProgramIsSwitch2()) {
+        return false;
+    }
+
 #define X(Name, name)                                                                              \
     if (applet_id == AppletId::Name &&                                                             \
         Settings::values.name##_applet_mode.GetValue() != Settings::AppletMode::LLE) {             \

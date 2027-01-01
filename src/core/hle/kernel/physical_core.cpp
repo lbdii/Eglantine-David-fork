@@ -534,7 +534,7 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         !kernel.System().IsShuttingDown()) {
         const u64 program = process->GetProgramId();
         const u64 code_base = GetInteger(process->GetEntryPoint());
-        if (const std::vector<u64>* warm = Core::JitWarm::List(program, code_base)) {
+        if (const std::vector<u64>* warm = Core::JitWarm::List(program, code_base, process->GetStaticCodeSize())) {
             if (m_warm_program != (program ^ code_base)) {
                 m_warm_program = program ^ code_base;
                 m_warm_index = 0;

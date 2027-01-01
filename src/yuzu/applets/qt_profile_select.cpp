@@ -4,12 +4,15 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <mutex>
 #include <QApplication>
 #include <QDialogButtonBox>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QStandardItemModel>
 #include <QTreeView>
@@ -48,6 +51,10 @@ QPixmap GetIcon(Common::UUID uuid) {
     }
 
     return icon.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
+QString L(const char* english, const char* french) {
+    return QString::fromUtf8(QLocale().language() == QLocale::French ? french : english);
 }
 } // Anonymous namespace
 
@@ -109,8 +116,15 @@ QtProfileSelectionDialog::QtProfileSelectionDialog(
                 SelectUser(tree_view->currentIndex());
             });
 
+    const auto& refused = parameters.invalid_uid_list;
     const auto& profiles = profile_manager.GetAllUsers();
-    for (const auto& user : profiles) {
+    for (size_t index = 0; index < profiles.size(); ++index) {
+        const auto& user = profiles[index];
+        // Those the game won't take, such as the players who already have theirs.
+        if (user.IsInvalid() ||
+            std::find(refused.begin(), refused.end(), user) != refused.end()) {
+            continue;
+        }
         Service::Account::ProfileBase profile{};
         if (!profile_manager.GetProfileBase(user, profile))
             continue;
@@ -120,6 +134,7 @@ QtProfileSelectionDialog::QtProfileSelectionDialog(
 
         list_items.push_back(QList<QStandardItem*>{new QStandardItem{
             GetIcon(user), FormatUserEntryText(QString::fromStdString(username), user)}});
+        list_items.back().front()->setData(static_cast<int>(index), Qt::UserRole + 1);
     }
 
     for (const auto& item : list_items)
@@ -127,6 +142,16 @@ QtProfileSelectionDialog::QtProfileSelectionDialog(
 
     SetWindowTitle(parameters);
     SetDialogPurpose(parameters);
+    if (list_items.empty()) {
+        instruction_label->setText(
+            L("There is no other profile: add one in the settings, or go back.",
+                    "Il n'y a pas d'autre profil : ajoutez-en un dans les réglages, ou revenez en "
+                    "arrière."));
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+    } else {
+        tree_view->setCurrentIndex(item_model->index(0, 0));
+        SelectUser(tree_view->currentIndex());
+    }
     resize(550, 400);
 }
 
@@ -136,14 +161,17 @@ QtProfileSelectionDialog::~QtProfileSelectionDialog() {
 
 int QtProfileSelectionDialog::exec() {
     // Skip profile selection when there's only one.
-    if (profile_manager.GetUserCount() == 1) {
-        user_index = 0;
+    if (profile_manager.GetUserCount() == 1 && !list_items.empty()) {
         return QDialog::Accepted;
     }
     return QDialog::exec();
 }
 
 void QtProfileSelectionDialog::accept() {
+    if (list_items.empty()) {
+        reject();
+        return;
+    }
     QDialog::accept();
 }
 
@@ -157,7 +185,9 @@ int QtProfileSelectionDialog::GetIndex() const {
 }
 
 void QtProfileSelectionDialog::SelectUser(const QModelIndex& index) {
-    user_index = index.row();
+    if (index.isValid()) {
+        user_index = index.data(Qt::UserRole + 1).toInt();
+    }
 }
 
 void QtProfileSelectionDialog::SetWindowTitle(

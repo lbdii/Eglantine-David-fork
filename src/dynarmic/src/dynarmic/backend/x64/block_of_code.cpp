@@ -319,6 +319,14 @@ size_t BlockOfCode::SpaceRemaining() const {
     return &top_[maxSize_] - current_ptr;
 }
 
+double BlockOfCode::Nx2ColdUsed() const {
+    if (nx2_cold_begin == 0 || maxSize_ <= nx2_cold_begin) {
+        return double(size_) / double(maxSize_);
+    }
+    const size_t cold = nx2_in_cold ? size_ : nx2_cold_size;
+    return double(cold - nx2_cold_begin) / double(maxSize_ - nx2_cold_begin);
+}
+
 void* BlockOfCode::Nx2ReserveData(size_t size) {
     size = (size + 0xFFFF) & ~size_t{0xFFFF};
     if (nx2_cold_begin == 0 || SpaceRemaining() < size + 16 * 1024 * 1024) {

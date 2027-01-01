@@ -3969,6 +3969,18 @@ private:
                 return false;
             }
             m_catching_up = true;
+            m_late_at_first = static_cast<s64>(*due - m_decoded.front().pts);
+        }
+        // Half a second of frames gone for nothing: the game gives them no faster than they play
+        // (Mario Tennis Fever, one each frame it draws), so the movie would stay late and show two
+        // pictures a second to its end. It goes on from here, whole.
+        if (const s64 late = static_cast<s64>(*due) - static_cast<s64>(m_decoded.front().pts);
+            m_dropped_in_a_row >= MaxDroppedInARow && late * 2 > m_late_at_first) {
+            *m_clock_offset += late;
+            m_catching_up = false;
+            LOG_INFO(Service, "{} is {} ms late and can't catch up: it goes on from here",
+                     GetServiceName(), late / 1000);
+            return false;
         }
         while (m_decoded.size() >= 2 && m_dropped_in_a_row < MaxDroppedInARow) {
             const Decoded& front = m_decoded[0];
@@ -4327,6 +4339,7 @@ private:
     u64 m_frame_interval{16667}; ///< us, from consecutive decoded frames
     u64 m_last_decoded_pts{};
     u32 m_dropped_in_a_row{};
+    s64 m_late_at_first{};        ///< How late the movie was when the drops began (us)
     bool m_catching_up{};         ///< Dropping frames until the movie is on time again
     std::deque<Input> m_inputs;
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image

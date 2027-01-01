@@ -10,12 +10,14 @@
 namespace {
 using Remedy = GameCare::Remedy;
 /// From what costs nothing to what can be seen.
-constexpr std::array Order{Remedy::QuickReads, Remedy::ShortQueue, Remedy::LighterFsr,
+constexpr std::array Order{Remedy::TwoThreads, Remedy::QuickReads, Remedy::ShortQueue, Remedy::LighterFsr,
                            Remedy::OwnRate};
 } // Anonymous namespace
 
 const char* GameCare::NameOf(Remedy remedy) {
     switch (remedy) {
+    case Remedy::TwoThreads:
+        return "two_threads";
     case Remedy::QuickReads:
         return "quick_reads";
     case Remedy::ShortQueue:
@@ -57,7 +59,8 @@ void GameCare::Begin(const std::string& title_, bool on) {
             hooks.write(Key(remedy), "no");
         }
         done[remedy] = !known.empty();
-        if (known == "yes" && (remedy == Remedy::QuickReads || remedy == Remedy::ShortQueue)) {
+        if (known == "yes" && (remedy == Remedy::TwoThreads || remedy == Remedy::QuickReads ||
+                               remedy == Remedy::ShortQueue)) {
             LOG_INFO(Frontend, "Game care: {} helped this game before, on", NameOf(remedy));
             hooks.set(remedy, true); // The others are settings, kept with the game's own.
         }
@@ -132,7 +135,7 @@ void GameCare::Judge(double fps, const Sight& sight, double read_share) {
         bad_sum = 0;
         return;
     }
-    if (fps >= sight.rate * Enough) {
+    if (fps >= sight.rate * Whole) {
         bad = 0;
         bad_sum = 0;
         return;
@@ -150,6 +153,9 @@ void GameCare::Try(double fps, double read_share, const Sight& sight) {
     for (const Remedy remedy : Order) {
         if (done[remedy] || !hooks.usable(remedy)) {
             continue;
+        }
+        if (remedy != Remedy::TwoThreads && fps >= sight.rate * Enough) {
+            continue; // The others are for games that run badly.
         }
         if (remedy == Remedy::QuickReads && read_share < 0.08) {
             continue; // That is not what it waits for, here.

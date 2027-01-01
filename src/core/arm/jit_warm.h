@@ -44,6 +44,10 @@ constexpr u64 CodeSpan = u64{1} << 28;
 struct State {
     u64 program_id{};
     u64 base{};
+    /// Of the program itself. What it loads later (Smash Ultimate: a module for each fighter and
+    /// stage) is somewhere else each time: kept too, those blocks were never found again, and their
+    /// list grew with each run until it filled the room for compiled code at start.
+    u64 size{};
     std::filesystem::path file;
     std::vector<u64> warm;          ///< Last run's blocks, in the order they were compiled
     std::vector<u64> saved;         ///< Everything known (warm + this run's new ones)
@@ -68,7 +72,7 @@ inline void Save(State& state) {
     size_t added = 0;
     for (u64 value : fresh) {
         const u64 pc = value & PcMask;
-        if (pc < state.base || pc - state.base >= CodeSpan) {
+        if (pc < state.base || pc - state.base >= state.size) {
             continue;
         }
         value = (value & ~PcMask) | (pc - state.base);
@@ -96,7 +100,7 @@ inline void Save(State& state) {
 }
 
 /// The list to compile ahead for `program_id` (loaded on first call), or null.
-inline const std::vector<u64>* List(u64 program_id, u64 code_base) {
+inline const std::vector<u64>* List(u64 program_id, u64 code_base, u64 code_size) {
     if (!Enabled() || program_id == 0 || code_base == 0) {
         return nullptr;
     }
@@ -132,6 +136,13 @@ inline const std::vector<u64>* List(u64 program_id, u64 code_base) {
         std::fclose(f);
     }
     fresh->base = code_base;
+    fresh->size = code_size;
+    const size_t stale = std::erase_if(
+        fresh->warm, [code_size](u64 value) { return (value & PcMask) >= code_size; });
+    if (stale != 0) {
+        LOG_INFO(Core_ARM, "JIT warm-up: {} blocks of modules loaded elsewhere since are forgotten",
+                 stale);
+    }
     fresh->saved = fresh->warm;
     fresh->known.insert(fresh->warm.begin(), fresh->warm.end());
     // To this run's addresses.

@@ -55,6 +55,8 @@ public:
     void ClearCache();
     /// Calculates how much space is remaining to use.
     size_t SpaceRemaining() const;
+    /// How much of the room for blocks compiled ahead is taken, 0 to 1.
+    double Nx2ColdUsed() const;
     /// Ensure at least codesize bytes of code cache memory are committed at the current code_ptr.
     [[nodiscard]] bool EnsureMemoryCommitted(size_t codesize);
 

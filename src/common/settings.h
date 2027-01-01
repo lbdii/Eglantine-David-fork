@@ -1262,6 +1262,10 @@ bool IsDockedMode();
 
 float Volume();
 
+/// The emulator is behind another window and is to be silent there. Apart from audio_muted, which is
+/// saved: closing it from there left it silent for good.
+inline std::atomic_bool muted_in_background{};
+
 // speed limit ops
 u16 SpeedLimit();
 // The frame rate frame_pacing_mode caps the game at (0: none). VTX-HLE paces its presents with it.

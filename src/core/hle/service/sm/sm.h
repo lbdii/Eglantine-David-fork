@@ -10,6 +10,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -80,6 +81,7 @@ public:
             return nullptr;
         } else if (block) {
             using namespace std::literals::chrono_literals;
+            ++waiting;
             while (it == registered_services.end()) {
                 l.unlock();
                 Kernel::Svc::SleepThread(
@@ -88,9 +90,14 @@ public:
                 l.lock();
                 it = registered_services.find(name);
             }
+            --waiting;
         }
         return std::static_pointer_cast<T>(it->second());
     }
+
+    /// The service threads that wait for another service to open. A game closed meanwhile would
+    /// leave them waiting for one that is gone: System waits for them first.
+    static inline std::atomic<int> waiting{};
 
     void InvokeControlRequest(HLERequestContext& context);
 

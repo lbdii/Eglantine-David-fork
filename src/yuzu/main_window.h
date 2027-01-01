@@ -618,6 +618,13 @@ private:
     bool ClosingIsStuck() const;
     void FitMaximized();
     int fits{};
+    /// Keeps the window off the screen while it is put together (or taken apart), though the
+    /// system holds it for shown.
+    void Veil(bool on);
+    void LiftVeil();
+    bool veiled{};
+    int veil_waits{};
+    void HomeOverStoppedGame();
     bool RatePatchFits(u64 program_id);
     void FollowRatePatch(u64 program_id, u32 mode);
     bool frame_rate_addon_waits{}; ///< An add-on was turned on or off for it since
@@ -756,7 +763,6 @@ private:
     bool user_flag_cmd_line = false;
 
     bool auto_paused = false;
-    bool auto_muted = false;
 #ifdef __APPLE__
     u32 sleep_assertion_id = 0;
 #endif

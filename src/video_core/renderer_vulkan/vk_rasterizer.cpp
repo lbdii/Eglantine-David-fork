@@ -1646,6 +1646,12 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
         report_failure("configure failed");
         return;
     }
+    if (VideoCore::Nx2Debug::AnyRejected() &&
+        std::ranges::any_of(pipeline->ShaderHashes(), [](u64 hash) {
+            return hash != 0 && VideoCore::Nx2Debug::IsRejected(hash);
+        })) [[unlikely]] {
+        return;
+    }
     VideoCommon::Nx2DrawStats::OnDraw();
     ZaCameraProbe(*maxwell3d, *gpu_memory);
     if (VideoCommon::ZaDebug::Enabled() && pipeline->ShaderHashes()[5] == 0x0641a55ac9489c16ULL) {
@@ -1676,6 +1682,37 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_g
             recorded = frame_dump.NoteSampled(sampled);
         }
         if (wanted && !VideoCore::Nx2Debug::g_capture_shaders.empty()) {
+            const auto& r = maxwell3d->regs;
+            const auto& vt = r.viewport_transform[0];
+            const auto& vp = r.viewports[0];
+            const auto& sc = r.scissor_test[0];
+            const auto& bl = r.blend;
+            frame_dump.NoteText(
+                "state",
+                fmt::format(
+                    R"("depth_test":{},"depth_write":{},"depth_func":{},"bounds":{},"stencil":{},)"
+                    R"("st_func":{:#x},"st_ref":{},"st_mask":{:#x},"cull":{},"cull_face":{:#x},)"
+                    R"("front":{:#x},"blend0":{},"blend":[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}],)"
+                    R"("mask":{:#x},"scale":[{},{},{}],"translate":[{},{},{}],"near":{},"far":{},)"
+                    R"("scissor":[{},{},{},{},{}],"clip_control":{:#x},"alpha_test":{},"alpha_func":{:#x},)"
+                    R"("raster":{},"depth_mode":{},"logic":{},"srgb":{},"swizzle":{:#x},"bias":[{},{},{},{}],"zeta":{:#x})",
+                    r.depth_test_enable, r.depth_write_enabled,
+                    static_cast<u32>(r.depth_test_func), r.depth_bounds_enable, r.stencil_enable,
+                    static_cast<u32>(r.stencil_front_op.func), r.stencil_front_ref,
+                    r.stencil_front_func_mask, r.gl_cull_test_enabled,
+                    static_cast<u32>(r.gl_cull_face), static_cast<u32>(r.gl_front_face),
+                    bl.enable[0], static_cast<u32>(bl.color_source), static_cast<u32>(bl.color_dest),
+                    static_cast<u32>(bl.color_op), static_cast<u32>(bl.alpha_source),
+                    static_cast<u32>(bl.alpha_dest), static_cast<u32>(bl.alpha_op),
+                    r.color_mask[0].raw, vt.scale_x, vt.scale_y, vt.scale_z, vt.translate_x,
+                    vt.translate_y, vt.translate_z, vp.depth_range_near, vp.depth_range_far,
+                    sc.enable, sc.min_x, sc.min_y, sc.max_x, sc.max_y,
+                    std::bit_cast<u32>(r.viewport_clip_control), r.alpha_test_enabled,
+                    static_cast<u32>(r.alpha_test_func), r.rasterize_enable,
+                    static_cast<u32>(r.depth_mode), static_cast<u32>(r.logic_op.enable),
+                    r.framebuffer_srgb, vt.swizzle.raw, r.polygon_offset_fill_enable,
+                    r.depth_bias, r.slope_scale_depth_bias, r.depth_bias_clamp,
+                    static_cast<u32>(r.zeta.format)));
             if (const auto* const table = pipeline_cache.BindlessTable()) {
                 frame_dump.NoteText("bindless", fmt::format(R"("entries":[{}])",
                                                             table->Describe(texture_cache)));
@@ -5332,9 +5369,47 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
     return DmaBufferImageCopy<true>(copy_info, buffer_operand, image_operand);
 }
 
+/// A draw pushed far back (a large positive depth bias) on a 24-bit depth target that is a 32-bit
+/// float one here. The console's target ends at 1.0: a sky pushed past it lands on it, and passes
+/// the test against the cleared depth. A float target goes past it, and every pixel is refused
+/// (clamping the depth in the pipeline comes before the bias on AMD's driver): the sky was never
+/// drawn, and each picture stayed under the next one until all was white (Super Smash Bros.
+/// Ultimate's arenas on AMD cards). Such draws go to the far depth.
+static bool EndsAtFarDepth(const Maxwell& regs) {
+    // 0.01 of the depth range, in the units of UpdateDepthBias (half the register, of 2^-24).
+    constexpr f32 Far = 0.01f * static_cast<f32>(1 << 24) * 2.0f;
+    if (!(regs.depth_bias >= Far) || !regs.polygon_offset_fill_enable || !regs.zeta_enable ||
+        regs.rt_control.count == 0) {
+        return false;
+    }
+    switch (regs.zeta.format) {
+    case Tegra::DepthFormat::Z24_UNORM_S8_UINT:
+    case Tegra::DepthFormat::X8Z24_UNORM:
+    case Tegra::DepthFormat::S8Z24_UNORM:
+    case Tegra::DepthFormat::V8Z24_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
     auto& regs = maxwell3d->regs;
     auto& flags = maxwell3d->dirty.flags;
+    static const bool float_depth = [this] {
+        const VkFormat host = MaxwellToVK::SurfaceFormat(
+                                  device, FormatType::Optimal, false,
+                                  VideoCore::Surface::PixelFormat::S8_UINT_D24_UNORM).format;
+        // AMD's driver offers 24-bit depth on cards that have none (RX 9000): a float in disguise.
+        return host != VK_FORMAT_D24_UNORM_S8_UINT ||
+               device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY;
+    }();
+    if (const bool ends = float_depth && EndsAtFarDepth(regs);
+        ends != depth_ends_at_far) {
+        depth_ends_at_far = ends;
+        flags[Dirty::Viewports] = true;
+        flags[Dirty::DepthBias] = true;
+    }
     if (device.IsExtDepthClampControlSupported() && pipeline) {
         const auto& viewport = regs.viewports[0];
         const auto [min_depth, max_depth] =
@@ -5600,6 +5675,12 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
         GetViewportState(device, regs, 12, scale), GetViewportState(device, regs, 13, scale),
         GetViewportState(device, regs, 14, scale), GetViewportState(device, regs, 15, scale),
     };
+    if (depth_ends_at_far) {
+        for (VkViewport& viewport : viewport_list) {
+            viewport.minDepth = viewport.maxDepth =
+                (std::max)(viewport.minDepth, viewport.maxDepth);
+        }
+    }
     // The host's jitter for NVIDIA DLSS (NoteCameraMotionDraw), in host pixels; added after the
     // scaling so it isn't rounded away.
     if (camera_motion.applied[0] != 0.0f || camera_motion.applied[1] != 0.0f) {
@@ -5699,8 +5780,11 @@ void RasterizerVulkan::UpdateDepthBias(Tegra::Engines::Maxwell3D::Regs& regs) {
         }
     }
 
-    scheduler.Record([constant = units, clamp = regs.depth_bias_clamp,
-                      factor = regs.slope_scale_depth_bias, this](vk::CommandBuffer cmdbuf) {
+    f32 slope = regs.slope_scale_depth_bias;
+    if (depth_ends_at_far) {
+        units = slope = 0.0f;
+    }
+    scheduler.Record([constant = units, clamp = regs.depth_bias_clamp, factor = slope, this](vk::CommandBuffer cmdbuf) {
         if (device.IsExtDepthBiasControlSupported()) {
             static VkDepthBiasRepresentationInfoEXT bias_info{
                 .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT,

@@ -16,6 +16,7 @@
 #include "common/frame_rate_modes.h"
 #include "common/game_trouble.h"
 #include "common/nx2_like_ocarina.h"
+#include "common/two_gpu_threads.h"
 #include "common/upscaler_status.h"
 #include "common/driver_shader_cache.h"
 #include "common/fs/path_util.h"
@@ -522,6 +523,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     UpdateWindowTitle();
 
+    // Seen only once it is whole: it came up as a ghost, then white with the home in a corner.
+    Veil(true);
+    QTimer::singleShot(4000, this, &MainWindow::LiftVeil); // Whatever holds up the rest
     show();
 
 #ifdef ENABLE_UPDATE_CHECKER
@@ -567,6 +571,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     SetGameListMode(UISettings::values.game_list_mode.GetValue());
     ConsoleSettings::Use(home_view->Console());
     UpdateHome();
+
+    QTimer::singleShot(30, this, &MainWindow::LiftVeil);
 
     // make sure menubar has the arrow cursor instead of inheriting from this
     ui->menubar->setCursor(QCursor());
@@ -720,6 +726,13 @@ void MainWindow::WelcomeOrUpdate() {
         FirstStarts().setValue(QStringLiteral("screen_fsr_both"), true);
         ConsoleSettings::PutInOther(Settings::values.nx2_screen_fsr, 1);
     }
+    // Until v625, closing the emulator behind another window could leave "Mute" on for good.
+    if (!FirstStarts().contains(QStringLiteral("muted_by_itself"))) {
+        FirstStarts().setValue(QStringLiteral("muted_by_itself"), true);
+        if (UISettings::values.mute_when_in_background) {
+            Settings::values.audio_muted = false;
+        }
+    }
     OnSaveConfig();
     if (!welcome) {
         return look();
@@ -830,7 +843,24 @@ void MainWindow::InitializeShare() {
         if (share_view->Asking()) {
             return pad;
         }
-        const auto* const controller = own();
+        // A guest plays with the one in their hands, whichever player it was given to here (their
+        // first player may only have the keyboard).
+        const auto* controller = own();
+        const auto moves = [](const Core::HID::EmulatedController& each) {
+            const auto all = each.GetSticks();
+            return each.GetNpadButtons().raw != Core::HID::NpadButton::None ||
+                   (std::max)({std::abs(all.left.x), std::abs(all.left.y), std::abs(all.right.x),
+                               std::abs(all.right.y)}) > 8000;
+        };
+        if (!moves(*controller)) {
+            for (size_t other = 1; other < 4; ++other) {
+                const auto* const each = QtCommon::system->HIDCore().GetEmulatedControllerByIndex(other);
+                if (each->IsConnected(true) && moves(*each)) {
+                    controller = each;
+                    break;
+                }
+            }
+        }
         pad.buttons = static_cast<u64>(controller->GetNpadButtons().raw);
         const auto sticks = controller->GetSticks();
         const auto whole = [](s32 value) {
@@ -2012,6 +2042,9 @@ void MainWindow::InitializeGameCare() {
         .usable =
             [this, part](Remedy remedy) {
                 switch (remedy) {
+                case Remedy::TwoThreads:
+                    return Settings::CurrentProgramIsSwitch2() && Settings::IsGPULevelHigh() &&
+                           Settings::values.gpu_accuracy.UsingGlobal();
                 case Remedy::QuickReads:
                     return !Like::Has(part(remedy));
                 case Remedy::ShortQueue:
@@ -2030,6 +2063,9 @@ void MainWindow::InitializeGameCare() {
         .set =
             [this, part](Remedy remedy, bool on) {
                 switch (remedy) {
+                case Remedy::TwoThreads:
+                    Common::TwoGpuThreads::on = on;
+                    return;
                 case Remedy::QuickReads:
                 case Remedy::ShortQueue:
                     if (on) {
@@ -2137,6 +2173,61 @@ void MainWindow::FitMaximized() {
         showNormal();
         showMaximized();
     });
+}
+
+void MainWindow::Veil(bool on) {
+    veiled = on;
+#ifdef _WIN32
+    const BOOL cloak = on ? TRUE : FALSE;
+    constexpr DWORD Cloak = 13; // DWMWA_CLOAK
+    DwmSetWindowAttribute(reinterpret_cast<HWND>(winId()), Cloak, &cloak, sizeof(cloak));
+#endif
+}
+
+void MainWindow::LiftVeil() {
+    if (!veiled || close_pending) {
+        return;
+    }
+    const QScreen* const on = screen();
+    if (on != nullptr && isMaximized() && !isFullScreen() &&
+        (windowFlags() & Qt::FramelessWindowHint) == 0 &&
+        (width() < on->availableGeometry().width() * 9 / 10 ||
+         height() < on->availableGeometry().height() * 8 / 10)) {
+        // The system gives it the screen's size a little later: seen then.
+        if (++veil_waits < 40) {
+            QTimer::singleShot(25, this, &MainWindow::LiftVeil);
+            return;
+        }
+    }
+    ui->horizontalLayout->activate();
+    if (home_view->isVisible()) {
+        home_view->repaint();
+    }
+#ifdef _WIN32
+    DwmFlush();
+#endif
+    Veil(false);
+    LOG_INFO(Frontend, "Window in sight: {}x{}, home {}x{}, {} waits", width(), height(),
+             home_view->width(), home_view->height(), veil_waits);
+}
+
+/// The home comes over the last picture of the game, which goes only then: the window was empty
+/// between the two.
+void MainWindow::HomeOverStoppedGame() {
+    if (close_pending) {
+        Veil(true); // The game was all there was to see: no home for the blink of an eye
+    }
+    if (ui->action_Single_Window_Mode->isChecked() && !close_pending) {
+        ui->horizontalLayout->setEnabled(false);
+        home_view->setGeometry(ui->centralwidget->rect());
+        home_view->show();
+        home_view->raise();
+        home_view->repaint();
+    }
+    render_window->hide();
+    loading_screen->hide();
+    ui->horizontalLayout->setEnabled(true);
+    ui->horizontalLayout->activate();
 }
 
 void MainWindow::InitializeHome() {
@@ -4190,6 +4281,9 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
         state != Qt::ApplicationActive) {
         LOG_DEBUG(Frontend, "ApplicationState unusual flag: {} ", state);
     }
+    const bool away = (state & (Qt::ApplicationHidden | Qt::ApplicationInactive)) != 0 ||
+                      state == Qt::ApplicationSuspended;
+    Settings::muted_in_background = away && UISettings::values.mute_when_in_background.GetValue();
     if (!emulation_running) {
         return;
     }
@@ -4203,17 +4297,6 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
             auto_paused = false;
             OnStartGame();
         }
-    }
-    if (UISettings::values.mute_when_in_background) {
-        if (!Settings::values.audio_muted &&
-            (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
-            Settings::values.audio_muted = true;
-            auto_muted = true;
-        } else if (auto_muted && (state & Qt::ApplicationActive)) {
-            Settings::values.audio_muted = false;
-            auto_muted = false;
-        }
-        UpdateVolumeUI();
     }
 }
 
@@ -5066,6 +5149,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     QElapsedTimer load_timer;
     load_timer.start();
     Common::Nx2LikeOcarina::learned = 0;
+    Common::TwoGpuThreads::on =
+        Common::TwoGpuThreads::ByDefault(title_id) && Settings::values.gpu_accuracy.UsingGlobal();
     game_care->Begin(title_id == 0 ? std::string{} : fmt::format("{:016X}", title_id),
                      title_id != 0 && CareOn());
     if (!LoadROM(filename, params)) {
@@ -5422,15 +5507,8 @@ void MainWindow::OnEmulationStopped() {
     // Update the GUI
     UpdateMenuState();
 
-    render_window->hide();
-    loading_screen->hide();
+    HomeOverStoppedGame();
     loading_screen->Clear();
-    if (game_list->IsEmpty()) {
-        game_list_placeholder->show();
-    } else {
-        game_list->show();
-    }
-    game_list->SetFilterFocus();
     UpdateHome();
     tas_label->clear();
     input_subsystem->GetTas()->Stop();
@@ -6004,11 +6082,10 @@ void MainWindow::OnGameListAddDirectory() {
     OnSaveConfig();
 }
 
-void MainWindow::OnGameListShowList(bool show) {
+void MainWindow::OnGameListShowList(bool) {
     if (emulation_running && ui->action_Single_Window_Mode->isChecked())
         return;
-    game_list->setVisible(show);
-    game_list_placeholder->setVisible(!show);
+    // (The list itself stays hidden: shown, it pushed the home aside for a moment.)
     UpdateHome();
 };
 
@@ -6604,7 +6681,6 @@ void MainWindow::ToggleWindowMode() {
         if (emulation_running) {
             render_window->setVisible(true);
             render_window->RestoreGeometry();
-            game_list->show();
         }
     }
 }
@@ -8987,6 +9063,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     LOG_INFO(Frontend, "Closing frontend after emulation cleanup");
+    Veil(true); // Gone at once; what follows takes a moment
     share->Leave(); // Gives the controllers back before the settings are written
     online->Leave();
 
